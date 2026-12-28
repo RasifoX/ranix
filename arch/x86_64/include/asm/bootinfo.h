@@ -24,6 +24,8 @@ void pvh_parse(uint64_t info, uint64_t *mem_size);
 /* one range of usable RAM; *top follows the highest end */
 void boot_ram_add(uint64_t addr, uint64_t len, uint64_t *top);
 void boot_ram_foreach(void (*cb)(uint64_t, uint64_t, void *), void *ud);
+/* one entry of the firmware's map, of any type (E820's numbers) */
+void boot_map_add(uint64_t base, uint64_t len, uint32_t type);
 /* the ACPI root pointer, len bytes of it readable (0: nobody told) */
 void     boot_rsdp_set(uint64_t phys, uint32_t len);
 uint64_t mb2_get_rsdp(void);

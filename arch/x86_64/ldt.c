@@ -28,30 +28,10 @@
 #include <kernel/lib/string.h>
 #include <uapi/types.h>
 #include <asm/syscall_legacy.h>
+#include <asm/ldt.h>
 
 #define LDT_ENTRIES      8192          /* Linux: 13 selector index bits */
 #define LDT_DEFAULT_SIZE 128           /* what Linux's read of the default LDT zeroes, at most */
-
-struct user_desc {                     /* Linux's <asm/ldt.h> layout, 16 bytes */
-	uint32_t entry_number;
-	uint32_t base_addr;
-	uint32_t limit;
-	uint32_t seg_32bit:1;
-	uint32_t contents:2;
-	uint32_t read_exec_only:1;
-	uint32_t limit_in_pages:1;
-	uint32_t seg_not_present:1;
-	uint32_t useable:1;
-	uint32_t lm:1;
-};
-
-/* Linux's LDT_empty: the all-clear pattern a caller writes to free an entry */
-static int ldt_empty(const struct user_desc *u)
-{
-	return !u->base_addr && !u->limit && !u->contents && u->read_exec_only &&
-	       !u->seg_32bit && !u->limit_in_pages && u->seg_not_present &&
-	       !u->useable && !u->lm;
-}
 
 static long ldt_write(const void *ptr, unsigned long bytecount, int oldmode)
 {
@@ -61,7 +41,7 @@ static long ldt_write(const void *ptr, unsigned long bytecount, int oldmode)
 	if (u.entry_number >= LDT_ENTRIES) return -EINVAL;
 	if (u.contents == 3 && (oldmode || !u.seg_not_present)) return -EINVAL;
 	/* the old interface also clears with a zero base and limit */
-	if ((oldmode && !u.base_addr && !u.limit) || ldt_empty(&u)) return 0;
+	if ((oldmode && !u.base_addr && !u.limit) || user_desc_empty(&u)) return 0;
 	return -EINVAL;
 }
 

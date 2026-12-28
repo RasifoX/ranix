@@ -122,10 +122,10 @@ int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handl
 	if (siginfo_wanted) sig_put_siginfo((uint8_t *)(usp + 680), si);
 	sig_fill_ucontext(tf, p, sig, (uint8_t *)(usp + 808), uframe, old_mask);
 	usp = uframe;
-	if (copy_to_user((void *)usp, kframe, sizeof(kframe)) != 0 &&
-	    !(swap_user_retry(usp, sizeof(kframe)) && copy_to_user((void *)usp, kframe, sizeof(kframe)) == 0)) {
+	if (user_frame_write(usp, kframe, sizeof(kframe)) != 0)
 		return -1;
-	}
+	arch_fpu_init(p);        /* the handler starts with a clean FPU, whatever the program had set */
+	arch_fpu_load(p);
 	tf->rsp                  = usp;
 	tf->rdi                  = (uint64_t)sig;
 	if (siginfo_wanted) {
@@ -157,11 +157,9 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	p->sig_mask   = *(uint64_t *)(kf +   0) & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	ctx->rip      = *(uint64_t *)(kf +   8);
 	ctx->rsp      = *(uint64_t *)(kf +  16);
-	/* RFLAGS comes from the untrusted user stack — keep only the user arithmetic
-	 * flags (CF PF AF ZF SF TF DF OF) and force IF=1 / IOPL=0 / reserved bit, so
-	 * a crafted frame can't run ring-3 with interrupts masked or grant itself I/O
-	 * privilege (CS isn't restored, so no ring change, but the flags still matter). */
-	ctx->rflags   = (*(uint64_t *)(kf +  24) & 0x00000CD5UL) | 0x202UL;
+	/* from the untrusted user stack: a crafted frame gets no masked interrupts
+	 * and no I/O privilege */
+	ctx->rflags   = RFLAGS_FROM_USER(*(uint64_t *)(kf +  24));
 	ctx->rax      = *(uint64_t *)(kf +  32);
 	ctx->rbx      = *(uint64_t *)(kf +  40);
 	ctx->rcx      = *(uint64_t *)(kf +  48);
@@ -200,7 +198,7 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	ctx->cs = (g[18] & 0xffff) | 3;
 	ctx->ss = g[18] >> 48 | 3;
 	if (ctx->cs == GDT_USER_CS && !(flags & UC_STRICT_RESTORE_SS) && !seg_stack_ok((uint16_t)ctx->ss)) ctx->ss = GDT_USER_DS;
-	ctx->rflags = (g[17] & 0x00000CD5UL) | 0x202UL;
+	ctx->rflags = RFLAGS_FROM_USER(g[17]);
 	p->sig_mask = umask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 

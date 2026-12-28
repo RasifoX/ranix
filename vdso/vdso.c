@@ -85,7 +85,7 @@ int VNAME(clock_gettime)(int clk, struct vts *ts)
 	/* Only CLOCK_REALTIME is served from vvar. CLOCK_MONOTONIC/BOOTTIME carry a
 	 * per-process time-namespace offset the global vvar can't express, so they
 	 * fall back to the syscall (which applies it). REALTIME is timens-invariant. */
-	int mono = clk == 1 || clk == 7;     /* MONOTONIC, BOOTTIME */
+	int mono = clk == 1 || clk == 4 || clk == 7;     /* MONOTONIC, MONOTONIC_RAW (the same clock here), BOOTTIME */
 	if (clk != 0 /*REALTIME*/ && !(mono && !v->timens_used))
 		return (int)vsyscall2(SYS_clock_gettime_, clk, (long)ts);
 	/* Without a calibrated counter vvar is only the last tick's snapshot, up to
@@ -105,6 +105,9 @@ int VNAME(clock_gettime)(int clk, struct vts *ts)
 		if (!v->cnt_valid)
 			return (int)vsyscall2(SYS_clock_gettime_, clk, (long)ts);
 		uint64_t delta = read_cnt() - v->cnt_base;
+		/* The CPU may read the counter before the loads above it, so before a base
+		 * that is new: that count is the base, not one from the far future. */
+		if ((int64_t)delta < 0) delta = 0;
 		nsec += (int64_t)((delta * v->cnt_mult) >> v->cnt_shift);
 		read_order();
 		if (v->seq != s) continue;

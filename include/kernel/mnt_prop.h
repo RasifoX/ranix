@@ -25,6 +25,8 @@ vfs_mount_t *mnt_prop_holder(mnt_namespace_t *ns, const vfs_dentry_t *d, uint32_
                              const vfs_mount_t *skip);
 /* m's type becomes MS_SHARED, MS_SLAVE, MS_PRIVATE or MS_UNBINDABLE */
 void         mnt_prop_change(vfs_mount_t *m, unsigned long type);
+/* Is the mount o of ns m, or somewhere below it, by the mounts and not by directories? */
+int          mnt_prop_holds(mnt_namespace_t *ns, const vfs_mount_t *m, const vfs_mount_t *o);
 /* ... and, with rec, that of every mount of ns below m */
 void         mnt_prop_change_tree(mnt_namespace_t *ns, vfs_mount_t *m, unsigned long type, int rec);
 /* b, a bind of a tree src shows, starts as src's peer if src is shared and

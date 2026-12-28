@@ -86,6 +86,7 @@ typedef struct {
 	uint64_t       offset;      /* bytes of the file before the device's first */
 	uint64_t       sizelimit;   /* bytes, 0: to the end of the file */
 	uint32_t       flags;       /* LO_FLAGS_* */
+	block_device_t *under;      /* the device the file's bytes are on, NULL: none, or no file */
 	char           file_name[LO_NAME_SIZE];
 } loop_t;
 
@@ -173,10 +174,11 @@ static vfs_file_t *loop_unbind(loop_t *lo)
 	mutex_lock(&lo->bd.lock);      /* no I/O in flight on the file */
 	vfs_file_t *f = lo->file;
 	lo->file = NULL;
+	lo->under = NULL;
 	lo->bd.size_blocks = 0;
 	lo->offset = lo->sizelimit = 0;
 	loop_flags(lo, 0);
-	lo->file_name[0] = '\0';
+	memset(lo->file_name, 0, sizeof(lo->file_name));
 	lo->bd.lba_size = 0;
 	lo->bd.ro = 0;
 	lo->bd.ro_user = 0;
@@ -184,14 +186,38 @@ static vfs_file_t *loop_unbind(loop_t *lo)
 	return f;
 }
 
-/* The loop device a file's bytes are on: the file is its node or a partition's,
- * or lies in a filesystem on it. NULL: on none. */
-static loop_t *loop_under(const vfs_file_t *f)
+/* The device a file's bytes are on: the file is its node, or lies in a
+ * filesystem on it. NULL: on none. */
+static block_device_t *file_under(const vfs_file_t *f)
 {
 	block_device_t *bd = f->inode && S_ISBLK(f->inode->mode) ? f->inode->priv : f->bdev;
-	if (!bd || !block_is_device(bd)) return NULL;
-	while (bd->parent) bd = bd->parent;
-	return loop_owns(bd) ? loop_of(bd) : NULL;
+	return bd && block_is_device(bd) ? bd : NULL;
+}
+
+static block_device_t *loop_lower(block_device_t *bd, int i)
+{
+	return i == 0 ? __atomic_load_n(&loop_of(bd)->under, __ATOMIC_ACQUIRE) : NULL;
+}
+
+/* lo is about to stand on the file of. The same question for whatever other
+ * devices are between the two, mapped disks among them; and from here on others
+ * that ask see it. */
+static int loop_put_on(loop_t *lo, const vfs_file_t *of)
+{
+	block_device_t *bd = file_under(of);
+	mutex_lock(&block_stack_lock);
+	int r = bd ? block_stack_check(&lo->bd, &bd, 1) : 0;
+	if (!r) __atomic_store_n(&lo->under, bd, __ATOMIC_RELEASE);
+	mutex_unlock(&block_stack_lock);
+	return r;
+}
+
+/* The loop device a file's bytes are on, or NULL */
+static loop_t *loop_under(const vfs_file_t *f)
+{
+	block_device_t *bd = file_under(f);
+	while (bd && bd->parent) bd = bd->parent;
+	return bd && loop_owns(bd) ? loop_of(bd) : NULL;
 }
 
 /* The most devices that stand on lo, one on the other. Caller holds loop_ctl. */
@@ -234,6 +260,7 @@ static int loop_bind(loop_t *lo, vfs_file_t *of, uint32_t flags)
 	if (acc == O_RDONLY || (of->mnt_flags & MS_RDONLY)) flags |= LO_FLAGS_READ_ONLY;
 	vfs_file_t *f = vfs_file_reopen(of, (flags & LO_FLAGS_READ_ONLY) ? O_RDONLY : O_RDWR);
 	if (!f) return -EINVAL;
+	if ((r = loop_put_on(lo, f))) { fput(f); return r; }
 
 	mutex_lock(&lo->bd.lock);
 	lo->file = f;
@@ -400,7 +427,9 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 		r = !lo->file ? -ENXIO : !(lo->flags & LO_FLAGS_READ_ONLY) ? -EINVAL : loop_stands_on(lo, of);
 		if (!r && loop_file_bytes(of) != loop_file_bytes(lo->file)) r = -EINVAL;
 		vfs_file_t *nf = r ? NULL : vfs_file_reopen(of, O_RDONLY);
-		if (nf) {
+		if (nf && (r = loop_put_on(lo, nf))) {
+			left = nf;
+		} else if (nf) {
 			mutex_lock(&bd->lock);
 			left = lo->file;
 			lo->file = nf;
@@ -446,6 +475,7 @@ static int loop_add(int n)
 	lo->bd.flush = loop_flush;
 	lo->bd.cache = BLOCK_CACHE_BACK;
 	lo->bd.stacked = 1;
+	lo->bd.lower = loop_lower;
 	lo->bd.ioctl = loop_ioctl;
 	lo->bd.last_close = loop_last_close;
 	lo->bd.priv = lo;
@@ -514,6 +544,7 @@ int loop_backing_file(block_device_t *bd, char *buf, size_t cap)
 
 void loop_init(void)
 {
+	block_major_name(LOOP_MAJOR, "loop");
 	mutex_lock(&loop_ctl);
 	for (int n = 0; n < LOOP_MIN_COUNT; n++) loop_add(n);
 	mutex_unlock(&loop_ctl);

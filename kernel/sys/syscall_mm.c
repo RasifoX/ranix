@@ -59,6 +59,7 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 	if (new_brk < cur) {
 		/* Shrink: free pages above new_brk, and the heap region with them */
 		vm_unmap_region(p, new_brk, cur - new_brk);
+		vm_tables_loosened(vm, new_brk, cur);
 		vm->brk = addr;
 		return addr;
 	}
@@ -127,8 +128,6 @@ static int overcommit_refuses(size_t len, int prot, int flags)
 	if (!acct) return 0;
 	return anon_commit_refused(len);
 }
-
-__attribute__((weak)) uint64_t vm_skip_empty(vm_space_t *vs, uint64_t vaddr) { (void)vs; return vaddr; }
 
 static void unmap_span(process_t *p, uint64_t lo, uint64_t hi)
 {
@@ -217,7 +216,7 @@ static int range_mapped(vm_space_t *vs, uint64_t start, uint64_t end)
 		for (vma_t *v = vs->vmas; v; v = v->next)
 			if (cur >= v->vaddr && cur < v->vaddr + v->size) { cur = v->vaddr + v->size; moved = 1; }
 		if (moved) continue;
-		uint64_t *pte = arch_pte_find(vs, cur);
+		const uint64_t *pte = arch_pte_find(vs, cur);
 		if (!arch_vm_get_paddr(vs->root, cur) && !(pte && swp_pte_is(*pte))) break;
 		cur += PAGE_SIZE;
 	}
@@ -244,7 +243,7 @@ static long mmap_noreplace_check(process_t *p, uint64_t addr, size_t len)
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
 	if (!access_ok((void *)addr, len)) return -ENOMEM;
 	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
-	int hit = arch_vm_get_paddr(p->vm->root, addr) != 0 || swap_pte_at(p->vm, addr);   /* the heap has no VMA */
+	int hit = vm_page_at(p->vm, addr) != 0 || swap_pte_at(p->vm, addr);   /* the heap has no VMA */
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
 	if (!hit) hit = vma_overlaps_locked(p->vm, addr, end);
 	spin_unlock_irq(&p->vm->fault_lock, cf);
@@ -334,7 +333,7 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_1G_SIZE) {
 		uint64_t blk = huge1g_alloc();
-		if (!blk || vm_map_huge_1g(p->vm, v, blk, vmflags) != 0) {
+		if (!blk || vm_map_block(p->vm, v, blk, vmflags, 1) != 0) {
 			if (blk) huge1g_put(blk);
 			for (uint64_t u = va; u < v; u += HUGE_1G_SIZE) vm_unmap(p->vm, u);
 			cgroup_uncharge_mem(p->vm, (long)(len - (v - va)));
@@ -366,7 +365,7 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_PAGE_SIZE) {
 		void *blk = buddy_alloc(9);   /* 2 MB = 512 pages */
-		if (!blk || vm_map_huge(p->vm, v, (uint64_t)blk, vmflags) != 0) {
+		if (!blk || vm_map_block(p->vm, v, (uint64_t)blk, vmflags, 0) != 0) {
 			if (blk) buddy_free((uint64_t)blk, 9);
 			for (uint64_t u = va; u < v; u += HUGE_PAGE_SIZE) vm_unmap(p->vm, u);
 			cgroup_uncharge_mem(p->vm, (long)(len - (v - va)));
@@ -416,7 +415,7 @@ static uint64_t mmap_window_end(void)
 static int page_in_use_locked(process_t *p, uint64_t a)
 {
 	if (arch_vm_get_paddr(p->vm->root, a)) return 1;
-	uint64_t *pte = arch_pte_find(p->vm, a);
+	const uint64_t *pte = arch_pte_find(p->vm, a);
 	return pte && swp_pte_is(*pte);
 }
 
@@ -554,6 +553,7 @@ static vfs_file_t *shmem_file_new(size_t len)
 	f->inode    = in;
 	f->flags    = O_RDWR;
 	f->refcount = 1;
+	in->born_open = 1;
 	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
 	return f;
 }
@@ -616,7 +616,7 @@ static long mmap_file_fop(const mmap_file_t *m)
 			for (uint64_t u = va; u < v; u += PAGE_SIZE) vm_unmap(p->vm, u);
 			return err;
 		}
-		vm_map(p->vm, v, phys, pte_flags);
+		vm_map_one(p->vm, v, phys, pte_flags);
 		file_off += PAGE_SIZE;
 	}
 	uint32_t vf = VMA_USER | vma_prot(m->prot);
@@ -635,6 +635,11 @@ static long mmap_file_copy(const mmap_file_t *m)
 	process_t *p = m->p; vfs_file_t *f = m->f;
 	uint64_t va = m->va; size_t len = m->len;
 	if (!f->inode->fops || !f->inode->fops->read) return -ENODEV;
+	int ro_shared = m->ro_shared;
+	if ((m->flags & MAP_SHARED) && f->inode->fops->no_shared_write) {
+		if (m->prot & PROT_WRITE) return -ENODEV;
+		ro_shared = 1;
+	}
 	/* a private mapping of a regular file: each page read in when touched
 	 * (mm/vm.c, fault_file), into a page of its own. Shared copies stay eager:
 	 * what is written to them goes back through filecopy. */
@@ -648,7 +653,7 @@ static long mmap_file_copy(const mmap_file_t *m)
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) return -ENOMEM;
 	/* a shared writable copy of a file that can give blocks at the first store
 	 * (fops->mkwrite): its pages start read-only, the fault asks the file */
-	int mkwrite = (m->flags & MAP_SHARED) && !m->ro_shared &&   /* PROT_READ too: mprotect may add write */
+	int mkwrite = (m->flags & MAP_SHARED) && !ro_shared &&   /* PROT_READ too: mprotect may add write */
 	              S_ISREG(f->inode->mode) && f->inode->fops->write && f->inode->fops->mkwrite;
 	uint32_t pteflags = mkwrite ? m->vmflags & ~(uint32_t)VM_WRITE : m->vmflags;
 
@@ -671,48 +676,22 @@ static long mmap_file_copy(const mmap_file_t *m)
 		file_off += PAGE_SIZE;
 
 		if (!(m->flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);   /* a private copy */
-		vm_map(p->vm, v, (uint64_t)pg, pteflags);
+		vm_map_one(p->vm, v, (uint64_t)pg, pteflags);
 		if (m->prot & PROT_EXEC) mmap_sync_icache((uint64_t)pg, v);
 	}
 	uint32_t vf = VMA_USER | vma_prot(m->prot);
 	if (m->flags & MAP_SHARED) vf |= VMA_SHARED;
 	if (mkwrite) vf |= VMA_MKWRITE;
-	if (m->ro_shared) vf |= VMA_NOWRITE;
+	if (ro_shared) vf |= VMA_NOWRITE;
 	if (m->noexec) vf |= VMA_NOEXEC;
 	vma_replace(p, va, len, vf);
 	int fr;
-	if ((m->flags & MAP_SHARED) && !m->ro_shared && S_ISREG(f->inode->mode) && f->inode->fops->write &&
+	if ((m->flags & MAP_SHARED) && !ro_shared && S_ISREG(f->inode->mode) && f->inode->fops->write &&
 	    (fr = filecopy_add(p->vm, va, len, f, m->off)) != 0) {
 		vm_unmap_region(p, va, len);
 		return fr;
 	}
 	return (long)va;
-}
-
-/* mremap without MREMAP_MAYMOVE of a copied shared mapping (a file with no page
- * cache: filecopy): the file's next pages copied in right after it, a mapping
- * and a write-back entry of their own, as a grow of an anonymous one adds a
- * VMA (LTP mmap16 on ext4 with 1 KiB blocks). The range is free: the caller
- * looked. */
-static long mremap_grow_copy(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size, uint32_t vf)
-{
-	uint64_t off;
-	vfs_file_t *f = filecopy_file_at(p->vm, old_addr + old_size - PAGE_SIZE, &off);
-	if (!f) return -ENOMEM;
-	long r = -ENOMEM;
-	if (!mmap_over_rlimit(p, new_size - old_size)) {
-		int prot = (vf & VMA_READ ? PROT_READ : 0) | (vf & VMA_WRITE ? PROT_WRITE : 0) |
-		           (vf & VMA_EXEC ? PROT_EXEC : 0);
-		uint32_t vmflags = VM_USER | (prot & PROT_READ ? VM_READ : 0) | (prot & PROT_WRITE ? VM_WRITE : 0) |
-		                   (prot & PROT_EXEC ? VM_EXEC : 0);
-		mmap_file_t m = { .p = p, .f = f, .va = old_addr + old_size, .off = off + PAGE_SIZE,
-		                  .len = new_size - old_size, .prot = prot, .flags = MAP_SHARED,
-		                  .ro_shared = (vf & VMA_NOWRITE) != 0, .vmflags = vmflags,
-		                  .noexec = (vf & VMA_NOEXEC) != 0 };
-		r = mmap_file_copy(&m);
-	}
-	fput(f);
-	return r < 0 ? r : (long)old_addr;
 }
 
 /* File-backed mmap at va: checks the open mode, then maps by the file's kind. */
@@ -728,8 +707,9 @@ static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags
 	if (f->path[0] == '/' && (f->flags & 3) == O_WRONLY) { r = -EACCES; goto out; }
 
 	/* stores through a shared mapping land in the file; files with no path, like
-	 * the io_uring rings, carry no access mode */
-	int ro_shared = (flags & MAP_SHARED) && f->path[0] == '/' && (f->flags & 3) == O_RDONLY;
+	 * the io_uring rings, carry no access mode, unless their kind says so */
+	int has_mode = f->path[0] == '/' || (f->inode->fops && f->inode->fops->mmap_mode);
+	int ro_shared = (flags & MAP_SHARED) && has_mode && (f->flags & 3) == O_RDONLY;
 	if (ro_shared && (prot & PROT_WRITE)) { r = -EACCES; goto out; }
 	/* a memfd sealed against writes: no writable shared mapping (Linux EPERM) */
 	if ((flags & MAP_SHARED) && (prot & PROT_WRITE) && (f->inode->seals & 0x18 /* WRITE, FUTURE_WRITE */)) {
@@ -761,6 +741,8 @@ static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags
 		}
 	}
 	if (ops && ops->mmap_extend && (prot & PROT_WRITE) && (r = ops->mmap_extend(f, off + len)) < 0) goto out;
+	/* a private copy of a device's memory: the copy would read it as RAM */
+	if (ops && ops->mmap_page && ops->mmap_keep_pages && !(flags & MAP_SHARED)) { r = -EINVAL; goto out; }
 	if (ops && ops->mmap_page)
 		r = mmap_file_pages(&m);
 	else if (ops && (ops->mmap || ops->mmap_pa) && (!ops->mmap_cacheable || (flags & MAP_SHARED)))
@@ -848,7 +830,7 @@ static long sys_remap_file_pages(uint64_t start, size_t size, int prot, uint64_t
 
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
-	if ((off & (PAGE_SIZE - 1)) || (int64_t)off < 0) return -EINVAL;
+	if (off & (PAGE_SIZE - 1)) return -EINVAL;
 	/* Linux looks the file up before any other check (ksys_mmap_pgoff) */
 	uint64_t align = 0;
 	int secret = 0;
@@ -859,7 +841,7 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 		secret = f->inode->secretmem;
 		fput(f);
 	} else if (mmap_wants_huge(prot, flags)) align = mmap_huge_size(flags);
-	if (len == 0 || off + len < off) return -EINVAL;
+	if (len == 0) return -EINVAL;
 	if (!(flags & (MAP_SHARED | MAP_PRIVATE))) return -EINVAL;
 	/* memfd_secret's file, as Linux's secretmem_mmap: shared only, and locked
 	 * (the memlock limit is checked below, as for MAP_LOCKED) */
@@ -872,6 +854,13 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	}
 	if ((flags & MAP_FIXED) && (addr & (PAGE_SIZE - 1))) return -EINVAL;
 	if (len >= USER_SPAN) return -ENOMEM;   /* more than all of user space; rounding must not wrap */
+	/* mmap(2), EOVERFLOW: a file's offsets are signed, and the whole pages of
+	 * the range, its last one too, lie below their end */
+	if (!(flags & MAP_ANONYMOUS)) {
+		const uint64_t end = ~0ULL >> 1;
+		uint64_t whole = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+		if (off > end || whole > end - off) return -EOVERFLOW;
+	}
 	/* mapped in larger units (hugetlbfs, MAP_HUGETLB): checked before anything is
 	 * unmapped, so a refused MAP_FIXED leaves the old mapping (LTP hugemmap19),
 	 * and one that is taken replaces nothing outside its range */
@@ -960,6 +949,7 @@ static long munmap_locked(process_t *p, uint64_t addr, size_t len)
 	 * win the fault lookup with the old region's permissions — glibc's malloc and
 	 * ld.so unmap sub-ranges of larger reservations constantly. */
 	vm_unmap_region(p, addr, len);
+	vm_tables_loosened(p->vm, addr, addr + len);
 	return 0;
 }
 
@@ -972,27 +962,14 @@ static long sys_munmap(uint64_t addr, size_t len)
 	return r;
 }
 
-/* One page of mprotect, decided and written under fault_lock: reclaim may turn
- * any present entry into a swap entry (kernel/mm/reclaim.c), and a page read
- * without the lock and mapped back after that would be mapped while freed.
- * 0: remapped, or out on swap; 1: nothing there. */
-static int mprotect_pte(process_t *p, uint64_t va)
-{
-	swap_test_race(p->vm, va);   /* test kernels: reclaim strikes here (PR_RANIX_TEST_HOOK) */
-	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-	int empty = vm_protect_page(p->vm, va);
-	spin_unlock_irq(&p->vm->fault_lock, lf);
-	return empty;
-}
-
-/* Map the fresh page pg at va if the entry is still empty. 0: something got
- * there first; the caller frees pg. */
+/* Map the fresh page pg at va if the entry is still empty and its region still
+ * there (a sibling may have unmapped or moved it). 0: not; the caller frees pg. */
 static int mprotect_fill(process_t *p, uint64_t va, uint64_t pg, uint32_t fl)
 {
 	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-	uint64_t *pte = arch_pte_find(p->vm, va);
-	int ok = !arch_vm_get_paddr(p->vm->root, va) && !(pte && swp_pte_is(*pte));
-	if (ok) vm_map(p->vm, va, pg, fl);
+	const uint64_t *pte = arch_pte_find(p->vm, va);
+	int ok = vma_find_locked(p->vm, va) && !arch_vm_get_paddr(p->vm->root, va) && !(pte && swp_pte_is(*pte));
+	if (ok && vm_map(p->vm, va, pg, fl)) ok = 0;
 	spin_unlock_irq(&p->vm->fault_lock, lf);
 	return ok;
 }
@@ -1021,7 +998,7 @@ static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int
 	return 0;
 }
 
-static long sys_mprotect(uint64_t addr, size_t len, int prot)
+static long mprotect_locked(uint64_t addr, size_t len, int prot)
 {
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
 	if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC | 0x03000000 /* GROWSDOWN/UP */)) return -EINVAL;
@@ -1055,10 +1032,12 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 	if (refuse) { spin_unlock_irq(&p->vm->fault_lock, vf); return refuse; }
 	/* the VMAs in the range, in address order from the first ending past addr
 	 * (a split's right piece starts at the range's end and stops the walk) */
-	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {
+	uint64_t end = addr;      /* up to the first gap: what lies past one stays as it is (Linux) */
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr <= end && end < addr + len; v = v->next) {
 		uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
 		uint64_t lo = addr > vstart ? addr : vstart;
 		uint64_t hi = (addr + len) < vend ? (addr + len) : vend;
+		end = hi;
 		/* only the protection changes: mlock, MADV_DONTFORK/WIPEONFORK/DONTDUMP
 		 * and the rest stay (they were dropped, so an mlocked range was
 		 * unlocked by an mprotect) */
@@ -1066,52 +1045,33 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 		if (vstart == lo && vend == hi) v->flags = newf;      /* whole VMA */
 		else vma_split_locked(p->vm, v, lo, hi, newf);        /* carve out the middle */
 	}
-	vma_merge_locked(p->vm, addr, addr + len);   /* back to alike neighbours: one again */
+	if (end > addr) vma_merge_locked(p->vm, addr, end);   /* back to alike neighbours: one again */
 	spin_unlock_irq(&p->vm->fault_lock, vf);
 
-	/* PTEs are updated after the VMA flags are already published, one page at
-	 * a time under fault_lock (mprotect_pte).
-	 * A sibling faulting in the gap sees the new VMA prot: if the page is still
-	 * open a read just succeeds, and once it is closed (PROT_NONE: the page and
-	 * what it holds stay) the VMA denies the access. */
-	for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
-		if (mprotect_pte(p, va) == 0)
-			continue;   /* remapped, or out on swap: it comes back with the VMA's new protection */
-		{
-			/* An untouched anonymous page faults in with the VMA's new
-			 * protection, so skip the rest of that VMA instead of filling it. */
-			/* the VMA here, found in the tree under fault_lock and copied out (the
-			 * list was walked from its head, unlocked: a sibling's munmap could
-			 * free what it read, and 20000 mappings made each call 0.1 ms) */
-			uint64_t mf = spin_lock_irq(&p->vm->fault_lock);
-			vma_t *mv = vma_find_locked(p->vm, va);
-			uint64_t m_end = mv ? mv->vaddr + mv->size : 0;
-			spin_unlock_irq(&p->vm->fault_lock, mf);
-			/* nothing there: refuse, or this fills all of an address range with pages */
-			if (!mv) { arch_tlb_flush_range(p->vm, addr, addr + len); return -ENOMEM; }
-			if (prot == 0) continue;
-			/* An absent page is never filled here: it faults in later with
-			 * the new protection, from the file for a file's page (a zero
-			 * page there hid the file's data: LTP mremap06 read 0 from a page
-			 * mprotect had made read-only), a zero page for anonymous memory,
-			 * charged to whoever touches it. Filling the range committed all
-			 * of a PROT_NONE reservation the moment it was opened up. The rest
-			 * of the region may still hold pages to reprotect, file or not. */
-			uint64_t end = m_end < addr + len ? m_end : addr + len;
-			for (uint64_t x = va + PAGE_SIZE; x < end; x += PAGE_SIZE) {
-				if ((end - x) > (1UL << 30)) break;   /* huge reservation: assume untouched */
-				mprotect_pte(p, x);
-			}
-			va = end - PAGE_SIZE;
-		}
-	}
+	/* The pages after the regions' flags: a sibling faulting in the gap sees the
+	 * new protection. If the page is still open a read just succeeds, and once it
+	 * is closed (PROT_NONE: the page and what it holds stay) the region denies the
+	 * access. An absent page is never filled here: it faults in later with the new
+	 * protection, from the file for a file's page (a zero page there hid the
+	 * file's data: LTP mremap06), a zero page for anonymous memory, charged to
+	 * whoever touches it. */
+	vm_protect_range(p->vm, addr, end);
+	/* a sibling thread on another CPU keeps a stale (e.g. still writable) entry
+	 * until told */
+	if (end > addr) arch_tlb_flush_range(p->vm, addr, end);
+	return end < addr + len ? -ENOMEM : 0;
+}
 
-	/* vm_map only flushed the local TLB; a sibling thread on another CPU keeps a
-	 * stale (e.g. still-writable) entry for the reprotected range. Shoot them
-	 * down so the new protection takes effect everywhere. */
-	arch_tlb_flush_range(p->vm, addr, addr + len);
-
-	return 0;
+/* Under map_lock, as every call that changes the layout: the regions take their
+ * new rights first and the pages one by one after that, and a mremap in between
+ * carried pages with the old rights to where this did not look for them. */
+static long sys_mprotect(uint64_t addr, size_t len, int prot)
+{
+	vm_space_t *vs = task_current()->vm;
+	if (mutex_lock_killable(&vs->map_lock)) return -EINTR;
+	long r = mprotect_locked(addr, len, prot);
+	mutex_unlock(&vs->map_lock);
+	return r;
 }
 
 #define MADV_NORMAL     0
@@ -1163,6 +1123,7 @@ static int thp_freeze(process_t *p, uint64_t va, uint64_t *pte)
 	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
 	uint32_t flags = thp_span_locked(p, va);
 	int n = 0;
+	if (arch_pte_own(p->vm, va, NULL)) flags = 0;   /* a table fork shared: whose pages they are shows in a copy */
 	for (; flags && n < 512; n++) {
 		uint64_t v = va + (uint64_t)n * PAGE_SIZE, pa = arch_vm_get_paddr(p->vm->root, v);
 		page_t *pg = pa ? paddr_to_page(pa) : NULL;
@@ -1170,6 +1131,7 @@ static int thp_freeze(process_t *p, uint64_t va, uint64_t *pte)
 		pte[n] = *arch_pte_find(p->vm, v);
 	}
 	spin_unlock_irq(&p->vm->fault_lock, lf);
+	vm_tables_settle(p->vm);
 	return n;
 }
 
@@ -1192,11 +1154,11 @@ static void thp_collapse(process_t *p, uint64_t va)
 	 * pages go once the TLBs are flushed. */
 	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
 	uint32_t flags = thp_span_locked(p, va);
-	ok = ok && flags;
+	uint64_t *w = NULL;
+	ok = ok && flags && !arch_pte_own(p->vm, va, &w) && w;   /* a fork since: its pages are shared now */
 	for (int j = 0; ok && j < 512; j++) {
-		uint64_t *e = arch_pte_find(p->vm, va + (uint64_t)j * PAGE_SIZE);
 		old[j] = arch_vm_get_paddr(p->vm->root, va + (uint64_t)j * PAGE_SIZE);
-		page_t *pg = e && *e == pte[j] && old[j] ? paddr_to_page(old[j]) : NULL;
+		page_t *pg = w[j] == pte[j] && old[j] ? paddr_to_page(old[j]) : NULL;
 		ok = pg && pg->refcount == 1;
 		if (ok)
 			memcpy((void *)PHYS_TO_VIRT((uint64_t)blk + (uint64_t)j * PAGE_SIZE),
@@ -1205,15 +1167,17 @@ static void thp_collapse(process_t *p, uint64_t va)
 	/* empty the leaf entries (each drops from this CPU's TLB), then the 2 MB
 	 * entry replaces their table, which vm_map_huge frees */
 	for (int j = 0; ok && j < 512; j++) {
-		uint64_t v = va + (uint64_t)j * PAGE_SIZE;
-		arch_pte_set(p->vm, v, arch_pte_find(p->vm, v), 0);
+		arch_pte_set(p->vm, va + (uint64_t)j * PAGE_SIZE, w + j, 0);
 	}
 	if (ok && vm_map_huge(p->vm, va, (uint64_t)blk, flags) != 0) {
 		for (int j = 0; j < 512; j++)            /* no 2 MB entry: the pages go back */
 			vm_map(p->vm, va + (uint64_t)j * PAGE_SIZE, old[j], flags);
 		ok = 0;
 	}
+	uint64_t table = p->vm->pt_unhooked;     /* theirs, which the 2 MB entry replaced */
+	p->vm->pt_unhooked = 0;
 	spin_unlock_irq(&p->vm->fault_lock, lf);
+	vm_tables_settle(p->vm);
 	if (!ok) {
 		if (blk) buddy_free((uint64_t)blk, 9);
 		cgroup_uncharge_mem(p->vm, HUGE_PAGE_SIZE);
@@ -1221,6 +1185,7 @@ static void thp_collapse(process_t *p, uint64_t va)
 		return;
 	}
 	arch_tlb_flush_range(p->vm, va, va + HUGE_PAGE_SIZE);
+	if (table) vm_table_gone(p->vm, table);
 	for (int j = 0; j < 512; j++)
 		user_page_unmapped(p->vm, old[j]);
 	kfree(pte);
@@ -1301,12 +1266,12 @@ static void mm_fill(process_t *p, uint64_t addr, size_t len, int zero_fill)
 		}
 		uint32_t vfl = anon_vma_at(p, va, NULL);
 		if (!vfl && file_vma_at(p, va)) {   /* a file's page: the fault path reads it */
-			if (!arch_vm_get_paddr(p->vm->root, va)) vm_handle_fault_irq(va, 0, 1);
+			if (!vm_page_at(p->vm, va)) vm_handle_fault_irq(va, 0, 1);
 			continue;
 		}
 		if (!vfl) { va = vma_next_after(p, va); continue; }
 		if (!(vfl & (VMA_READ | VMA_WRITE | VMA_EXEC))) continue;   /* PROT_NONE; write implies read */
-		if (arch_vm_get_paddr(p->vm->root, va)) continue;
+		if (vm_page_at(p->vm, va)) continue;
 		if (swap_fault_at(p->vm, va, 0) != 0) continue;   /* was out on swap: read back in */
 		if (!zero_fill) continue;
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return;
@@ -1643,22 +1608,16 @@ static long madv_remote(vm_space_t *vs, uint64_t addr, size_t len, int advice)
 }
 
 /* The process a pidfd names, held (proc_put); -EBADF for no pidfd, -ESRCH
- * once it has exited or its pid names a later process */
+ * once it has exited */
 static process_t *pidfd_task(int pidfd, long *err)
 {
-	vfs_file_t *f = fget(task_current()->fds, pidfd);
-	if (!f) { *err = -EBADF; return NULL; }
 	process_t *t = NULL;
-	if (!f->inode || f->inode->fops != &pidfd_fops || !f->inode->priv) *err = -EBADF;
-	else {
-		t = proc_get((pid_t)(uint64_t)f->inode->priv);
-		if (t && (t->start_tick > f->inode->ino || t->state == PROC_ZOMBIE || t->state == PROC_DEAD)) {
-			proc_put(t);
-			t = NULL;
-		}
-		if (!t) *err = -ESRCH;
+	int r = pidfd_get(pidfd, &t, NULL);
+	if (t && (t->state == PROC_ZOMBIE || t->state == PROC_DEAD)) {
+		proc_put(t);
+		t = NULL;
 	}
-	fput(f);
+	if (!t) *err = r ? r : -ESRCH;
 	return t;
 }
 
@@ -1669,9 +1628,9 @@ static long sys_process_madvise(int pidfd, const iovec_t *vec, unsigned long vle
 	if (err) return err;
 	process_t *t = pidfd_task(pidfd, &err);
 	if (!t) return err;
-	int may = ptrace_may_access(t);
-	vm_space_t *vs = may ? proc_get_vm((pid_t)t->pid) : NULL;
-	if (!vs) err = may ? -ESRCH : -EACCES;
+	int e = 0;
+	vm_space_t *vs = task_access_vm(t, &e);
+	if (!vs) err = e == -EPERM ? -EACCES : e;
 	proc_put(t);
 	if (!vs) return err;
 	int self = vs == task_current()->vm;

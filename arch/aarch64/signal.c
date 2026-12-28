@@ -26,12 +26,6 @@ typedef struct { uint64_t fp, lr; } frame_record_t;
 /* the frame, the record above it, and the most the 16-byte alignment skips */
 unsigned long arch_sigframe_max(void) { return SIGFRAME_SIZE + sizeof(frame_record_t) + 16; }
 
-static int frame_write(uint64_t to, const void *from, size_t n)
-{
-	if (copy_to_user((void *)to, from, n) == 0) return 0;
-	return swap_user_retry(to, n) && copy_to_user((void *)to, from, n) == 0 ? 0 : -1;
-}
-
 static void frame_fill(sigframe_t *f, const arch_context_t *tf, process_t *p, int sig, uint64_t old_mask)
 {
 	sig_ucontext_t *uc = &f->uc;
@@ -73,7 +67,7 @@ int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handl
 	int info = (sa->sa_flags & SA_SIGINFO) != 0;
 	if (info) sig_put_siginfo(f.info, si);
 	frame_record_t fr = { tf->regs[29], tf->regs[30] };
-	if (frame_write(usp, &f, sizeof f) || frame_write(rec, &fr, sizeof fr)) return -1;
+	if (user_frame_write(usp, &f, sizeof f) || user_frame_write(rec, &fr, sizeof fr)) return -1;
 
 	tf->regs[0] = (uint64_t)sig;
 	if (info) {

@@ -9,6 +9,11 @@
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/mmu.h>
 
+void textsnap_init(textsnap_t *sn)
+{
+	*sn = (textsnap_t){ .lock = MUTEX_INIT };
+}
+
 void textsnap_drop(textsnap_t *sn)
 {
 	if (sn && sn->phys) buddy_free(sn->phys, sn->order);
@@ -41,17 +46,27 @@ static int textsnap_render(textsnap_t *sn, textsnap_fill_t fill, void *arg, int 
 	}
 }
 
-ssize_t textsnap_read(textsnap_t *sn, vfs_file_t *f, void *ubuf, size_t len,
-                      textsnap_fill_t fill, void *arg, int max_order)
+static ssize_t read_locked(textsnap_t *sn, vfs_file_t *f, void *ubuf, size_t len,
+                           textsnap_fill_t fill, void *arg, int max_order)
 {
-	if (f->pos == 0 || !sn->phys) {
+	off_t pos = __atomic_load_n(&f->pos, __ATOMIC_RELAXED);   /* once: an lseek beside a read moves it */
+	if (pos == 0 || !sn->phys) {
 		int r = textsnap_render(sn, fill, arg, max_order);
 		if (r < 0) return r;
 	}
-	if (f->pos < 0 || f->pos >= (off_t)sn->len) return 0;
-	size_t avail = (size_t)(sn->len - f->pos);
+	if (pos < 0 || pos >= (off_t)sn->len) return 0;
+	size_t avail = (size_t)(sn->len - pos);
 	if (len > avail) len = avail;
-	if (fop_copy_to(ubuf, (char *)PHYS_TO_VIRT(sn->phys) + f->pos, len) != 0) return -EFAULT;
-	f->pos += (off_t)len;
+	if (fop_copy_to(ubuf, (char *)PHYS_TO_VIRT(sn->phys) + pos, len) != 0) return -EFAULT;
+	f->pos = pos + (off_t)len;
 	return (ssize_t)len;
+}
+
+ssize_t textsnap_read(textsnap_t *sn, vfs_file_t *f, void *ubuf, size_t len,
+                      textsnap_fill_t fill, void *arg, int max_order)
+{
+	if (mutex_lock_killable(&sn->lock)) return -EINTR;
+	ssize_t r = read_locked(sn, f, ubuf, len, fill, arg, max_order);
+	mutex_unlock(&sn->lock);
+	return r;
 }

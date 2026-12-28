@@ -67,6 +67,8 @@ static int cred_in_group(const void *c, uint32_t gid) { return fs_in_group(c, gi
 
 int vfs_inode_permission(const fs_cred_t *c, vfs_inode_t *in, int mask)
 {
+	int own = in->iops && in->iops->permission ? in->iops->permission(in, mask) : 1;
+	if (own <= 0) return own;
 	/* The owner has the mode's owner bits. A group class with no bit set is taken as
 	 * no ACL, as Linux takes it: acl(5) would have a named user refused by the empty
 	 * mask, where here they are everyone else. */

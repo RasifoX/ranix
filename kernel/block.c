@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/ino.h>
 #include <kernel/block.h>
 #include <kernel/scsi.h>
 #include <kernel/psi.h>
@@ -57,20 +58,29 @@ static int block_may_sleep(void)
 }
 
 #define BLOCK_WAIT_SPIN_NS  20000ULL      /* a cached answer comes within this */
-#define BLOCK_WAIT_STEP_MAX 2000000ULL    /* the longest sleep between looks */
+#define BLOCK_WAIT_STEP_MIN 50000ULL      /* a sleep between looks: an eighth of the wait so far, */
+#define BLOCK_WAIT_STEP_MAX 2000000ULL    /* so that an answer is seen at most that much late */
 
-int block_wait(int (*done)(void *arg), void *arg, uint64_t timeout_ns)
+int block_wait_spin(int (*done)(void *arg), void *arg, uint64_t timeout_ns, uint64_t spin_ns)
 {
-    uint64_t start = mono_ns(), step = 50000;
+    uint64_t start = mono_ns();
     int sleepy = block_may_sleep();
     for (;;) {
         if (done(arg)) return 0;
         uint64_t now = mono_ns();
         if (now - start >= timeout_ns) return done(arg) ? 0 : -ETIMEDOUT;
-        if (!sleepy || now - start < BLOCK_WAIT_SPIN_NS) { cpu_relax(); continue; }
+        uint64_t spun = now - start;
+        if (!sleepy || spun < BLOCK_WAIT_SPIN_NS || (spun < spin_ns && !sched_cpu_wanted())) { cpu_relax(); continue; }
+        uint64_t step = spun / 8;
+        if (step < BLOCK_WAIT_STEP_MIN) step = BLOCK_WAIT_STEP_MIN;
+        if (step > BLOCK_WAIT_STEP_MAX) step = BLOCK_WAIT_STEP_MAX;
         task_sleep_until_ns(now + step);
-        if (step < BLOCK_WAIT_STEP_MAX) step *= 2;
     }
+}
+
+int block_wait(int (*done)(void *arg), void *arg, uint64_t timeout_ns)
+{
+    return block_wait_spin(done, arg, timeout_ns, BLOCK_WAIT_SPIN_NS);
 }
 
 enum { BIO_READ, BIO_WRITE, BIO_FLUSH };
@@ -114,6 +124,7 @@ int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
     if (!dev || !dev->read) return -EIO;
     if (!block_in_range(dev, lba, count)) return -EIO;
     unsigned psi = psi_enter(PSI_IO);
+    if (dev->ready) dev->ready(dev);
     mutex_lock(&dev->lock);
     uint64_t t0 = arch_mono_ns();
     int r = block_cmd(dev, BIO_READ, lba, buf, count);
@@ -127,10 +138,11 @@ int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
 }
 
 /* The driver call, for a request the protection check has passed. */
-static int block_write_through(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
+int block_write_through(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
 {
-    if (!block_in_range(dev, lba, count)) return -EIO;
+    if (!dev->drv_write || !block_in_range(dev, lba, count)) return -EIO;
     unsigned psi = psi_enter(PSI_IO);
+    if (dev->ready) dev->ready(dev);
     mutex_lock(&dev->lock);
     uint64_t t0 = arch_mono_ns();
     int r = block_cmd(dev, BIO_WRITE, lba, (void *)buf, count);
@@ -296,10 +308,36 @@ static ssize_t blkdev_write(vfs_file_t *f, const void *buf, size_t len)
 #define BLKSSZGET      0x1268
 #define BLKGETDISKSEQ  0x80081280u   /* _IOR(0x12, 128, __u64) */
 #define BLKGETSIZE64   0x80081272u
+#define BLKZEROOUT     0x127F
 #define BLKRANIXALLOW  0x12F0
 #define BLK_ID_MAX     64
 
 static void ro_set_children(block_device_t *dev, int ro);
+
+/* BLKZEROOUT (linux/fs.h): { start, length } in bytes, whole logical blocks
+ * inside the device, are zero on the disk when it returns. LVM clears the start
+ * of a new volume with it. */
+static int blkdev_zero_range(vfs_file_t *f, block_device_t *bd, const void *ua)
+{
+    uint64_t r[2], ss = bd->lba_size ? bd->lba_size : BLOCK_SIZE, total = bd->size_blocks * BLOCK_SIZE;
+    if ((f->flags & 3) == O_RDONLY) return -EBADF;
+    if (bd->ro) { bd->ro_denied++; return -EPERM; }
+    if (copy_from_user(r, ua, sizeof r)) return -EFAULT;
+    if (r[0] % ss || r[1] % ss || !r[1] || r[0] >= total || r[1] > total - r[0]) return -EINVAL;
+    uint8_t *zero = kmalloc(BLKDEV_BULK_BYTES);
+    if (!zero) return -ENOMEM;
+    memset(zero, 0, BLKDEV_BULK_BYTES);
+    int e = 0;
+    while (r[1] && !e) {
+        uint64_t n = r[1] > BLKDEV_BULK_BYTES ? BLKDEV_BULK_BYTES : r[1];
+        e = kloop_should_stop() ? -EINTR :
+            block_write(bd, r[0] / BLOCK_SIZE, zero, n / BLOCK_SIZE) ? -EIO : 0;
+        r[0] += n;
+        r[1] -= n;
+    }
+    kfree(zero);
+    return e ? e : block_flush(bd);
+}
 
 static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
@@ -340,6 +378,8 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         uint64_t v = (bd->parent ? bd->parent : bd)->diskseq;
         return copy_to_user(ua, &v, sizeof(v)) ? -14 : 0;
     }
+    case BLKZEROOUT:
+        return blkdev_zero_range(f, bd, ua);
     case BLKSSZGET: {
         int v = bd->lba_size ? (int)bd->lba_size : BLOCK_SIZE;
         return copy_to_user(ua, &v, sizeof(v)) ? -14 : 0;
@@ -393,13 +433,15 @@ static int blkdev_open(vfs_inode_t *inode, vfs_file_t *f, int flags)
 {
     block_device_t *bd = inode ? inode->priv : NULL;
     if (!bd) return 0;
-    if (flags & O_EXCL) {
-        int r = block_excl_claim(bd, f);
-        if (r) return r;
-        f->priv = f;
-    }
+    /* a user first, then the look: block_device_retire does it the other way round */
     block_get(bd);
-    return 0;
+    int r = __atomic_load_n(&bd->gone, __ATOMIC_SEQ_CST) ? -ENXIO : 0;
+    if (!r && (flags & O_EXCL)) {
+        r = block_excl_claim(bd, f);
+        if (!r) f->priv = f;
+    }
+    if (r) block_put(bd);
+    return r;
 }
 
 static int blkdev_close(vfs_file_t *f)
@@ -444,6 +486,7 @@ int block_flush(block_device_t *dev)
     while (dev->parent) dev = dev->parent;
     if (!dev->flush) return 0;
     int rc = 0;
+    if (dev->ready) dev->ready(dev);
     /* a second caller must not see dirty clear before this flush has finished,
      * and I/O must queue behind it: a drive flush can take long enough to look
      * like a deadlock to anything spinning on the device */
@@ -627,35 +670,125 @@ int block_device_register(block_device_t *dev)
                 dev->name);
 
     dev->lock     = (mutex_t)MUTEX_INIT;
+    dev->born     = ino_serial();
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
     dev->nr_flushes = dev->flush_ns = 0;
     if (!dev->parent) block_new_medium(dev);
 
     /* the number is the device's from here on: its node, st_rdev and
      * /sys/block/NAME/dev, /sys/dev/block/MAJ:MIN all say the same */
-    if (!dev->kernel_only && !dev->devno)
+    if (!dev->kernel_only && !dev->devno) {
         dev->devno = (uint32_t)((8 << 8) | (blkdev_minor++ & 0xff));
+        block_major_name(8, "sd");
+    }
     if (!dev->kernel_only)
         devfs_register_device_priv(dev->name, S_IFBLK | 0660, (dev_t)dev->devno,
                                    &blkdev_fops, dev);
+    if (dev->can_go) devfs_node_can_go(dev->name);
 
     uint64_t f = spin_lock_irq(&block_lock);
     if (dev_cnt >= dev_cap) {
         int new_cap = dev_cap ? dev_cap * 2 : BLKDEV_INIT_CAP;
         block_device_t **nb = kmalloc((size_t)new_cap * sizeof(block_device_t *));
         if (!nb) { spin_unlock_irq(&block_lock, f); return -1; }
-        if (devices) {
-            memcpy(nb, devices, (size_t)dev_cnt * sizeof(block_device_t *));
-            kfree(devices);
-        }
+        /* the old array stays: devices[] is walked without the lock */
+        if (devices) memcpy(nb, devices, (size_t)dev_cnt * sizeof(block_device_t *));
         devices = nb;
         dev_cap = new_cap;
     }
+    dev->index = dev_cnt;
     devices[dev_cnt++] = dev;
     spin_unlock_irq(&block_lock, f);
     if (dev->scsi && !dev->parent && !dev->kernel_only) scsi_bsg_register(dev);
     sysfs_block_uevent(dev, "add");   /* udevd, if it listens, makes its links */
     return 0;
+}
+
+int block_device_retire(block_device_t *dev)
+{
+    /* an open or a mount counts itself first and looks at gone then, so one of
+     * the two sees the other */
+    __atomic_store_n(&dev->gone, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&dev->users, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&dev->gone, 0, __ATOMIC_SEQ_CST);
+        return -EBUSY;
+    }
+    if (!dev->kernel_only) devfs_node_leave(dev->name);
+    return 0;
+}
+
+int block_device_return(block_device_t *dev)
+{
+    if (!dev->gone) return -EBUSY;
+    dev->size_blocks = 0;
+    dev->dirty = 0;
+    dev->ro_user = 0;
+    dev->ra_set = 0;
+    dev->io_timeout_fail = 0;
+    dev->ro_denied = dev->nr_timeouts = 0;
+    dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
+    block_new_medium(dev);
+    dev->born = ino_serial();
+    __atomic_store_n(&dev->gone, 0, __ATOMIC_SEQ_CST);
+    if (!dev->kernel_only) devfs_node_return(dev->name, S_IFBLK | 0660);
+    sysfs_block_uevent(dev, "add");
+    return 0;
+}
+
+/* ── devices on devices ─────────────────────────────────────── */
+
+mutex_t block_stack_lock = MUTEX_INIT;
+
+static block_device_t *disk_of(block_device_t *dev)
+{
+    while (dev->parent) dev = dev->parent;
+    return dev;
+}
+
+/* Marks, one byte a device: the disks whose storage dev is on */
+static int mark_lower(block_device_t *dev, uint8_t *mark)
+{
+    block_device_t *l;
+    int any = 0;
+    for (int i = 0; dev->lower && (l = dev->lower(dev, i)); i++) any = mark[disk_of(l)->index] = 1;
+    return any;
+}
+
+static int stands_on_marked(block_device_t *dev, const uint8_t *mark)
+{
+    block_device_t *l;
+    for (int i = 0; dev->lower && (l = dev->lower(dev, i)); i++) if (mark[disk_of(l)->index]) return 1;
+    return 0;
+}
+
+/* Layer by layer, so a disk reached in many ways costs no more than one. */
+int block_stack_check(block_device_t *top, block_device_t *const *disks, int n)
+{
+    int cnt = dev_cnt, deep = 1, r = 0;
+    uint8_t *mark = kmalloc((size_t)cnt * 2);
+    if (!mark) return -ENOMEM;
+    uint8_t *next = mark + cnt;
+    memset(mark, 0, (size_t)cnt);
+    for (int i = 0; i < n; i++) mark[disk_of(disks[i])->index] = 1;
+    for (int any = n > 0; any && !r; deep++) {          /* what is below */
+        if (mark[top->index]) r = -EINVAL;
+        if (deep > BLOCK_STACK_MAX) r = -ELOOP;
+        any = 0;
+        memset(next, 0, (size_t)cnt);
+        for (int i = 0; i < cnt; i++) if (mark[i] && mark_lower(devices[i], next)) any = 1;
+        memcpy(mark, next, (size_t)cnt);
+    }
+    memset(mark, 0, (size_t)cnt);
+    mark[top->index] = 1;
+    for (int any = 1; any && !r; deep += any) {         /* what is on top already */
+        if (deep > BLOCK_STACK_MAX) r = -ELOOP;
+        any = 0;
+        memset(next, 0, (size_t)cnt);
+        for (int i = 0; i < cnt; i++) if (stands_on_marked(devices[i], mark)) any = next[i] = 1;
+        memcpy(mark, next, (size_t)cnt);
+    }
+    kfree(mark);
+    return r;
 }
 
 typedef struct {
@@ -835,13 +968,14 @@ static void fs_count(block_device_t *dev, int delta)
 
 int block_fs_claim(block_device_t *dev)
 {
+    block_get(dev);
     uint64_t f = spin_lock_irq(&block_lock);
-    int ok = !dev->excl && !dev->sub_excl && !ancestors_hold(dev, 0);
+    int ok = !dev->excl && !dev->sub_excl && !ancestors_hold(dev, 0) &&
+             !__atomic_load_n(&dev->gone, __ATOMIC_SEQ_CST);
     if (ok) fs_count(dev, 1);
     spin_unlock_irq(&block_lock, f);
-    if (!ok) return -EBUSY;
-    block_get(dev);
-    return 0;
+    if (!ok) block_put(dev);
+    return ok ? 0 : -EBUSY;
 }
 
 void block_fs_get(block_device_t *dev)
@@ -882,12 +1016,39 @@ void block_excl_release(block_device_t *dev, const void *holder)
     spin_unlock_irq(&block_lock, f);
 }
 
+int block_hold(block_device_t *dev, const void *holder)
+{
+    block_get(dev);
+    int r = __atomic_load_n(&dev->gone, __ATOMIC_SEQ_CST) ? -ENXIO : 0;
+    if (!r) {
+        uint64_t f = spin_lock_irq(&block_lock);
+        int again = dev->excl == holder;
+        if (again) dev->excl_n++;
+        spin_unlock_irq(&block_lock, f);
+        if (!again) r = block_excl_claim(dev, holder);
+    }
+    if (r) block_put(dev);
+    return r;
+}
+
+void block_let_go(block_device_t *dev, const void *holder)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    int more = dev->excl == holder && dev->excl_n > 0;
+    if (more) dev->excl_n--;
+    spin_unlock_irq(&block_lock, f);
+    if (!more) block_excl_release(dev, holder);
+    block_put(dev);
+}
+
 void block_device_rebind(block_device_t *dev)
 {
     uint64_t f = spin_lock_irq(&block_lock);
     for (int i = 0; i < dev_cnt; i++) {
         block_device_t *c = devices[i];
-        if (c->parent == dev) c->size_blocks = 0;   /* gone until the probe finds it again */
+        if (c->parent != dev) continue;
+        c->size_blocks = 0;   /* gone until the probe finds it again */
+        c->born = ino_serial();
     }
     dev->gpt_disk[0] = '\0';
     dev->part_uuid[0] = '\0';
@@ -903,7 +1064,7 @@ block_device_t *block_device_find(const char *name)
 {
     uint64_t f = spin_lock_irq(&block_lock);
     for (int i = 0; i < dev_cnt; i++) {
-        if (strcmp(devices[i]->name, name) == 0) {
+        if (!devices[i]->gone && strcmp(devices[i]->name, name) == 0) {
             spin_unlock_irq(&block_lock, f);
             return devices[i];
         }
@@ -921,6 +1082,51 @@ block_device_t *block_device_find_part(const char *label)
         if (strcmp(devices[i]->part_name, label) == 0) found = devices[i];
     spin_unlock_irq(&block_lock, f);
     return found;
+}
+
+block_device_t *block_device_by_devno(uint32_t devno)
+{
+    block_device_t *found = NULL;
+    uint64_t f = spin_lock_irq(&block_lock);
+    for (int i = 0; devno && i < dev_cnt && !found; i++)
+        if (devices[i]->devno == devno && !devices[i]->gone && !devices[i]->kernel_only) found = devices[i];
+    spin_unlock_irq(&block_lock, f);
+    return found;
+}
+
+block_device_t *block_device_at(const char *path, int *err)
+{
+    vfs_stat_t st;
+    *err = -ENOENT;
+    if (!path[0] || vfs_stat(path, &st) != 0) return NULL;
+    *err = -ENOTBLK;
+    if (!S_ISBLK(st.mode)) return NULL;
+    *err = -ENXIO;
+    return block_device_by_devno((uint32_t)st.rdev);
+}
+
+#define BLOCK_MAJORS 16
+static struct { unsigned major; const char *name; } majors[BLOCK_MAJORS];
+static int nr_majors;
+
+void block_major_name(unsigned major, const char *name)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    int i = 0;
+    while (i < nr_majors && majors[i].major < major) i++;
+    if (nr_majors < BLOCK_MAJORS && (i == nr_majors || majors[i].major != major)) {
+        for (int k = nr_majors++; k > i; k--) majors[k] = majors[k - 1];
+        majors[i].major = major;
+        majors[i].name = name;
+    }
+    spin_unlock_irq(&block_lock, f);
+}
+
+const char *block_major_get(int i, unsigned *major)
+{
+    if (i < 0 || i >= nr_majors) return NULL;
+    *major = majors[i].major;
+    return majors[i].name;
 }
 
 int block_device_count(void)

@@ -8,6 +8,7 @@
  * normal RX path would drop broadcast/unaddressed replies). Falls back to the
  * driver's static IP if no server answers. */
 #include <kernel/board.h>
+#include <kernel/net/socket.h>
 #include <kernel/net/net.h>
 #include <kernel/net/eth.h>
 #include <kernel/net/ip.h>
@@ -191,8 +192,13 @@ static int dhcp_exchange(netdev_t *dev, uint32_t *out_dns, int can_sleep)
 	if (!ack) return -1;
 	skb_free(ack);
 
+	uint32_t old = dev->ip, oldmask = dev->mask;
 	dev->ip = yiaddr;
 	if (mask) dev->mask = mask;
+	if (old != dev->ip || oldmask != dev->mask) {
+		if (old) netlink_addr4_notify(dev, old, oldmask, 1);
+		netlink_addr4_notify(dev, dev->ip, dev->mask, 0);
+	}
 	if (gw)   dev->gw = gw;
 	if (out_dns) *out_dns = dns;
 

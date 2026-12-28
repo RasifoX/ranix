@@ -21,7 +21,8 @@ in the tree shows the answer, it says unknown.
 3. A boot loader: GRUB 2, with `multiboot2`.
 4. Optionally an initramfs, given to GRUB with `module2`.
 
-There are no kernel modules: drivers are built in (`.config`). A distribution
+Drivers are built in (`.config`); with `CONFIG_MODULE_LOAD`, off by default, modules
+built for exactly this kernel load too (docs/MODULES.md). A distribution
 needs no `.ko` files under `/lib/modules/VERSION`.
 The module calls answer as Linux does for a module it cannot load:
 `init_module` and `finit_module` say ENOEXEC ("Invalid module format"),
@@ -66,6 +67,9 @@ writes:
 - `module2 /boot/initramfs-ranix-VERSION.cpio` (or `.img`) when that file
   exists
 
+For an installed Debian or Ubuntu, `make ARCH=x86_64 deb` makes a package that
+does this, tries Ranix once, and goes away again (docs/PACKAGE.md).
+
 ## Command line
 
 Options a distribution will meet (all in the tree at the time of writing):
@@ -89,17 +93,23 @@ kernel ignores `root=`: see "Root filesystem" for what happens today.
 
 ### From the initramfs
 
-GRUB's `module2` file is unpacked into a RAM filesystem that becomes `/`.
-Today's limits:
+GRUB's `module2` file is unpacked into a RAM filesystem that becomes `/`. What
+initramfs-tools, dracut and mkinitcpio make is read as it is:
 
-- one cpio archive in the `newc` format (`cpio -o -H newc`, magic `070701`),
-  not compressed. A gzip, xz or zstd image, the `070702` (crc) format, or
-  several archives joined together (early microcode first, as Debian's
-  initramfs-tools makes them) are not read past the first one; the kernel
-  prints `initrd: bad cpio magic` for a compressed one.
-- with more than one `module2`, the last one is used.
-- PID 1 is `init=` or the first of `/sbin/init`, `/etc/init`, `/bin/init`,
-  `/bin/sh`. `/init` is not looked at yet.
+- Any number of cpio archives in the `newc` format (`cpio -o -H newc`, magic
+  `070701`, or `070702` with a sum over each file), one after another, with zero
+  bytes between them (early microcode first). A name in a later archive replaces
+  the same name of an earlier one.
+- An archive may be compressed with gzip, zstd or xz (windows up to 128 MB) or with
+  `lz4 -l`; one image may hold plain and compressed ones, as Debian's and Ubuntu's do.
+- Files, directories, hard and symbolic links, device nodes, FIFOs and sockets
+  keep their mode, owner and time.
+- The image's memory is given back while it is read.
+- In a damaged image, what comes before the fault is there, without the file the
+  fault is in. The kernel says what is wrong and where, as in
+  `initrd: cpio, byte 1059400 of 1059400: ends in the middle of a file; the last name read: /lib/x.ko`.
+- With more than one `module2`, the last one is used.
+- PID 1 is its `/init` (docs/BOOT.md).
 
 Make one from a directory:
 

@@ -20,6 +20,7 @@
 #include <kernel/irq.h>
 #include <kernel/lib/string.h>
 #include <kernel/pstore.h>
+#include <kernel/watchdog.h>
 #include <kernel/init.h>
 #include <kernel/config.h>
 #include <asm/cpu.h>
@@ -74,6 +75,7 @@ void board_secondary_irq_init(void)
 #include <drivers/block/sdcard.h>
 #include <drivers/platform/casper_power.h>
 #include <drivers/gpu/nvidia/nv_probe.h>
+#include <drivers/gpu/nvidia/nv_rm.h>
 #include <kernel/sleep.h>
 
 void ata_init(void);
@@ -105,13 +107,15 @@ void board_drivers_register(void)
 	INITCALL(uhci_init);           /* USB 1.1 keyboards and mice (ICH, PIIX, VIA) */
 	INITCALL(nvme_init);
 	INITCALL(virtio_net_pci_init);
-	if (IS_ENABLED(CONFIG_DOMAIN)) INITCALL(nic_init);
+	if (IS_ENABLED(CONFIG_DOMAIN)) { INITCALL(nic_init); INITCALL(disk_movable_init); }
 	INITCALL(rtl8168_init);
 	INITCALL(e1000_init);          /* Intel 8254x: QEMU's and VirtualBox's default NIC */
 	INITCALL(hda_init);
 	INITCALL(nv_probe_init);       /* NVIDIA GPU: identify, BARs, MSI vector; nothing more yet */
+	INITCALL(nv_rm_init);          /* NVIDIA GPU: the core of its open modules (empty: nvidia.ko does this, docs/NVIDIA.md) */
 	INITCALL(rtw8723_init);
 	INITCALL(mt7922_init);         /* MediaTek MT7922 Wi-Fi (Nitro): registers only so far */
+	INITCALL(iwx_init);            /* Intel AX211 Wi-Fi */
 	INITCALL(casper_ec_init);      /* one laptop's EC: the one way into it */
 	INITCALL(casper_power_init);   /* its adapter and battery (EC RAM); needs casper_ec_init */
 	INITCALL(acpi_button_start);   /* power button; the SCI (ranix.sci=1) needs the EC's board known */
@@ -171,6 +175,7 @@ static void outb_port(uint16_t port, uint8_t val)
 
 void board_poweroff(void)
 {
+	watchdog_off();
 	pstore_end(PSTORE_STATE_POWEROFF, NULL);
 	/* QEMU isa-debug-exit (port 0x501, any value → QEMU exits with code 2*val+1) */
 	__asm__ volatile("outb %0, %1" :: "a"((uint8_t)0x00), "Nd"((uint16_t)0x501));
@@ -230,6 +235,7 @@ void board_reset(void)
 	const char *only = cmdline_get("ranix.resetvia", via, sizeof(via));
 
 	__asm__ volatile("cli");
+	watchdog_off();
 	pstore_end(PSTORE_STATE_REBOOT, NULL);
 	__asm__ volatile("wbinvd");
 

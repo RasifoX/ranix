@@ -61,5 +61,5 @@ void icmp_rx(netdev_t *dev, skb_t *skb, ip_hdr_t *iph)
     h->checksum = 0;
     h->checksum = inet_cksum(skb->data, skb->len);
 
-    ip_tx(dev, skb, ntohl(iph->src), IP_PROTO_ICMP);
+    ip_tx_from(dev, skb, ntohl(iph->dst), ntohl(iph->src), IP_PROTO_ICMP);
 }

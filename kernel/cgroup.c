@@ -590,6 +590,17 @@ void cgroup_uncharge_mem(vm_space_t *vm, long n)
 	spin_unlock_irq(&cg_lock, f);
 }
 
+void cgroup_uncharge_tables(vm_space_t *vm, long n)
+{
+	n *= PAGE_SIZE;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	if (vm->mem_cg) cg_space_add(vm->mem_cg, -n, -n);
+	vm->mem_charged -= n;
+	vm->pt_charged -= n;
+	vm->rss -= n;
+	spin_unlock_irq(&cg_lock, f);
+}
+
 /* Resident size follows the mappings, the charge follows the pages. A page
  * shared at fork stays charged to the space that paid for it and is freed by
  * whichever unmaps it last; taking that free off the freer's resident size and
@@ -1306,22 +1317,15 @@ static int cg_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
  * seen: the change count (ev_seq) of the text last read, plus 1. */
 typedef struct { uintptr_t opener; textsnap_t text; uint64_t seen; } cg_open_t;
 
-static cg_open_t *cg_open_of(vfs_file_t *f)
-{
-	if (!f->priv) {
-		cg_open_t *o = kmalloc(sizeof *o);
-		if (o) memset(o, 0, sizeof *o);
-		f->priv = o;
-	}
-	return f->priv;
-}
-
 static int cg_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
 	cg_priv_t *pr = in->priv;
-	cg_open_t *o = cg_open_of(f);
+	cg_open_t *o = kmalloc(sizeof *o);
 	if (!o) return -ENOMEM;
+	memset(o, 0, sizeof *o);
+	textsnap_init(&o->text);
+	f->priv = o;
 	if (pr && pr->file == 0 /* CG_PROCS */) {
 		process_t *me = task_current();
 		int root = capable_task(me, CAP_DAC_OVERRIDE);   /* the capability, not uid 0 */
@@ -1554,8 +1558,7 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	cg_priv_t *pr = f->inode->priv;
 	if (pr->gen != pr->cg->gen) return -ENODEV;
-	cg_open_t *o = cg_open_of(f);
-	if (!o) return -ENOMEM;
+	cg_open_t *o = f->priv;
 	const uint32_t *seq = cg_file_seq(pr);
 	if (seq && f->pos == 0) o->seen = (uint64_t)__atomic_load_n(seq, __ATOMIC_ACQUIRE) + 1;
 	return textsnap_read(&o->text, f, buf, len, cg_file_fill, pr, CG_TEXT_MAX_ORDER);

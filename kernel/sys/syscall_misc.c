@@ -36,6 +36,8 @@ static long fstype_to_magic(const char *fs)
 	if (!strcmp(fs, "iso9660"))  return 0x9660;
 	if (!strcmp(fs, "exfat"))    return 0x2011BAB0;
 	if (!strcmp(fs, "ntfs"))     return 0x5346544e;
+	if (!strcmp(fs, "ntfs3"))    return 0x7366746e;
+	if (!strcmp(fs, "fuse") || !strcmp(fs, "fuseblk")) return 0x65735546;
 	if (!strcmp(fs, "btrfs"))    return 0x9123683E;
 	if (!strcmp(fs, "tmpfs"))    return 0x01021994;
 	if (!strcmp(fs, "cgroup2"))  return 0x63677270;
@@ -43,6 +45,7 @@ static long fstype_to_magic(const char *fs)
 	if (!strcmp(fs, "devfs") || !strcmp(fs, "devtmpfs")) return 0x01021994;   /* Linux's is a tmpfs */
 	if (!strcmp(fs, "devpts"))   return 0x1cd1;
 	if (!strcmp(fs, "mqueue"))   return 0x19800202;
+	if (!strcmp(fs, "binfmt_misc")) return 0x42494e4d;   /* BINFMTFS_MAGIC: systemd-binfmt asks for it */
 	if (!strcmp(fs, "overlay"))  return 0x794c7630;
 	return 0x858458f6; /* RAMFS_MAGIC */
 }
@@ -481,206 +484,12 @@ static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 
 static long sys_pread64(int fd, void *buf, size_t count, off_t offset)
 {
-	return task_io_called(access_ok(buf, count) ? vfs_pread(fd, buf, count, offset) : -EFAULT, 0);
+	return task_io_called(access_ok(buf, count) ? vfs_pread(fd, buf, count, offset) : bad_buffer(fd, 0), 0);
 }
 
 static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
 {
-	return task_io_called(access_ok(buf, count) ? vfs_pwrite(fd, buf, count, offset) : -EFAULT, 1);
-}
-
-/* mremap(MREMAP_MAYMOVE | MREMAP_FIXED): the range moves to new_addr, whatever
- * its size. It used to be taken only when growing and then ignored new_addr, and
- * a same-size move returned old_addr untouched: LTP mremap06 read another page's
- * data through it. A shared file mapping and the vDSO move as a VMA, their pages
- * come again by the same offset; anything else is copied into a mapping of the
- * same protection at new_addr. Linux: EINVAL without MAYMOVE, unaligned, overlap. */
-static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size,
-                         int flags, uint64_t new_addr)
-{
-	if (!(flags & 1) || (new_addr & (PAGE_SIZE - 1))) return -EINVAL;
-	if (old_size == 0) return -EINVAL;
-	if (!access_ok((void *)new_addr, new_size)) return -EINVAL;
-	if (new_addr < old_addr + old_size && old_addr < new_addr + new_size) return -EINVAL;
-	vm_space_t *vs = p->vm;
-	uint64_t f = spin_lock_irq(&vs->fault_lock);
-	vma_t *v = vs->vmas;
-	while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
-	int whole = v && old_addr + old_size <= v->vaddr + v->size;
-	uint32_t vfl = v ? v->flags : 0;
-	int by_vma = whole && ((vfl & VMA_VDSO) || (v->file && !(vfl & VMA_ANON) && (vfl & VMA_SHARED)));
-	/* private anonymous memory: a page never touched is a zero page to come,
-	 * at the new place as at the old, so only the pages there are copied
-	 * (copying every one faulted in all of an untouched reservation) */
-	int sparse = whole && !v->file && (vfl & VMA_ANON) && !(vfl & VMA_SHARED);
-	spin_unlock_irq(&vs->fault_lock, f);
-	if (!whole) return -EFAULT;
-	if (munmap_locked(p, new_addr, new_size) < 0) return -ENOMEM;
-	if (by_vma) {
-		f = spin_lock_irq(&vs->fault_lock);
-		v = vs->vmas;   /* again: the lock was dropped */
-		while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
-		vma_t *n = (v && (v->file || (v->flags & VMA_VDSO)) && old_addr + old_size <= v->vaddr + v->size)
-		           ? vma_add_locked(vs, new_addr, new_size, v->flags) : NULL;
-		if (n) {
-			if (v->file) vma_file_attach(n, v->file);
-			n->pgoff = v->pgoff + (old_addr - v->vaddr);
-			if (vs->vdso >= old_addr && vs->vdso < old_addr + old_size) vs->vdso += new_addr - old_addr;   /* the image */
-		}
-		spin_unlock_irq(&vs->fault_lock, f);
-		if (!n) return -ENOMEM;
-		munmap_locked(p, old_addr, old_size);
-		return (long)new_addr;
-	}
-	int prot = (vfl & VMA_READ ? PROT_READ : 0) | (vfl & VMA_WRITE ? PROT_WRITE : 0) |
-	           (vfl & VMA_EXEC ? PROT_EXEC : 0);
-	long na = mmap_generic(new_addr, new_size, PROT_READ | PROT_WRITE,
-	                       MAP_ANONYMOUS | ((vfl & VMA_SHARED) ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, -1, 0);
-	if (na < 0) return na;
-	char *b = kmalloc(PAGE_SIZE);
-	if (!b) { munmap_locked(p, new_addr, new_size); return -ENOMEM; }
-	long r = na;
-	size_t n = old_size < new_size ? old_size : new_size;
-	for (size_t off = 0; off < n && r == na; off += PAGE_SIZE) {
-		if (sparse && !arch_vm_get_paddr(vs->root, old_addr + off) && !swap_pte_at(vs, old_addr + off))
-			continue;
-		/* a PROT_NONE page moves with what it holds, though the program may not read it */
-		if (copy_from_user(b, (const void *)(old_addr + off), PAGE_SIZE) != 0 &&
-		    vm_access_remote(vs, old_addr + off, b, PAGE_SIZE, 0) != PAGE_SIZE) r = -EFAULT;
-		else if (copy_to_user((void *)(new_addr + off), b, PAGE_SIZE) != 0) r = -ENOMEM;
-	}
-	kfree(b);
-	/* the copy gets the old protection back before the old goes: a copy that
-	 * stayed writable would widen what the caller mapped */
-	if (r == na && prot != (PROT_READ | PROT_WRITE) && sys_mprotect(new_addr, new_size, prot) < 0) r = -ENOMEM;
-	if (r != na) { munmap_locked(p, new_addr, new_size); return r; }
-	munmap_locked(p, old_addr, old_size);
-	return (long)new_addr;
-}
-
-static int mmap_over_rlimit(process_t *p, size_t len);
-static long mremap_grow_copy(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size, uint32_t vf);
-
-/* mremap without MREMAP_MAYMOVE of a file mapping, the range after it free:
- * the VMA itself grows, its new pages the file's next ones, faulted in as any
- * (Linux vma_expand). The file mapping said ENOMEM (LTP mmap16: a one-block
- * shared mapping grown to two pages). Only the VMA's own end grows. */
-static long mremap_grow_file(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size)
-{
-	if (mmap_over_rlimit(p, new_size - old_size)) return -ENOMEM;
-	vm_space_t *vs = p->vm;
-	uint64_t f = spin_lock_irq(&vs->fault_lock);
-	vma_t *v = vma_find_locked(vs, old_addr);
-	long r = -ENOMEM;
-	if (v && v->file && v->vaddr + v->size == old_addr + old_size) {
-		vma_t *n = vma_first_after_locked(vs, old_addr + old_size);   /* the range must still be free */
-		if (!n || n->vaddr >= old_addr + new_size) {
-			v->size += new_size - old_size;
-			vs->mapped += new_size - old_size;
-			r = (long)old_addr;
-		}
-	}
-	spin_unlock_irq(&vs->fault_lock, f);
-	return r;
-}
-
-static long mremap_locked(uint64_t old_addr, size_t old_size, size_t new_size,
-                          int flags, uint64_t new_addr)
-{
-	process_t *p = task_current();
-	/* As Linux's mremap: the flags it knows and an aligned old_addr; then both
-	 * sizes page-rounded before anything is judged by them, so a size that
-	 * wraps to 0 is EINVAL (as a zero one: Linux's shared-memory duplicate is
-	 * not done here), as is an old range past the user range (Linux's munmap
-	 * of it); a new size past it is EINVAL for a fixed move and ENOMEM
-	 * otherwise (no room) */
-	if ((flags & ~3) || (old_addr & (PAGE_SIZE - 1))) return -EINVAL;
-	old_size = (old_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
-	new_size = (new_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
-	if (!new_size || !old_size || !access_ok((void *)old_addr, old_size)) return -EINVAL;
-	if (new_size > ARCH_USER_VA_END) return (flags & 2) ? -EINVAL : -ENOMEM;
-	/* MREMAP_FIXED below vm.mmap_min_addr, as mmap (moving there is not done yet) */
-	if ((flags & 2) && new_addr < MMAP_MIN_ADDR && !capable_task(p, CAP_SYS_RAWIO)) return -EPERM;
-	/* As Linux's vma_to_resize, on every path: nothing mapped at old_addr, or
-	 * an old range running past its mapping, is EFAULT. The moving paths said
-	 * EINVAL (LTP mremap03: one PROT_NONE page, an old size of several). The
-	 * heap has no VMA here, so a page there counts as mapped. */
-	{
-		/* the mappings are read under fault_lock: a sibling's munmap frees them */
-		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-		vma_t *v = vma_find_locked(p->vm, old_addr);
-		int have = v != NULL, gap = 0, fixed = v && (v->flags & VMA_VDSO) && new_size > old_size;   /* no more of it to show */
-		/* Linux merges neighbouring anonymous mappings into one; Ranix keeps
-		 * them apart (a grow in place adds one), so the old range may run on
-		 * through mappings that touch: only a gap in it is EFAULT. */
-		for (uint64_t at = v ? v->vaddr + v->size : 0; v && at < old_addr + old_size; ) {
-			vma_t *n = vma_find_locked(p->vm, at);
-			if (!n || n->vaddr != at) { gap = 1; break; }
-			at = n->vaddr + n->size;
-		}
-		spin_unlock_irq(&p->vm->fault_lock, lf);
-		if (!have && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
-		if (gap || fixed) return -EFAULT;
-	}
-	/* a sealed mapping (mseal) neither moves, shrinks nor grows, and a move
-	 * cannot land on one */
-	if (vma_range_sealed(p->vm, old_addr, old_addr + old_size)) return -EPERM;
-	if ((flags & 2) && vma_range_sealed(p->vm, new_addr, new_addr + new_size)) return -EPERM;
-	if (flags & 2) return mremap_fixed(p, old_addr, old_size, new_size, flags, new_addr);
-	if (new_size == old_size) return (long)old_addr;
-	if (new_size < old_size) {
-		munmap_locked(p, old_addr + new_size, old_size - new_size);
-		return (long)old_addr;
-	}
-	/* Without MREMAP_MAYMOVE the mapping stays where it is. musl walks down the
-	 * main stack this way, reading ENOMEM as "mapped" and EFAULT as "the end". */
-	if (!(flags & 1)) {
-		/* the probe below walks page by page and cannot be interrupted */
-		if (new_size - old_size > (1UL << 30)) return -ENOMEM;
-		/* what is needed of the mapping, copied out under fault_lock; a mapping
-		 * anywhere in the range it would grow into is ENOMEM */
-		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-		vma_t *v = vma_find_locked(p->vm, old_addr);
-		int have = v != NULL, vfile = v && v->file;
-		uint32_t vfl = v ? v->flags : 0;
-		uint64_t vend = v ? v->vaddr + v->size : 0;
-		vma_t *nx = vma_first_after_locked(p->vm, old_addr + old_size);
-		int taken = nx && nx->vaddr < old_addr + new_size;
-		spin_unlock_irq(&p->vm->fault_lock, lf);
-		if (!have && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
-		if (taken) return -ENOMEM;
-		for (uint64_t a = old_addr + old_size; a < old_addr + new_size; a += PAGE_SIZE)
-			if (arch_vm_get_paddr(p->vm->root, a) || swap_pte_at(p->vm, a)) return -ENOMEM;
-		if (vfile && !(vfl & VMA_ANON)) return mremap_grow_file(p, old_addr, old_size, new_size);
-		if (have && !vfile && (vfl & VMA_SHARED) && !(vfl & VMA_ANON) &&
-		    vend == old_addr + old_size)
-			return mremap_grow_copy(p, old_addr, old_size, new_size, vfl);
-		if (!have || !(vfl & VMA_ANON) || (vfl & VMA_SHARED)) return -ENOMEM;
-		int prot = (vfl & VMA_READ ? PROT_READ : 0) | (vfl & VMA_WRITE ? PROT_WRITE : 0) |
-		           (vfl & VMA_EXEC ? PROT_EXEC : 0);
-		long r = mmap_generic(old_addr + old_size, new_size - old_size, prot,
-		                      MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
-		return r < 0 ? r : (long)old_addr;
-	}
-	/* growing, may move: a free range of the new size, then moved there as
-	 * MREMAP_FIXED does, so a shared file mapping stays the file's (LTP mremap01:
-	 * a copy into anonymous memory never reached the file) and the protection
-	 * stays what it was */
-	long na = mmap_generic(0, new_size, 0 /* PROT_NONE */, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-	if (na < 0) return -ENOMEM;
-	long r = mremap_fixed(p, old_addr, old_size, new_size, 3, (uint64_t)na);
-	if (r < 0) munmap_locked(p, (uint64_t)na, new_size);
-	return r;
-}
-
-static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
-                       int flags, uint64_t new_addr)
-{
-	vm_space_t *vs = task_current()->vm;
-	if (mutex_lock_killable(&vs->map_lock)) return -EINTR;
-	long r = mremap_locked(old_addr, old_size, new_size, flags, new_addr);
-	mutex_unlock(&vs->map_lock);
-	return r;
+	return task_io_called(access_ok(buf, count) ? vfs_pwrite(fd, buf, count, offset) : bad_buffer(fd, 1), 1);
 }
 
 static long sys_pause(void)
@@ -811,15 +620,14 @@ static long sys_fchdir(int fd)
 	if (!f) return -EBADF;
 	if (!f->inode || (f->inode->mode & 0xF000) != 0x4000) return -ENOTDIR;
 	if (vfs_may_enter(f->inode)) return -EACCES;   /* as chdir() */
-	/* where it is now, seen from the caller's root: it may have been opened under
-	 * another. One that is not below this root goes by the path it was opened at. */
 	PATHBUF(at);
-	if (!at) return -ENOMEM;
 	vfs_dentry_t *top = NULL;
-	if (vfs_file_dirpath(f, at, &top) == 0 && !top) return fs_set_cwd(p->fs, at);
-	const char *fp = f->lpath ? f->lpath : f->path;   /* lpath: too long for path[] */
-	if (fp[0] != '/') return -ENOTDIR;
-	return fs_set_cwd(p->fs, fp);
+	vfs_file_t *dir = at ? vfs_dir_reopen(f, current_mnt_ns()) : NULL;
+	if (!dir) return -ENOMEM;
+	/* named as seen from the caller's root; one that is not below it, as it was
+	 * when it was opened */
+	int seen = vfs_file_dirpath(f, NULL, at, &top) == 0 && !top;
+	return fs_set_cwd(p->fs, dir, seen ? at : vfs_file_name(f));
 }
 
 static long sys_creat(const char *path, mode_t mode)
@@ -1200,10 +1008,22 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	char ksrc[256];
 	if (!source) return -EINVAL;   /* no source given (Linux: EINVAL); a bad pointer is EFAULT */
 	if (strncpy_from_user(ksrc, source, sizeof(ksrc)) < 0) return -EFAULT;
-	const char *name = ksrc;
-	for (const char *p = ksrc; *p; p++)
-		if (*p == '/') name = p + 1;
-	block_device_t *bd = block_device_find(name);
+	/* the node the source names, wherever it lies and whatever it is called
+	 * (/dev/mapper/vg-root, a link, a node made elsewhere); a name whose node is
+	 * not there still finds the disk (a boot script before /dev is mounted) */
+	block_device_t *bd;
+	{
+		PATHBUF(at);
+		int why;
+		if (!at) return -ENOMEM;
+		bd = resolve_path(at, AT_FDCWD, source) == 0 ? block_device_at(at, &why) : NULL;
+	}
+	if (!bd) {
+		const char *name = ksrc;
+		for (const char *p = ksrc; *p; p++)
+			if (*p == '/') name = p + 1;
+		bd = block_device_find(name);
+	}
 	if (bd && bd->kernel_only) bd = NULL;
 	if (!bd) {
 		/* why not, as Linux's lookup_bdev says it: no such path (ENOENT),
@@ -1248,15 +1068,6 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	/* Landlock: a confined task changes no mount (one over an allowed path
 	 * would bring any tree there), as Linux's hook_sb_mount */
 	if (task_current()->landlock) return -EPERM;
-	/* The target by the path its walk took, links resolved, as Linux records
-	 * the mount point: systemd mounts on /proc/self/fd/N (mount_nofollow) and
-	 * then finds the mount in mountinfo, and a remount or umount by the
-	 * real path must find it too (mnt_path). */
-	{
-		PATHBUF(real);
-		if (real && vfs_real_path(ktarget, real) == 0) memcpy(ktarget, real, strlen(real) + 1);
-	}
-
 	/* One call does one thing, and the first of these it names is it: remount,
 	 * bind, change of type, move, else a new mount. What the others would need
 	 * is ignored, so MS_BIND | MS_PRIVATE is a bind (container runtimes pass
@@ -1264,9 +1075,8 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	if (flags & MS_REMOUNT) return vfs_remount(ktarget, flags, opts);   /* opts: new values for some */
 
 	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
-	 * containers build their /dev, /home and sockets. Mounts are kept per
-	 * dentry, so the mounts below the source show at the target either way
-	 * (MS_REC or not). A file binds onto a file (systemd's ProtectHostname=
+	 * containers build their /dev, /home and sockets. The mounts below the
+	 * source show there with MS_REC only. A file binds onto a file (systemd's ProtectHostname=
 	 * binds /proc/sys/kernel/hostname onto itself, InaccessiblePaths= an empty
 	 * node over a file); a directory onto a file or the reverse is ENOTDIR,
 	 * as Linux's graft_tree. A tree on an unbindable mount is EINVAL. The new
@@ -1277,11 +1087,13 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		if (sr) return sr;
 		if (vfs_mount_unbindable_at(ksrc)) return -EINVAL;
 		/* kept: a cgroupfs or /proc/PID name gets a dentry the mount can hold */
+		uint32_t under = 0;
+		unsigned long sfl = vfs_path_mnt_flags(ksrc);
 		vfs_dentry_t *src = vfs_dentry_resolve_kept(ksrc);
-		vfs_dentry_t *mp = src ? vfs_dentry_resolve_kept(ktarget) : NULL;
+		vfs_dentry_t *mp = src ? vfs_mountpoint_kept(ktarget, &under) : NULL;
 		long br = !src || !mp || !src->inode || !mp->inode ? -ENOENT
 		        : S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode) ? -ENOTDIR
-		        : vfs_bind(current_mnt_ns(), mp, src, ktarget, vfs_path_mnt_flags(ksrc));
+		        : vfs_bind(current_mnt_ns(), mp, src, ktarget, sfl, under, (flags & MS_REC) != 0);
 		if (mp) vfs_dentry_unpin(mp);
 		if (src) vfs_dentry_unpin(src);
 		return br;
@@ -1310,7 +1122,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 
 	/* a type this kernel does not have is ENODEV, as on Linux: tools probe for
 	 * filesystems that way (LTP took xfs and btrfs for present on EINVAL). Every
-	 * type alike: cgroup (v1), binfmt_misc, pstore, efivarfs, securityfs and
+	 * type alike: cgroup (v1), pstore, efivarfs, securityfs and
 	 * configfs answered 0 having mounted nothing, and systemd, not finding the
 	 * mount it was told was made, failed with a protocol error. */
 	int props = vfs_fstype_props(kfstype);
@@ -1478,13 +1290,16 @@ static long sys_waitid(int idtype, int id, void *infop, int options, void *rusag
 	if (!(options & (WEXITED | WUNTRACED | WCONTINUED))) return -EINVAL;
 	pid_t wpid = (idtype == 0) ? -1 : (idtype == 1) ? (pid_t)id : -(pid_t)id;
 	int nonblock = 0;
+	process_t *named = NULL;
 	if (idtype == 3) {   /* the child a pidfd names; an O_NONBLOCK one does not wait (Linux 5.10) */
-		int e = pidfd_target(id, &wpid, &nonblock);
+		int e = pidfd_get(id, &named, &nonblock);
 		if (e) return e;
-		if (wpid <= 0) return -ECHILD;   /* not in the caller's pid namespace */
+		if (!named) return -ECHILD;   /* reaped, whoever has its pid now */
 	}
 	wait_snap_t ws = { 0 };
-	long r = do_waitpid(wpid, &ws, (options & ~WAIT_LINUX_ONLY) | (nonblock ? WNOHANG : 0), rusage);
+	int flags = (options & ~WAIT_LINUX_ONLY) | (nonblock ? WNOHANG : 0);
+	long r = named ? do_wait_task(named, &ws, flags, rusage) : do_waitpid(wpid, &ws, flags, rusage);
+	if (named) proc_put(named);
 	if (r < 0) return r;
 	if (r == 0 && nonblock && !(options & WNOHANG)) return -EAGAIN;
 	if (infop) {
@@ -1530,6 +1345,8 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	/* An end past the largest file size is EFBIG for every mode, KEEP_SIZE
 	 * and PUNCH_HOLE too (Linux's vfs_fallocate; LTP fallocate02) */
 	if ((uint64_t)offset + (uint64_t)len > 0x7fffffffffffffffULL) return -EFBIG;
+	VFS_TURN(turn);
+	if (vfs_turn_take(in, &turn)) return -EINTR;
 
 	if (mode & FALLOC_FL_PUNCH_HOLE) {   /* the range reads zeros; the size stays */
 		if (in->seals & 0x18) return -EPERM;   /* a memfd sealed against writes */
@@ -1693,6 +1510,10 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	}
 	if ((uint32_t)cmd != 0x01234567u && (uint32_t)cmd != 0xCDEF0123u &&
 	    (uint32_t)cmd != 0x4321FEDCu && !kexec) return -EINVAL;
+	if (kexec) {
+		long kr = kexec_prepare();
+		if (kr) return kr;
+	}
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	ext2_shutdown_all();   /* only now: the commands above leave the system running */
 #endif
@@ -1871,7 +1692,7 @@ static long sys_prlimit64(pid_t pid, int resource, const void *new_limit, void *
 	return rc;
 }
 
-static long sys_sched_yield(void) { yield(); return 0; }
+static long sys_sched_yield(void) { sched_yield_task(); return 0; }
 
 static long sys_sched_setaffinity(pid_t pid, size_t len, const void *mask)
 {
@@ -2523,11 +2344,9 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 		if (strncpy_from_user(tmp, path, 2) >= 0 && tmp[0] == '\0') {
 			process_t *p = task_current();
 			if (dirfd == AT_FDCWD) {   /* the current directory */
-				fs_path_t *cwd = fs_cwd_get(p->fs);
-				int r = vfs_stat(cwd->s, &ks);
-				mnt_root = vfs_path_mount_root(cwd->s, &mnt_id) == 1;
-				fs_path_put(cwd);
-				if (r) return -ENOENT;
+				int r = resolve_cwd(kp);
+				if (r || vfs_stat(kp, &ks)) return r ? r : -ENOENT;
+				mnt_root = vfs_path_mount_root(kp, &mnt_id) == 1;
 				goto fill;
 			}
 			vfs_file_t *f = (p && p->fds) ? fget_raw(p->fds, dirfd) : NULL;   /* held, as fstat */
@@ -2551,8 +2370,8 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 			mnt_root = vfs_path_mount_root(kp, &mnt_id) == 1;
 		} else {
 			char *cut = strrchr(kp, '/');
-			if (cut == kp) { vfs_path_mount_root("/", &mnt_id); }
-			else if (cut) { *cut = '\0'; vfs_path_mount_root(kp, &mnt_id); *cut = '/'; }
+			*cut = '\0';
+			vfs_path_mount_root(cut == kp ? "/" : kp, &mnt_id);
 		}
 	}
 fill:;

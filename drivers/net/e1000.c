@@ -72,9 +72,11 @@
 #define EERD_DONE       (1u << 4)
 
 #define RCTL_EN         (1u << 1)
+#define RCTL_UPE        (1u << 3)   /* every unicast frame: a bridge's port */
 #define RCTL_MPE        (1u << 4)   /* every multicast: IPv6 RA, NDP; the stack filters */
 #define RCTL_BAM        (1u << 15)  /* accept broadcast: DHCP offers, ARP */
 #define RCTL_SECRC      (1u << 26)  /* strip the FCS */
+#define RCTL_ON         (RCTL_EN | RCTL_MPE | RCTL_BAM | RCTL_SECRC)
 /* BSIZE 00 with BSEX 0: 2048-byte buffers */
 
 #define TCTL_EN         (1u << 1)
@@ -146,6 +148,7 @@ typedef struct {
     /* dhcp.c calls dev->poll directly, outside net_poll's single runner */
     volatile uint32_t poll_busy;
     uint32_t rx_cur;
+    int promisc;                /* a bridge's port: REG_RCTL has RCTL_UPE */
 
     spinlock_t tx_lock;
     uint32_t tx_cur;
@@ -312,7 +315,7 @@ static void e1k_start(e1k_t *e)
     wr32(e, REG_RDLEN, RX_COUNT * sizeof(e1k_rx_desc_t));
     wr32(e, REG_RDH, 0);
     wr32(e, REG_RDT, RX_COUNT - 1);     /* all but one descriptor to the chip */
-    wr32(e, REG_RCTL, RCTL_EN | RCTL_MPE | RCTL_BAM | RCTL_SECRC);
+    wr32(e, REG_RCTL, RCTL_ON | (e->promisc ? RCTL_UPE : 0));
 
     /* SDM 14.5: transmit */
     wr32(e, REG_TDBAL, (uint32_t)e->tx_ring_mem.phys);
@@ -381,6 +384,14 @@ static int e1k_tx(netdev_t *dev, skb_t *skb)
 
 /* netconsole's send: the lock tried, never waited for; a panic (force) goes
  * without it */
+static int e1k_promisc(netdev_t *dev, int on)
+{
+    e1k_t *e = dev->priv;
+    e->promisc = on;
+    wr32(e, REG_RCTL, RCTL_ON | (on ? RCTL_UPE : 0));
+    return 0;
+}
+
 static int e1k_poll_xmit(netdev_t *dev, const void *frame, uint32_t len, int force)
 {
     e1k_t *e = (e1k_t *)dev->priv;
@@ -517,6 +528,7 @@ static int e1k_probe(const pci_fn_t *f)
     dev->ip         = 0;                /* DHCP/SLAAC through the net_link watcher */
     dev->tx         = e1k_tx;
     dev->poll_xmit  = e1k_poll_xmit;
+    dev->promisc    = e1k_promisc;
     dev->poll       = e1k_poll;
     dev->link_check = e1k_link_check;
     dev->priv       = e;

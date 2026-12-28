@@ -624,10 +624,34 @@ int fatrw_scenario(uint64_t sectors, int mode)
 {
 	memcpy(dev.name, "image", 6);
 	dev.size_blocks = sectors;
+	uint8_t bs0[512], bs1[512];
+	block_read(&dev, 0, bs0, 1);
 	if (fat_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
+	uint32_t st = bs0[22] | bs0[23] ? 37 : 65;   /* FATSz16: FAT12/16 */
+	if (st == 65) {
+		uint8_t fi0[512], fi1[512];
+		block_read(&dev, bs0[48], fi0, 1);
+		R = mnt.root->inode;
+		bfree();
+		mnt.kill_sb(mnt.priv);
+		block_read(&dev, bs0[48], fi1, 1);
+		block_read(&dev, 0, bs1, 1);
+		EXPECT(!memcmp(fi0, fi1, 512) && !memcmp(bs0, bs1, 512), "asking for the free space writes nothing", 0);
+		memset(&mnt, 0, sizeof mnt);
+		if (fat_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
+	}
+	EXPECT(mnt.root->inode->iops->mkdir(mnt.root->inode, "mark", 0755) == 0, "mkdir mark", 0);
+	block_read(&dev, 0, bs1, 1);
+	EXPECT(bs1[st] & 1, "the first write sets the dirty bit", bs1[st]);
+	mnt.kill_sb(mnt.priv);
+	block_read(&dev, 0, bs1, 1);
+	EXPECT(bs1[st] == bs0[st], "the unmount leaves it as it was found", bs1[st]);
+	memset(&mnt, 0, sizeof mnt);
+	if (fat_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
+	EXPECT(mnt.root->inode->iops->unlink(mnt.root->inode, "mark") == 0, "rmdir mark", 0);
 	R = mnt.root->inode;
 	EXPECT(R->mode == (S_IFDIR | 0755), "root mode", R->mode);
-	if (mode == 1) { mode_full(); host_say(fails ? "fatrw: FAILED\n" : "fatrw: disk-full OK\n"); return fails != 0; }
+	if (mode == 1) { mode_full(); mnt.kill_sb(mnt.priv); host_say(fails ? "fatrw: FAILED\n" : "fatrw: disk-full OK\n"); return fails != 0; }
 
 	EXPECT(R->iops->mkdir(R, "work", 0755) == 0, "mkdir work", 0);
 	EXPECT(R->iops->mkdir(R, "other", 0755) == 0, "mkdir other", 0);

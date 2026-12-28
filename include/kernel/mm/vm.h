@@ -33,13 +33,20 @@
 
 #define VM_SPACE_MAGIC 0x564D5350u   /* "VMSP" — set at create, checked at lifecycle ops */
 
+#define PT_LEFT_MAX 256
+
 typedef struct vm_space {
 	uint64_t  *root;       /* physical address of top-level page table */
 	uint32_t   refcount;   /* number of processes/threads sharing this space */
 	uint32_t   asid;       /* what marks its TLB entries: x86_64 vm_tag, aarch64 the ASID */
 	uint64_t   tlb_tag;    /* aarch64: a number no other space has had, and who may hold */
 	int        tlb_cpu;    /*  entries under it (arch/aarch64/tlb.c) */
+	/* The lock has its cache line to itself, wherever the allocator put the space:
+	 * CPUs that wait for it read it all the time, and the one that holds it would
+	 * lose what stood beside it (the root, the region tree) at every look. */
+	uint8_t    line_before[64];
 	spinlock_t fault_lock; /* serializes fault resolution + the cursors below among shared threads */
+	uint8_t    line_after[64];
 	struct vma *vmas;      /* mapped regions in address order; shared by all threads of this space */
 	struct avl_root vma_tree; /* the same regions by address (vma_find_locked) */
 	struct vma *vma_gone;  /* removed file VMAs whose file is put after fault_lock is dropped */
@@ -53,8 +60,16 @@ typedef struct vm_space {
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
 	uint64_t   brk;        /* program break: one per address space, not per task */
 	uint64_t   start_brk;  /* where the heap begins (the image's end): brk never goes below */
+	uint64_t   pt_loose;   /* 2 MB spans unmapped since the last look for empty tables */
+	uint64_t   pt_unhooked;/* the table vm_map_huge replaced (under fault_lock): vm_table_gone */
 	uint32_t   cow_flushing; /* copies of shared pages mapped while other CPUs may still read the
 	                        * old page (under fault_lock): none goes writable without a flush */
+	uint32_t   ro_made;    /* fork made the pages read-only so many times (under fault_lock), */
+	uint32_t   ro_known;   /*  and every CPU knows of so many: until the two agree a thread may
+	                        *  still store to a shared page, and none is copied (cow_settle) */
+	uint32_t   tlb_moved;  /* mremap has moved pages and other CPUs may still reach them by their old
+	                        * addresses: until it is 0 again a flush for vs drops everything,
+	                        * whatever range it names (added to under fault_lock, after the move) */
 	mutex_t    map_lock;   /* held while the layout changes (mmap, munmap, mremap, brk,
 	                        * shmat, shmdt), as Linux's mmap_lock: from picking a free
 	                        * range to mapping it, and from taking a region away until
@@ -77,6 +92,7 @@ typedef struct vm_space {
 	uint32_t   test_hook;  /* PR_RANIX_TEST_HOOK, test kernels only (kernel/mm/reclaim.c) */
 	uint32_t   magic;      /* VM_SPACE_MAGIC; corruption/use-after-free tripwire */
 	long       fork_copied;/* vm_copy: pages copied for the child at once (pinned), to charge it */
+	long       fork_tables;/* vm_copy: page tables made for the child (0: not counted by the arch) */
 	long       fork_shared;/* vm_copy: pages and swap slots the child shares with the parent */
 	/* leak scan (kernel/mm/reclaim.c): the size at the last scan, how many scans
 	 * in a row it grew, and from what; reported once per streak */
@@ -91,11 +107,18 @@ typedef struct vm_space {
 	 * new space is dumpable (1); kept by fork, set by exec and id changes */
 	uint8_t    dumpable_x;
 	uint8_t    all_on;     /* on the list of every space */
+	uint8_t    ran;        /* some CPU has used its tables; until then none can hold a translation */
 	/* the open file of the image running here, what /proc/PID/exe leads to
 	 * (Linux mm->exe_file): set by exec, kept by fork, let go with the space.
 	 * NULL for one the kernel loaded from memory */
 	struct vfs_file *exe_file;
+	uint32_t   file_walks; /* vm_file_walks_done before fork copied the pages here */
+	/* leaf tables shared after fork (arch_pte_own), under fault_lock */
+	uint64_t   pt_spare;   /* a free page for a copy that must not fail (vm_table_room), 0: none */
+	uint32_t   pt_left_n;  /* tables this space has let go of while other CPUs may still walk them */
+	uint32_t   pt_left[PT_LEFT_MAX];   /*  through it: their page numbers (arch_tables_settle) */
 } vm_space_t;
+_Static_assert(sizeof(vm_space_t) <= 4096, "a space is one page (vm_create)");
 
 /* a user page or swap slot leaves vs's tables (kernel/mm/swap.c): anon_page_put or
  * swap_pte_free, then the charge if it was the last reference and vs's resident
@@ -128,24 +151,44 @@ void        vm_unmap(vm_space_t *vs, uint64_t vaddr);
 /* [lo, hi): a shootdown per batch, not per page; may sleep (no spinlock held) */
 void        vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi);
 struct vfs_inode;
+uint32_t    vm_file_walks(void);
+uint32_t    vm_file_walks_done(void);
+void        vm_file_pages_forget(vm_space_t *vs);
+void        vm_file_pages_changed(struct vfs_inode *in, uint64_t from, uint64_t to);   /* a hole filled or made: drop the file's pages there */
 void        vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len);   /* truncate: drop mapped pages past the new end */
 int         vm_file_shared_writable(struct vfs_inode *in);            /* a writable shared mapping exists */
 int         vm_file_vma_count(struct vfs_inode *in, int writable, int stop_at); /* mappings of in (shared and writable only, if asked), counting to stop_at (0: all) */
-uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);
-uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);   /* next VA whose page table exists */
+uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);   /* next VA whose page table exists (fault_lock held) */
+/* vm_map and arch_vm_get_paddr for a caller that does not hold fault_lock. Tables
+ * are walked under it, always: munmap frees the ones that map nothing. */
+int         vm_map_one(vm_space_t *vs, uint64_t va, uint64_t pa, uint32_t flags);
+uint64_t    vm_page_at(vm_space_t *vs, uint64_t va);
+/* a 2 MB (huge1g 0) or 1 GB block mapped the same way, a table it replaces freed */
+int         vm_map_block(vm_space_t *vs, uint64_t va, uint64_t pa, uint32_t flags, int huge1g);
+/* the table t (vs->pt_unhooked, read under fault_lock) goes, once no CPU walks it */
+void        vm_table_gone(vm_space_t *vs, uint64_t t);
+/* [lo, hi) was unmapped and its regions taken off: page tables that map nothing
+ * are looked for now and then, so that they stay few beside those in use */
+void        vm_tables_loosened(vm_space_t *vs, uint64_t lo, uint64_t hi);
+/* no other CPU keeps a way into tables of vs that were taken out; no lock held */
+void        arch_vm_tables_flush(vm_space_t *vs);
+void        arch_vm_trim_tables(vm_space_t *vs, uint64_t lo, uint64_t hi);
 uint64_t    vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end);   /* next huge mapping, end: none */
 void        vm_activate(void);
+void        vm_space_load(vm_space_t *vs);   /* this CPU translates through vs from now on: the one way to a user space */
 void        vm_set_kernel_pt(uint64_t phys);
 
 void        vm_init_kernel(uint64_t root_phys);
 void       *ioremap(uint64_t phys_addr, size_t size, uint32_t flags);
 int         vm_handle_fault(uint64_t vaddr, int is_write);   /* as from interrupts off: never sleeps */
 int         vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on);
+int         vm_user_fault(uint64_t vaddr, int is_write, int irqs_on);   /* the same, for one from user mode */
 /* is_write besides 0 and 1: a read for a device that is to hold the page. Private
  * memory becomes this space's own, as at a write, whether it may be written or not. */
 #define FAULT_OWN 2
 void        vm_fault_quiet(int on);   /* no error log for an expected kernel fault */
-int         vm_protect_page(vm_space_t *vs, uint64_t va);   /* the page there takes its region's rights */
+int         vm_protect_page(vm_space_t *vs, uint64_t va);   /* the page there takes its region's rights; < 0: arch_pte_own's answer */
+void        vm_protect_range(vm_space_t *vs, uint64_t lo, uint64_t hi);   /* and all pages there; the other CPUs' TLBs are the caller's */
 #define VM_REMOTE_WRITE 1
 #define VM_REMOTE_PLAIN 2   /* only what the program could do itself; without it, as a debugger */
 size_t      vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int how);
@@ -185,9 +228,18 @@ void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end);
 /* before freeing a page vs mapped: 1 if another CPU may translate through vs now
  * and must be shot down (vm.c) */
 int  vm_tlb_elsewhere(vm_space_t *vs);
+void vm_ro_known(vm_space_t *vs, uint32_t made);   /* the flush for ro_made's value made is over */
+/* The rights a user page may go in with. While a fork's flush is under way, none may
+ * be stored to without a fault: a thread would store to it, and after that to another
+ * page by what its TLB still holds, and the child would see the second store without
+ * the first. The fault waits for the flush. fault_lock held. */
+static inline uint32_t vm_fork_waits(const vm_space_t *vs, uint32_t flags)
+{
+	return (flags & VM_USER) && vs->ro_made != vs->ro_known ? flags & ~(uint32_t)VM_WRITE : flags;
+}
 void vm_tlb_drop(vm_space_t *vs);   /* no CPU, this one included, keeps what it knew of vs's tables; no lock held */
 
-uint64_t arch_vm_get_paddr(uint64_t *root, uint64_t vaddr);   /* a closed page's too */
+uint64_t arch_vm_get_paddr(uint64_t *root, uint64_t vaddr);   /* a closed page's too; fault_lock held, as for every walk */
 int      arch_vm_closed(vm_space_t *vs, uint64_t va);         /* its page is there, out of reach (PROT_NONE) */
 
 /* Leaf (4 KB) page-table entries, for swap (kernel/mm/swap.c). Callers hold
@@ -196,15 +248,63 @@ int      arch_vm_closed(vm_space_t *vs, uint64_t va);         /* its page is the
  * stores an entry and drops this CPU's TLB entry; the caller shoots down the
  * others after the lock. arch_pte_young tests and clears the accessed bit.
  * arch_pte_page: the page of a present 4 KB user entry the kernel may take
- * away (not VM_NOFREE), else 0. */
-uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end);
-uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va);
+ * away (not VM_NOFREE), else 0.
+ *
+ * After a fork a leaf table may belong to several spaces, and then nobody changes
+ * it: next and find are for looking. Before an entry is written, and before it is
+ * asked whether this space alone has a page (a shared table holds one reference to
+ * each of its pages, however many spaces it serves), comes arch_pte_own: the table
+ * at va becomes this space's alone, a copy of it where others have it too. *w (if
+ * asked for) is va's entry, to write; NULL where there is no leaf table. What was
+ * read through next or find before may be the other table's now. 0; -ENOMEM: no page
+ * for the copy; -EAGAIN: too many tables wait for vm_tables_settle. Where it must not
+ * fail the caller drops the lock, calls vm_table_room and starts again. */
+const uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end);
+const uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va);
+int       arch_pte_own(vm_space_t *vs, uint64_t va, uint64_t **w);
+/* The table at va, all of it in [va, end), belongs to others as well: this space's
+ * way to it goes, and with that all it maps here. Returns how many of its pages and
+ * swap slots count in the resident size; -1: no such table, its entries are to be
+ * dropped one by one. The flush is the caller's, then vm_tables_settle. */
+long      arch_table_leave(vm_space_t *vs, uint64_t va, uint64_t end);
+int       arch_table_shared(vm_space_t *vs, uint64_t va);   /* others have the leaf table at va too */
+/* The tables this space has let go of: once no CPU can walk them through it, its
+ * hold on them ends. No lock held. Until then they only cost the others a copy. */
+void      arch_tables_settle(vm_space_t *vs);
+static inline void vm_tables_settle(vm_space_t *vs)
+{
+	if (__atomic_load_n(&vs->pt_left_n, __ATOMIC_RELAXED)) arch_tables_settle(vs);
+}
+/* arch_pte_own had no room: when this returns it has. Waits for memory as long as
+ * it takes; no lock held. */
+void      vm_table_room(vm_space_t *vs);
+uint64_t  vm_table_page(void);                       /* the two halves of it, for a caller with a lock to */
+void      vm_table_give(vm_space_t *vs, uint64_t pg); /*  drop before it waits */
+void      vm_tables_keep(void);   /* fork: before it shares tables */
 void      arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val);
 int       arch_pte_young(uint64_t *pte);
 uint64_t  arch_pte_page(uint64_t e);
+/* mremap, kernel/mm/move.c. vm_move_range takes every entry of [from, from + len) to
+ * the same place in [to, to + len), which holds none and does not overlap; go 0
+ * only makes the page tables that takes. -1: no memory for one, and nothing has
+ * moved; with fault_lock kept between the two the second cannot fail. The caller
+ * drops the old translations, here and elsewhere (tlb_moved).
+ *   arch_pte_make: the leaf entry for va, its tables made (a large page there is
+ *     split); NULL: no memory.
+ *   arch_pte_move: a leaf entry goes from one place to another, as it is.
+ *   arch_move_whole: what lies at from in a unit larger than a leaf entry, a large
+ *     page, a whole table or nothing at all: how many bytes of the range that
+ *     deals with (go 0: gets ready for), 0 when it is for the leaf entries to do
+ *     (a large page only partly in the range is split first), -1: no memory. */
+int       vm_move_range(vm_space_t *vs, uint64_t from, uint64_t to, uint64_t len, int go);
+uint64_t *arch_pte_make(vm_space_t *vs, uint64_t va);
+void      arch_pte_move(vm_space_t *vs, uint64_t from, uint64_t *src, uint64_t to, uint64_t *dst);
+long      arch_move_whole(vm_space_t *vs, uint64_t from, uint64_t to, uint64_t len, int go);
 /* For a batch: arch_pte_drop clears an entry and may leave this CPU's stale one
  * to arch_tlb_flush_local, called before fault_lock is dropped. */
 void      arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte);
+/* the same for new rights fl (VM_*) on the page pa that the entry maps already */
+void      arch_pte_rights(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t pa, uint32_t fl);
 void      arch_tlb_flush_local(vm_space_t *vs, uint64_t lo, uint64_t hi);
 /* the user page-table pages of vs below its top level (VmPTE), and its leaf tables
  * that map nothing (fault_lock held) */
@@ -257,6 +357,7 @@ enum {
 	FAULT_NOMEM     = -2,   /* the allocation failed: reclaim, then try again (vm.c) */
 	VM_FAULT_SIGBUS = -3,   /* past the end of the file behind a mapping */
 	FAULT_MEMCG     = -4,   /* the cgroup's memory.max refused: reclaim the cgroup, try again (vm.c) */
+	FAULT_FRESH     = -5,   /* a cleared page is wanted, made without fault_lock (vm.c only) */
 };
 #define SEGV_MAPERR 1   /* si_code of a SIGSEGV */
 #define SEGV_ACCERR 2

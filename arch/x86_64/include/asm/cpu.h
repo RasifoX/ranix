@@ -43,6 +43,11 @@ void lapic_eoi(void);
 void lapic_bsp_tick_takeover(void);
 void arch_tlb_shootdown(uint32_t tag, uint64_t start, uint64_t end);   /* smp.c */
 void idt_load(void);                             /* idt.c */
+void idt_take_all(void (*take)(void));
+void lapic_drop(void);                           /* smp.c: takes what the kernel before left, */
+void lapic_drop_stub(void);                      /* and the gate it is called from */
+void lapic_quiet(void);                          /* smp.c: no interrupt of this APIC's own, for kexec */
+extern const uint8_t kexec_stub[], kexec_stub_end[];   /* kexec_stub.S */
 
 /* multiboot2.c */
 

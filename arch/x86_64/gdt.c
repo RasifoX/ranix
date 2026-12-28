@@ -214,3 +214,12 @@ void gdt_reload(void)
 	if (t->iopb == TSS_IOPB_VALID) tr_load(this_cpu_ptr(&cpu_gdt));
 	else *this_cpu_ptr(&tr_short) = 1;
 }
+
+/* A segment register keeps what it was loaded with, so the caller loads the
+ * registers that name one of these after this. */
+void gdt_tls_load(const uint64_t d[GDT_TLS_ENTRIES])
+{
+	uint64_t *t = &this_cpu_ptr(&cpu_gdt)->d[GDT_TLS_MIN];
+	for (int i = 0; i < GDT_TLS_ENTRIES; i++)
+		if (t[i] != d[i]) t[i] = d[i];
+}

@@ -278,11 +278,11 @@ uint64_t arch_vm_get_paddr(uint64_t *root_phys, uint64_t vaddr)
 
 int arch_vm_closed(vm_space_t *vs, uint64_t va)
 {
-	uint64_t *pte = arch_pte_find(vs, va);
+	const uint64_t *pte = arch_pte_find(vs, va);
 	return pte && pte_closed(*pte);
 }
 
-uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
+const uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 {
 	uint32_t *pgd = pgd_of(vs);
 	if (end > ARCH_USER_VA_END) end = ARCH_USER_VA_END;
@@ -314,10 +314,10 @@ void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leave
 	*empty_leaves = e;
 }
 
-uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
+const uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 {
 	uint64_t v = va & PAGE_MASK;
-	uint64_t *pte = arch_pte_next(vs, &v, (va & PAGE_MASK) + PAGE_SIZE);
+	const uint64_t *pte = arch_pte_next(vs, &v, (va & PAGE_MASK) + PAGE_SIZE);
 	return pte && v == (va & PAGE_MASK) ? pte : NULL;
 }
 
@@ -327,6 +327,21 @@ void arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val)
 	if (*pte & SW_PRESENT) mips_cache_user_page((uint32_t)va, PTE_PA(*pte), 1);   /* the old page leaves */
 	*pte = val;
 	tlb_flush_page((uint32_t)va);
+}
+
+uint64_t *arch_pte_make(vm_space_t *vs, uint64_t va) { return pte_of(vs, (uint32_t)va, 1); }
+
+void arch_pte_move(vm_space_t *vs, uint64_t from, uint64_t *src, uint64_t to, uint64_t *dst)
+{
+	uint64_t e = *src;
+	arch_pte_set(vs, from, src, 0);   /* its cache lines at the old address go to memory */
+	*dst = e;
+	if (!(e & SW_PRESENT)) return;
+	if ((e & LO_C(7)) == LO_C(3) && !pmm_colour_same(to >> PAGE_SHIFT, PTE_PA(e) >> PAGE_SHIFT)) {
+		atomic_fetch_add64(&pmm_colour_map_miss, 1);
+		vs->colour_mixed = 1;
+	}
+	mips_cache_user_page((uint32_t)to, PTE_PA(e), (e & SW_EXEC) != 0);
 }
 
 int arch_pte_young(uint64_t *pte) { (void)pte; return 0; }

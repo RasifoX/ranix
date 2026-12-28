@@ -146,6 +146,7 @@ static uint8_t *ring;
 static uint64_t ring_phys, bdl_phys;
 static spinlock_t lock = SPINLOCK_INIT;
 static spinlock_t verb_lock = SPINLOCK_INIT;   /* one verb in the rings at a time: keys, sysfs, the watch */
+static mutex_t wlock = MUTEX_INIT;   /* one writer at a time puts its bytes at wpos */
 static uint32_t wpos;            /* next byte to write, modulo RING */
 static uint64_t written, played; /* totals, bytes */
 static uint64_t accepted;        /* bytes taken from the writer: its own clock never jumps */
@@ -428,6 +429,7 @@ static ssize_t hda_write(vfs_file_t *f, const void *buf, size_t len)
 	const uint8_t *u = buf;
 	size_t done = 0;
 	while (done < len) {
+		mutex_lock(&wlock);
 		uint64_t fl = spin_lock_irq(&lock);
 		start();
 		track();
@@ -440,22 +442,28 @@ static ssize_t hda_write(vfs_file_t *f, const void *buf, size_t len)
 		uint32_t limit = frag_bytes * frag_count;
 		uint32_t room = limit - (uint32_t)(inflight > limit ? limit : inflight);
 		uint32_t n = room < (uint32_t)(len - done) ? room : (uint32_t)(len - done);
-		if (n > RING - wpos) n = RING - wpos;
+		uint32_t at = wpos;              /* an ioctl can move wpos during the copy */
+		if (n > RING - at) n = RING - at;
 		spin_unlock_irq(&lock, fl);
 		if (n == 0) {
+			mutex_unlock(&wlock);        /* not held while waiting for room */
 			if (f->flags & O_NONBLOCK) return done ? (ssize_t)done : -11;
 			if (task_has_actionable_signal()) return done ? (ssize_t)done : -4;
 			task_sleep_until(kernel_ticks + 1);
 			continue;
 		}
-		if (fop_copy_from(ring + wpos, u + done, n) != 0) return done ? (ssize_t)done : -14;
+		if (fop_copy_from(ring + at, u + done, n) != 0) {
+			mutex_unlock(&wlock);
+			return done ? (ssize_t)done : -14;
+		}
 		__sync_synchronize();
 		fl = spin_lock_irq(&lock);
-		wpos = (wpos + n) % RING;
+		wpos = (at + n) % RING;
 		written += n;
 		accepted += n;
 		kick();
 		spin_unlock_irq(&lock, fl);
+		mutex_unlock(&wlock);
 		done += n;
 	}
 	return (ssize_t)len;
@@ -838,7 +846,6 @@ static int hda_try(uint8_t b, uint8_t d, uint8_t fn)
 	uint16_t vid = pci_read16(b, d, fn, 0), did = pci_read16(b, d, fn, 2);
 	uint32_t loc = ((uint32_t)b << 16) | ((uint32_t)d << 8) | fn;
 	uint32_t ids = ((uint32_t)vid << 16) | did;
-	pci_write16(b, d, fn, 4, (uint16_t)(pci_read16(b, d, fn, 4) | 6));   /* memory, bus master */
 	if (vid == 0x1022 || vid == 0x1002) {    /* AMD/ATI: snoop on (Linux ATI_SB450_HDAUDIO_ENABLE_SNOOP) */
 		uint8_t v = (uint8_t)(pci_read32(b, d, fn, 0x40) >> 16);
 		pci_write8(b, d, fn, 0x42, (uint8_t)((v & ~0x07) | 0x02));
@@ -847,6 +854,7 @@ static int hda_try(uint8_t b, uint8_t d, uint8_t fn)
 	uint64_t base = bar & ~0xFUL;
 	if ((bar & 6) == 4) base |= (uint64_t)pci_read32(b, d, fn, 0x14) << 32;
 	if (!base || (bar & 1)) { tried_add("pci ", loc, ids, 0xFFFFFFFFu, "no memory BAR"); return -1; }
+	pci_write16(b, d, fn, 4, (uint16_t)(pci_read16(b, d, fn, 4) | 6));   /* memory, bus master */
 	regs = ioremap(base, 0x4000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	if (!regs) return -1;
 
@@ -891,9 +899,15 @@ void hda_init(void)
 	uint8_t b, d, fn;
 	int found = 0;
 	static const uint8_t progs[] = { 0, 0x80 };
-	for (int p = 0; p < 2 && !found; p++)
-		for (int n = 0; !found && pci_find_class_nth(4, 3, progs[p], n, &b, &d, &fn) == 0; n++)
-			found = hda_try(b, d, fn) == 0;
+	/* 0403 is HD audio. Intel laptops with a DSP say 0401 for the same controller;
+	 * after its reset it drives the codecs like any other, the DSP stays off. Their old
+	 * AC'97 parts say 0401 too: those have I/O ports there and are left alone. */
+	static const uint8_t subs[] = { 3, 1 };
+	if (cmdline_has("ranix.nohda")) return;
+	for (int s = 0; s < 2 && !found; s++)
+		for (int p = 0; p < 2 && !found; p++)
+			for (int n = 0; !found && pci_find_class_nth(4, subs[s], progs[p], n, &b, &d, &fn) == 0; n++)
+				found = (subs[s] == 3 || pci_read16(b, d, fn, 0) == 0x8086) && hda_try(b, d, fn) == 0;
 	if (!found) {
 		if (tried_len) {
 			kprintf(KERN_WARN "hda: no codec with an output path on any controller\n");

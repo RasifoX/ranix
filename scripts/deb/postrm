@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+set -e
+S=/var/lib/ranix-kernel
+ENV=/boot/grub/grubenv
+
+# GRUB's environment block as it was found: without Ranix's lines, and without
+# the empty next_entry line that GRUB leaves behind after grub-reboot
+clean_grubenv() {
+	[ -f $ENV ] && command -v grub-editenv >/dev/null || return 0
+	if ! grub-editenv $ENV list >/dev/null 2>&1; then
+		echo "ranix-kernel: $ENV is damaged and was left as it is" >&2
+		return 0
+	fi
+	grub-editenv $ENV unset ranix_pending ranix_default ranix_args ranix_reported
+	before=$(cat $S/grubenv-before 2>/dev/null || true)
+	case $(grub-editenv $ENV list | sed -n 's/^next_entry=//p') in
+	ranix-*) grub-editenv $ENV unset next_entry; [ "$before" != next_entry ] || grub-editenv $ENV set next_entry= ;;
+	'') [ "$before" = next_entry ] || grub-editenv $ENV unset next_entry ;;
+	esac
+	if [ "$before" = absent ] && [ -z "$(grub-editenv $ENV list)" ]; then rm -f $ENV; fi
+}
+
+case $1 in
+remove|purge)
+	clean_grubenv
+	if [ "$1" = purge ]; then
+		rm -rf /var/lib/ranix-kernel /var/log/ranix-kernel
+		# systemd-pstore, run under Ranix, moves the log of the start before here
+		# (the second name is Linux's own, so only when Ranix's log is in it)
+		rm -f /var/lib/systemd/pstore/ranix-previous
+		f=/var/lib/systemd/pstore/console-ramoops-0
+		if grep -qi 'ranix' "$f" 2>/dev/null; then rm -f "$f"; fi
+		# what Ubuntu's apport wrote down when this package would not install
+		rm -f /var/crash/ranix-kernel.*
+	fi
+	if [ -f /boot/grub/grub.cfg ] && command -v update-grub >/dev/null; then update-grub; fi
+	if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+	;;
+esac

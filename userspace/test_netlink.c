@@ -480,8 +480,8 @@ static int mutate_err(int fd, int type)
 static const int mutators[] = { RTM_NEWLINK, RTM_DELLINK, RTM_SETLINK, RTM_NEWADDR, RTM_DELADDR,
                                 RTM_NEWROUTE, RTM_DELROUTE };
 /* what root gets for an empty body: no such device to create (NEWLINK), no
- * device named (SETLINK), no address family (routes), or not supported at all */
-static const int root_err[] = { -EOPNOTSUPP, -EOPNOTSUPP, -EINVAL, -EOPNOTSUPP, -EOPNOTSUPP,
+ * device named (DELLINK, SETLINK), no address family (routes), or not supported at all */
+static const int root_err[] = { -EOPNOTSUPP, -EINVAL, -EINVAL, -EOPNOTSUPP, -EOPNOTSUPP,
                                 -EAFNOSUPPORT, -EAFNOSUPPORT };
 
 static int t_mutate(void)

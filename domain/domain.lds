@@ -9,15 +9,17 @@ PHDRS
 	text   PT_LOAD FLAGS(5);
 	rodata PT_LOAD FLAGS(4);
 	data   PT_LOAD FLAGS(6);
+	note   PT_NOTE FLAGS(4);
 }
 SECTIONS
 {
 	. = 0x400000;
 	.text   : { *(.text.start) *(.text .text.*) } :text
 	. = ALIGN(0x1000);
+	.note   : { KEEP(*(.note.ranix)) } :rodata :note
 	.rodata : { *(.rodata .rodata.*) } :rodata
 	. = ALIGN(0x1000);
 	.data   : { *(.data .data.*) } :data
 	.bss    : { *(.bss .bss.*) *(COMMON) } :data
-	/DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame .eh_frame_hdr) }
+	/DISCARD/ : { *(.comment) *(.note .note.gnu.*) *(.eh_frame .eh_frame_hdr) }
 }

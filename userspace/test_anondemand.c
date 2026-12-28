@@ -170,7 +170,9 @@ static void part_big(void)
 		if (mmap(NULL, big, PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) bad("big write-only", errno, i);
 		if (mmap(NULL, big, PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) bad("big shared", errno, i);
 		uintptr_t cur = kbrk(0);
-		if (kbrk(cur + big) != cur + big) bad("big brk", i, 0);
+		/* a heap that starts under the vDSO ends there: malloc goes on with mmap */
+		size_t up = cur <= 0x3fff0000UL && big > 0x3fff0000UL - cur ? (0x3fff0000UL - cur) & ~4095UL : big;
+		if (kbrk(cur + up) != cur + up) bad("big brk", i, 0);
 	}
 	int st = 0;
 	if (waitpid(by, &st, WNOHANG) != 0 || kill(by, 0) != 0) bad("bystander gone", st, 0);

@@ -62,7 +62,7 @@ int swap_active(void)
  * reserve on top). It was RAM/256 with low 2x and high 3x: 32/64/96 MB on
  * 8 GB, three times Linux's reserve, and MemAvailable left 64 MB of free
  * memory out. */
-uint64_t vm_wmark_low(void), vm_wmark_high(void);
+uint64_t vm_wmark_high(void);
 /* vm.min_free_kbytes as root set it (min_free_set), else the default below */
 static int      min_free_set;
 static uint64_t min_free_kb;
@@ -161,15 +161,17 @@ static vma_t *vma_at(vm_space_t *vs, uint64_t va)
 static void scan_range(vm_space_t *vs, uint64_t *va, uint64_t end, scan_t *s)
 {
 	vma_t *v = NULL;
-	uint64_t *pte;
+	const uint64_t *at;
 	int budget = SCAN_BUDGET;
-	while (s->nout < BATCH && budget > 0 && (pte = arch_pte_next(vs, va, end))) {
+	while (s->nout < BATCH && budget > 0 && (at = arch_pte_next(vs, va, end))) {
 		uint64_t a = *va;
 		*va += PAGE_SIZE;
 		budget--;                       /* every entry: a space of swap entries is walked too */
-		if (!arch_pte_page(*pte)) continue;
+		if (!arch_pte_page(*at)) continue;
 		if (!v || a < v->vaddr || a >= v->vaddr + v->size) v = vma_at(vs, a);
 		if (!vma_swappable(v)) { *va = v->vaddr + v->size; continue; }
+		uint64_t *pte;   /* a table fork shared: with no memory for a copy it stays as it is */
+		if (arch_pte_own(vs, a, &pte)) { *va = (a | (HUGE_PAGE_SIZE - 1)) + 1; continue; }
 		if (arch_pte_young(pte) && !s->all) continue;   /* used since the last turn */
 		uint64_t pa = arch_pte_page(*pte);
 		int r = swap_out_pte(vs, a, pte);
@@ -182,6 +184,7 @@ static void scan_range(vm_space_t *vs, uint64_t *va, uint64_t end, scan_t *s)
 static long scan_finish(vm_space_t *vs, scan_t *s)
 {
 	if (s->nout) vm_tlb_drop(vs);
+	vm_tables_settle(vs);
 	return swap_out_done(vs, s->out, s->nout);
 }
 
@@ -439,11 +442,12 @@ static void kswapd(void)
  * caching the new name (kernel/vfs.c), 16 the same in a remove between
  * detaching the name's dentries and the filesystem's answer, 32 at once a free
  * slab chunk that links to itself (kernel/mm/heap.c: the kernel must stop and
- * name it, not loop), 0 none. */
+ * name it, not loop), 128 no memory at the first try for a copy of a page table
+ * that fork shared, where munmap and mprotect may not fail (kernel/mm/vm.c), 0 none. */
 long swap_test_hook_set(uint64_t on)
 {
 	process_t *p = task_current();
-	if (!cmdline_has("ranix.test_hooks") || on > 127 || !p || !p->vm) return -EINVAL;
+	if (!cmdline_has("ranix.test_hooks") || on > 255 || !p || !p->vm) return -EINVAL;
 	if (on & 32) heap_test_selflink();
 	p->vm->test_hook = (uint32_t)on;
 	return 0;

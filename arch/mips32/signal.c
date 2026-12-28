@@ -53,8 +53,7 @@ int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handl
 	P64(mc, MC_LO) = tf->lo;
 	P32(kf, F_UC + UC_MASK)     = (uint32_t)old_mask;           /* sigset words: signals 1-32 */
 	P32(kf, F_UC + UC_MASK + 4) = (uint32_t)(old_mask >> 32);   /* then 33-64 */
-	if (copy_to_user((void *)(uintptr_t)usp, kf, sizeof kf) != 0 &&
-	    !(swap_user_retry(usp, sizeof kf) && copy_to_user((void *)(uintptr_t)usp, kf, sizeof kf) == 0))
+	if (user_frame_write(usp, kf, sizeof kf) != 0)
 		return -1;
 	arch_sync_icache(usp + F_CODE, 8);   /* the return code was just written */
 	tf->regs[29] = usp;

@@ -1,0 +1,34 @@
+SPDX-License-Identifier: ISC AND BSD-3-Clause
+
+The driver of the Intel AX211 (So MAC, GF radio), taken from OpenBSD's iwx(4)
+
+Origin: OpenBSD, sys/dev/pci, git mirror github.com/openbsd/src at commit
+65596250e06438442ce07bad87e5ba129229607d (2026-09-19):
+  if_iwxreg.h  revision 1.75   here unchanged
+  if_iwx.c     revision 1.230  in iwx.c, iwx_fw.c, iwx_rx.c, iwx_mac.c, iwx_sta.c
+  if_iwxvar.h  revision 1.50   in iwx_var.h
+iwx_compat.h was written for Ranix (EUPL-1.2).
+
+Licences: the ISC licence (genua, Fixup Software, Stefan Sperling, Damien
+Bergamini), and for the parts Intel offers under BSD-3-Clause or GPL-2.0, at
+the choice of who takes them, BSD-3-Clause. Every notice is kept in the files,
+the summary of the GPL among them because it is part of Intel's notice. No code
+was taken from Linux's iwlwifi.
+
+What was changed:
+- only the So MAC with the GF radio, with one interrupt vector; the code for
+  other families is left out;
+- on the Wi-Fi core of Ranix (include/kernel/net/wifi.h) in place of net80211:
+  one frame queue, legacy rates and 20 MHz, no aggregation; the card decrypts
+  CCMP, the core encrypts;
+- one command under way at a time, and its answer copied out of the buffer;
+  received frames copied, their buffers stay where they are;
+- all lengths, places and counts from the card and from its files are checked
+  before use; memory the card may still write to is never given back;
+- the end of a scan is the firmware's last word on it alone, and is waited for
+  with a limit; a firmware that died is started again by the next request;
+- the rates of acknowledgements are numbered without the gaps of iwx_rates[].
+
+Firmware: none here. The driver asks for iwlwifi-so-a0-gf-a0-77.ucode and
+iwlwifi-so-a0-gf-a0.pnvm in /lib/firmware, from linux-firmware, under Intel's
+licence for binaries (LICENCE.iwlwifi_firmware).

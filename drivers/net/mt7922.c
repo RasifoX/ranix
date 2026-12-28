@@ -378,6 +378,7 @@ void mt7922_init(void)
         return;
     }
 
+    pci_set_driver(g.bus, g.dev, g.fn, "mt7921e");   /* Linux's name for it */
     mt_to_d0();
     if (mt_bar0() != 0) {
         g.hw.stage = MT_ST_NOBAR;

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/vfs.h>
 #include <kernel/vfs_acl.h>
 #include <kernel/hal.h>
@@ -189,6 +190,23 @@ static ssize_t urandom_read(vfs_file_t *f, void *buf, size_t len)
 	return csprng_read(buf, len);
 }
 
+/* What anyone writes is stirred in and credited with nothing, as random(4):
+ * mixing known bytes into a state nobody knows tells its writer nothing. */
+static ssize_t urandom_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	(void)f;
+	uint8_t tmp[256];
+	size_t done = 0;
+	while (done < len) {
+		size_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
+		if (fop_copy_from(tmp, (const uint8_t *)buf + done, n) != 0) return done ? (ssize_t)done : -EFAULT;
+		csprng_add_entropy(tmp, n);
+		done += n;
+		if (fatal_signal_pending(task_current())) break;
+	}
+	return (ssize_t)done;
+}
+
 /* Linux random_ioctl (drivers/char/random.c, 5.18+: the entropy count is 256
  * once the pool is initialised, which the generator is by the time userspace
  * runs). RNDGETPOOL is gone there too. */
@@ -233,7 +251,7 @@ static int urandom_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 static vfs_fops_t urandom_fops = {
 	.takes_async = 1,
 	.read  = urandom_read,
-	.write = null_write,
+	.write = urandom_write,
 	.ioctl = urandom_ioctl,
 };
 
@@ -390,7 +408,7 @@ static vfs_fops_t kmsg_fops = {
 	.read  = kmsg_read,
 	.seek  = kmsg_seek,
 	.write = kmsg_write,
-	.write_record = 1,   /* systemd writev()s "<30>", "systemd", "[1]: ", text: one line */
+	.write_record = 65536,   /* systemd writev()s "<30>", "systemd", "[1]: ", text: one line */
 	.poll  = kmsg_poll,
 	.poll_src = kmsg_poll_src,
 };
@@ -489,6 +507,7 @@ typedef struct devfs_entry {
 	gid_t               gid;     /* owning group */
 	uid_t               uid;     /* root unless chown'd (udev, logind's seat ACLs) */
 	int                 hidden;  /* hardware gone: not looked up, not listed */
+	int                 can_go;  /* devfs_node_can_go: its cached names are asked each time */
 	uint64_t            ino;     /* given once (devfs_entry_ino), the same in lookup and readdir */
 	vfs_inode_t        *ea;      /* holds its extended attributes and ACL, NULL: never had one */
 } devfs_entry_t;
@@ -522,8 +541,8 @@ static devfs_entry_t devfs_builtins[] = {
 	{ "null",    S_IFCHR | 0666, &null_fops,    0x0103, &devfs_builtins[1] },
 	{ "zero",    S_IFCHR | 0666, &zero_fops,    0x0105, &devfs_builtins[2] },
 	{ "full",    S_IFCHR | 0666, &full_fops,    0x0107, &devfs_builtins[3] },
-	{ "urandom", S_IFCHR | 0444, &urandom_fops, 0x0109, &devfs_builtins[4] },
-	{ "random",  S_IFCHR | 0444, &urandom_fops, 0x0108, &devfs_builtins[5] },
+	{ "urandom", S_IFCHR | 0666, &urandom_fops, 0x0109, &devfs_builtins[4] },
+	{ "random",  S_IFCHR | 0666, &urandom_fops, 0x0108, &devfs_builtins[5] },
 	{ "mem",     S_IFCHR | 0640, &mem_fops,     0x0101, NULL               },   /* 1:1, as Linux; root only */
 };
 static devfs_entry_t *devfs_list = devfs_builtins;
@@ -544,8 +563,49 @@ void devfs_register_device_priv(const char *name, mode_t mode, dev_t rdev,
 	e->gid  = 0;
 	e->uid  = 0;
 	e->hidden = 0;
+	e->can_go = 0;
+	e->ino = 0;
 	e->next = devfs_list;
 	devfs_list = e;
+}
+
+static devfs_entry_t *devfs_entry_named(const char *name)
+{
+	devfs_entry_t *e = devfs_list;
+	while (e && strcmp(e->name, name)) e = e->next;
+	return e;
+}
+
+void devfs_node_can_go(const char *name)
+{
+	devfs_entry_t *e = devfs_entry_named(name);
+	if (e) e->can_go = 1;
+}
+
+void devfs_node_leave(const char *name)
+{
+	devfs_entry_t *e = devfs_entry_named(name);
+	if (!e) return;
+	__atomic_store_n(&e->hidden, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&e->ino, 0, __ATOMIC_RELEASE);   /* the next one is another file */
+}
+
+void devfs_node_return(const char *name, mode_t mode)
+{
+	devfs_entry_t *e = devfs_entry_named(name);
+	if (!e) return;
+	e->uid = 0;
+	e->gid = 0;
+	e->mode = mode;
+	__atomic_store_n(&e->hidden, 0, __ATOMIC_RELEASE);
+}
+
+int devfs_each(int (*fn)(void *arg, const char *name, mode_t mode, dev_t rdev), void *arg)
+{
+	int r = 0;
+	for (devfs_entry_t *e = devfs_list; e && !r; e = e->next)
+		if (!e->hidden) r = fn(arg, e->name, e->mode, e->rdev);
+	return r;
 }
 
 void devfs_register_device_gid_priv(const char *name, mode_t mode, gid_t gid, dev_t rdev,
@@ -577,6 +637,8 @@ void *devfs_node_add(const char *name, mode_t mode, dev_t rdev, vfs_fops_t *fops
 	e->gid  = 0;
 	e->uid  = 0;
 	e->hidden = 1;
+	e->can_go = 0;
+	e->ino = 0;
 	uint64_t f = spin_lock_irq(&devfs_add_lock);
 	e->next = devfs_list;
 	__atomic_store_n(&devfs_list, e, __ATOMIC_RELEASE);
@@ -630,6 +692,7 @@ void devfs_register_device(const char *name, mode_t mode, dev_t rdev, vfs_fops_t
 {
 	devfs_register_device_priv(name, mode, rdev, fops, NULL);
 }
+EXPORT_STAY(devfs_register_device);
 
 /* map a device number (major:minor) to its driver fops + priv — lets a node
  * created by mknod(2) in a regular fs route to the same device as /dev/<name>. */
@@ -652,6 +715,7 @@ static spinlock_t dev_ino_lock = SPINLOCK_INIT;
 
 static vfs_iops_t devfs_node_iops;   /* a device node's: stat only */
 static vfs_iops_t devfs_plain_iops;  /* any other node: chown and chmod kept */
+static vfs_iops_t devfs_going_iops;  /* one that can go: the same, and asked whether it is still there */
 static unsigned attr_major;
 static void (*attr_fn)(dev_t rdev, vfs_stat_t *out);
 /* the major as new_encode_dev lays it out: a minor past 255 keeps its high bits
@@ -688,8 +752,9 @@ static vfs_inode_t *devfs_inode_for(devfs_entry_t *e)
 	in->priv    = e->priv;
 	in->priv_static = 1; /* e->priv is caller/driver-owned, not this inode's to free */
 	in->iops = attr_major_of(e->rdev) ? &devfs_node_iops   /* its owner is live (pts) */
-	                                  : &devfs_plain_iops;
-	in->posixacl = in->iops == &devfs_plain_iops;
+	         : e->can_go ? &devfs_going_iops : &devfs_plain_iops;
+	in->may_go = in->iops == &devfs_going_iops;
+	in->posixacl = in->may_go || in->iops == &devfs_plain_iops;
 	if (e->ea) vfs_inode_copy_acl(in, e->ea);
 	return in;
 }
@@ -961,6 +1026,19 @@ static vfs_iops_t devfs_plain_iops = {
 	.setattr   = devfs_node_setattr,
 	.getxattr  = devfs_node_getxattr,
 	.listxattr = devfs_node_listxattr,
+};
+
+static int devfs_node_there(vfs_inode_t *in)
+{
+	for (devfs_entry_t *e = devfs_list; e; e = e->next)
+		if (__atomic_load_n(&e->ino, __ATOMIC_ACQUIRE) == in->ino) return !e->hidden;
+	return 0;
+}
+static vfs_iops_t devfs_going_iops = {
+	.setattr   = devfs_node_setattr,
+	.getxattr  = devfs_node_getxattr,
+	.listxattr = devfs_node_listxattr,
+	.revalidate = devfs_node_there,
 };
 void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out))
 {

@@ -183,8 +183,7 @@ int ipv6_addr_owned(netdev_t *dev, const in6_addr_t *a)
 
 netdev_t *ipv6_addr_dev(net_namespace_t *ns, const in6_addr_t *a)
 {
-    netdev_t *d;
-    for (int i = 0; (d = net_dev_in(ns, i)) != NULL; i++)
+    for_each_netdev(d, ns)
         if (ipv6_addr_owned(d, a)) return d;
     return NULL;
 }
@@ -205,7 +204,7 @@ static void ipv6_conf_set(netaddr6_t *c, uint8_t plen, uint32_t flags, uint32_t 
  * (::1, the link-local, SLAAC's) are not root's to change: replacing one is
  * taken as done. Flags outside what Linux takes from userspace are dropped.
  * There is no count limit, as on Linux: only memory running out (ENOMEM). */
-int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
+static int addr6_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
                   uint32_t valid, uint32_t pref, int replace)
 {
     if (plen > 128 || in6_is_unspec(a) || in6_is_mcast(a)) return -EINVAL;
@@ -245,7 +244,7 @@ int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t fla
  * again on the device (NetworkManager deletes both and makes its own).
  * Loopback's ::1 stays: the stack reaches it by name, not by the address list.
  * The last of root's takes its table along. */
-int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
+static int addr6_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
 {
     uint64_t f = spin_lock_irq(&ip6_conf_lock);
     netaddr6_t *c = ipv6_conf_find(dev, a);
@@ -270,6 +269,39 @@ int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
     return -EADDRNOTAVAIL;
 }
 
+/* address a as dev holds it, the kernel's own too: 1, or 0 when it is not there */
+static int addr6_get(netdev_t *dev, const in6_addr_t *a, netaddr6_t *out)
+{
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    netaddr6_t *c = ipv6_conf_find(dev, a);
+    if (c) *out = *c;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    if (c) return 1;
+    if (!ipv6_addr_owned(dev, a)) return 0;
+    memset(out, 0, sizeof(*out));
+    out->addr = *a;
+    out->plen = dev == &dev->net_ns->lo ? 128 : 64;
+    return 1;
+}
+
+int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
+                  uint32_t valid, uint32_t pref, int replace)
+{
+    netaddr6_t now;
+    int r = addr6_add(dev, a, plen, flags, valid, pref, replace);
+    if (r == 0 && addr6_get(dev, a, &now)) netlink_addr6_notify(dev, &now, 0);
+    return r;
+}
+
+int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
+{
+    netaddr6_t was;
+    int had = addr6_get(dev, a, &was);
+    int r = addr6_del(dev, a, plen);
+    if (r == 0 && had) netlink_addr6_notify(dev, &was, 1);
+    return r;
+}
+
 void ipv6_conf_unroute(netdev_t *dev, const in6_addr_t *net, uint8_t plen)
 {
     uint64_t f = spin_lock_irq(&ip6_conf_lock);
@@ -280,14 +312,26 @@ void ipv6_conf_unroute(netdev_t *dev, const in6_addr_t *net, uint8_t plen)
     spin_unlock_irq(&ip6_conf_lock, f);
 }
 
+/* All that ended leave in one pass, then are told of: one by one, each with the
+ * table moved and hashed anew, many ending together held the network thread. */
 void ipv6_addr_expire(netdev_t *dev)
 {
     if (!dev->ip6_conf_n) return;
+    uint64_t now = kernel_ticks;
+    uint32_t n = 0, got = 0, keep = 0;
     uint64_t f = spin_lock_irq(&ip6_conf_lock);
-    uint32_t keep = 0;
+    for (uint32_t i = 0; i < dev->ip6_conf_n; i++)
+        if (dev->ip6_conf[i].valid_until && now >= dev->ip6_conf[i].valid_until) n++;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    if (!n) return;
+    netaddr6_t *was = kmalloc((size_t)n * sizeof(*was));   /* none: they go untold */
+    f = spin_lock_irq(&ip6_conf_lock);
     for (uint32_t i = 0; i < dev->ip6_conf_n; i++) {
         netaddr6_t *c = &dev->ip6_conf[i];
-        if (c->valid_until && kernel_ticks >= c->valid_until) continue;
+        if (c->valid_until && now >= c->valid_until && (!was || got < n)) {
+            if (was) was[got++] = *c;
+            continue;
+        }
         if (keep != i) dev->ip6_conf[keep] = *c;
         keep++;
     }
@@ -296,6 +340,8 @@ void ipv6_addr_expire(netdev_t *dev)
     if (changed) ip6_conf_rehash(dev);
     spin_unlock_irq(&ip6_conf_lock, f);
     if (changed && !keep) ipv6_conf_drop(dev, 1);
+    for (uint32_t i = 0; i < got; i++) netlink_addr6_notify(dev, &was[i], 1);
+    kfree(was);
 }
 
 /* Source address: the destination itself when it is ours, else one of the
@@ -322,6 +368,16 @@ in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
     }
     spin_unlock_irq(&ip6_conf_lock, f);
     return in6_is_unspec(&best) ? src : best;
+}
+
+/* for a socket that has the address *own: that one, while it is ours and can
+ * be a source; ::1 only towards an address of this machine */
+in6_addr_t ipv6_src_of(netdev_t *dev, const in6_addr_t *own, const in6_addr_t *dst)
+{
+    if (!in6_is_unspec(own) && !in6_is_mcast(own) && ipv6_addr_dev(dev->net_ns, own) &&
+        (!in6_eq(own, &in6addr_loopback) || ipv6_addr_dev(dev->net_ns, dst)))
+        return *own;
+    return ipv6_src_for(dev, dst);
 }
 
 /* Can we reach dst at all? Loopback, multicast and our own addresses always;
@@ -533,11 +589,16 @@ static int ipv6_mc_member(netdev_t *dev, const in6_addr_t *g)
  * it. mcloop: a multicast to a group dev is in comes back to the sockets here
  * as well (a socket's IPV6_MULTICAST_LOOP, on unless turned off; the kernel's
  * own neighbour discovery never asks, as Linux's ndisc socket) */
+int ipv6_to_self(netdev_t *dev, const in6_addr_t *dst)
+{
+    return in6_eq(dst, &in6addr_loopback) || dev == &dev->net_ns->lo || ipv6_addr_owned(dev, dst);
+}
+
 static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, int mcloop)
 {
     /* loopback has no neighbours: whatever a route sends through it comes
      * back in (and is dropped there unless it is ours), as Linux's lo */
-    if (in6_eq(dst, &in6addr_loopback) || dev == &dev->net_ns->lo || ipv6_addr_owned(dev, dst)) {
+    if (ipv6_to_self(dev, dst)) {
         eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
         memcpy(eh->dst, dev->mac, 6);
         memcpy(eh->src, dev->mac, 6);
@@ -589,9 +650,8 @@ static uint8_t ipv6_hops(netdev_t *dev, const in6_addr_t *dst, uint8_t next_hdr,
 
 /* split a payload too large for the MTU into Fragment-header'd IPv6 packets */
 static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
-                        const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop)
+                        const in6_addr_t *src, const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop)
 {
-    in6_addr_t src = ipv6_src_for(dev, dst);
     uint32_t id = ++ip6_frag_id;
     uint32_t maxdata = (IP6_MTU - sizeof(ipv6_hdr_t) - sizeof(ipv6_frag_hdr_t)) & ~7u;
     int rc = 0;
@@ -614,7 +674,7 @@ static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
         ip6->payload_len  = htons(plen16);
         ip6->next_hdr     = IP6_NH_FRAGMENT;
         ip6->hop_limit    = ipv6_hops(dev, dst, next_hdr, payload, hops);
-        ip6->src = src;
+        ip6->src = *src;
         ip6->dst = *dst;
         int r = ipv6_xmit(dev, skb, dst, mcloop);
         if (r < 0) rc = r;
@@ -629,14 +689,20 @@ int ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr)
 
 int ipv6_tx_opt(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop)
 {
+    in6_addr_t src = ipv6_src_for(dev, dst);
+    return ipv6_tx_from(dev, skb, &src, dst, next_hdr, hops, mcloop);
+}
+
+int ipv6_tx_from(netdev_t *dev, skb_t *skb, const in6_addr_t *src, const in6_addr_t *dst,
+                 uint8_t next_hdr, int hops, int mcloop)
+{
     /* IPv6 off on the device: nothing leaves, as Linux's ip6_output */
     if (dev->ip6_cnf.disable_ipv6) { skb_free(skb); return -1; }
-    in6_addr_t src = ipv6_src_for(dev, dst);
-    if (nf_out_v6(dev, &src, dst, next_hdr, skb->data, skb->len) == NF_DROP)
+    if (nf_out_v6(dev, src, dst, next_hdr, skb->data, skb->len) == NF_DROP)
     { skb_free(skb); return -1; }
 
-    if (sizeof(ipv6_hdr_t) + skb->len > IP6_MTU) {
-        int rc = ipv6_tx_frag(dev, skb->data, skb->len, dst, next_hdr, hops, mcloop);
+    if (!skb->burst_n && sizeof(ipv6_hdr_t) + skb->len > IP6_MTU) {
+        int rc = ipv6_tx_frag(dev, skb->data, skb->len, src, dst, next_hdr, hops, mcloop);
         skb_free(skb);
         return rc;
     }
@@ -649,7 +715,7 @@ int ipv6_tx_opt(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_h
     ip6->payload_len  = htons(plen);
     ip6->next_hdr     = next_hdr;
     ip6->hop_limit    = hl;
-    ip6->src = ipv6_src_for(dev, dst);
+    ip6->src = *src;
     ip6->dst = *dst;
 
     return ipv6_xmit(dev, skb, dst, mcloop);

@@ -37,6 +37,7 @@ CONFIG_SKB_SCM_MAX=8
 # Isolation
 #
 # CONFIG_DOMAIN is not set
+# CONFIG_MODULE_LOAD is not set
 
 #
 # Networking
@@ -80,6 +81,7 @@ CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
 # CONFIG_BLK_DEV_LOOP is not set
 # CONFIG_ZRAM is not set
 # CONFIG_E1000 is not set
+# CONFIG_IWX is not set
 # CONFIG_R8169 is not set
 # CONFIG_KVM is not set
 # CONFIG_SUSPEND is not set
@@ -93,3 +95,4 @@ CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
 # CONFIG_RESCUE is not set
 # CONFIG_CLAIM is not set
 # CONFIG_FS_NTFS is not set
+# CONFIG_BINFMT_MISC is not set

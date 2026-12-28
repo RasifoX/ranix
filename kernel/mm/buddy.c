@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/mmu.h>
@@ -23,7 +24,8 @@
 
 static uint32_t    free_list[BUDDY_MAX_ORDER]; /* page index of head, BUDDY_NIL = empty */
 static uint64_t    _base;
-static uint64_t    _npages;
+uint64_t           mem_map_pages;
+#define _npages mem_map_pages
 static uint64_t    _managed;
 
 static spinlock_t buddy_lock = SPINLOCK_INIT;
@@ -86,6 +88,7 @@ page_t *paddr_to_page(uint64_t p)
 	uint64_t idx = p >> PAGE_SHIFT;
 	return (idx >= _npages) ? NULL : &mem_map[idx];
 }
+EXPORT(paddr_to_page);
 
 uint64_t page_to_paddr(page_t *page)
 {
@@ -303,6 +306,7 @@ void buddy_free(uint64_t addr, int ord)
 	buddy_free_locked(addr, ord);
 	spin_unlock_irq(&buddy_lock, f);
 }
+EXPORT(buddy_free);
 
 volatile uint64_t buddy_direct_reclaims;   /* /proc/vmstat direct_reclaim */
 volatile int mm_reclaim_ready;             /* set once the per-CPU areas exist (kernel/main.c) */
@@ -397,6 +401,7 @@ void *buddy_alloc(int ord)
 	if (!r) kprintf(KERN_WARN "mm: buddy out of memory, order %d\n", ord);   /* after the reclaim */
 	return r;
 }
+EXPORT(buddy_alloc);
 
 void buddy_add_region(uint64_t addr, uint64_t size)
 {
@@ -464,6 +469,7 @@ uint64_t buddy_free_pages(void)
 
 /* what the allocator was given: _npages also spans holes and reserved windows */
 uint64_t buddy_total_pages(void) { return _managed; }
+EXPORT(buddy_total_pages);
 
 /* An order-0 page of colour (its page number's low bits, mask = colours - 1):
  * this CPU's magazine first, then a short walk of the free single pages, then a

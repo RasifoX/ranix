@@ -365,9 +365,12 @@ typedef struct ext2_inode_priv {
 	uint8_t         fresh;    /* the next commit names some of them: they go first (cache_lock) */
 	uint8_t         asked;    /* the flusher writes them soon, see ext2_flush_asked (cache_lock) */
 	uint8_t         mapped;   /* a shared writable mapping may be storing into it, see shared_scan */
+	uint8_t         hole_mapped; /* a mapping was given zeros for a hole: a block that fills one
+	                              * is told to the mappings (vm_file_pages_changed; fs->lock) */
 	vfs_acl_t      *acl;      /* its access ACL once acl_known, on every vfs_inode too */
 	uint8_t         acl_known;
 	uint8_t         ea_none;  /* seen to have no attributes: most files, nothing to open */
+	vfs_turn_t      turn;     /* of what moves its end, on every vfs_inode too */
 } ext2_inode_priv_t;
 
 /* A vfs_inode of ours: the VFS frees it with kfree, so it comes first. */
@@ -395,6 +398,7 @@ typedef struct ext2_fs {
 	uint32_t        num_groups;
 	uint16_t        desc_size;
 	uint64_t        free_blocks, free_inodes;  /* in core, written out by a flush */
+	int             sb_error;    /* damage was met: EXT2_ERROR_FS goes out with the superblock and stays until e2fsck */
 	uint32_t        reserved_blocks;
 	int             sb_dirty;
 	int             ext_attr; /* COMPAT_EXT_ATTR, set with the first attribute stored */
@@ -440,7 +444,10 @@ typedef struct ext2_fs {
 	uint32_t        free_ops;   /* blocks freed: every so many, a chance to yield */
 	int             err;         /* first write error, reported by the next sync */
 	int             rdonly;
+	int             unchecked;   /* not cleanly unmounted and without a log: only e2fsck makes it clean */
 	int             frozen;      /* marked clean: nothing more may reach the disk (flush_lock and cache_lock) */
+	uint64_t        rest_blocks, rest_inodes;   /* the free counts on the disk when that began */
+	int             resting;     /* marked clean until the next write (ext2_rest); set and cleared as frozen, with fs->lock too */
 	int             aborted;     /* the log failed: disk stays at the last commit */
 	/* jbd2 log; jmap is NULL without one */
 	uint64_t       *jmap;        /* log block -> disk block */
@@ -1078,6 +1085,24 @@ static void flush_run(ext2_fs_t *fs, bc_ent_t **run, uint32_t n, int meta)
 	bput_run(fs, NULL, run, n, 0);
 }
 
+/* s_state */
+#define EXT2_VALID_FS         1
+#define EXT2_ERROR_FS         2
+
+static void sb_counts(const ext2_super_t *sb, uint64_t *blocks, uint64_t *inodes)
+{
+	*blocks = sb->s_free_blocks_count_lo;
+	if (sb->s_feature_incompat & 0x80) *blocks |= (uint64_t)sb->s_free_blocks_count_hi << 32;
+	*inodes = sb->s_free_inodes_count;
+}
+
+static void sb_counts_set(const ext2_fs_t *fs, ext2_super_t *sb)
+{
+	sb->s_free_blocks_count_lo = (uint32_t)fs->free_blocks;
+	if (sb->s_feature_incompat & 0x80) sb->s_free_blocks_count_hi = (uint32_t)(fs->free_blocks >> 32);
+	sb->s_free_inodes_count = (uint32_t)fs->free_inodes;
+}
+
 static void sb_store(ext2_fs_t *fs)
 {
 	if (!fs->sb_dirty) return;
@@ -1086,11 +1111,9 @@ static void sb_store(ext2_fs_t *fs)
 	bc_ent_t *e = bget(fs, fs->block_size == 1024 ? 1 : 0);
 	if (!e) return;
 	ext2_super_t *sb = (ext2_super_t *)(e->buf + off);
-	sb->s_free_blocks_count_lo = (uint32_t)fs->free_blocks;
-	if (sb->s_feature_incompat & 0x80)
-		sb->s_free_blocks_count_hi = (uint32_t)(fs->free_blocks >> 32);
-	sb->s_free_inodes_count = (uint32_t)fs->free_inodes;
+	sb_counts_set(fs, sb);
 	sb->s_last_orphan = fs->last_orphan;
+	if (fs->sb_error) sb->s_state |= EXT2_ERROR_FS;
 	if (fs->ext_attr) sb->s_feature_compat |= EXT4_COMPAT_EXT_ATTR;
 	if (fs->csum) ext4_sb_csum_set((uint8_t *)sb);
 	bput_dirty(fs, e);
@@ -1263,11 +1286,20 @@ static void batches_wait(ext2_fs_t *fs, uint32_t id)
 
 /* Write contents that wait: those of the file p, or (NULL) of the files `which` says. */
 enum { OUT_ALL, OUT_FRESH /* with blocks the next commit is the first to name */, OUT_ASKED };
+static void ext2_rouse(ext2_fs_t *fs);
+static void ext2_wake(ext2_fs_t *fs);
 static void data_out(ext2_fs_t *fs, ext2_inode_priv_t *p, int which)
 {
 	ext2_batch_t b;
 	bc_list_t l = { 0 };
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	/* an fsync's or the flusher's, without a commit: the commit's locks first */
+	while (fs->resting && !fs->frozen && !fs->aborted &&
+	       (p ? p->dirty.head || (p->mapped && fs->data.head) : which == OUT_ASKED && fs->dfiles)) {
+		spin_unlock_irq(&fs->cache_lock, f);
+		ext2_wake(fs);
+		f = spin_lock_irq(&fs->cache_lock);
+	}
 	b.id = fs->batches + 1;
 	if (fs->frozen || fs->aborted) {   /* they stay in memory */
 		spin_unlock_irq(&fs->cache_lock, f);
@@ -1288,8 +1320,10 @@ static void data_out(ext2_fs_t *fs, ext2_inode_priv_t *p, int which)
 		b.next = fs->running;
 		fs->running = &b;
 	}
+	int resting = fs->resting;
 	spin_unlock_irq(&fs->cache_lock, f);
 	if (!l.head) return;
+	if (resting) ext2_rouse(fs);   /* flush_all, with both locks */
 	flush_list(fs, l.head, 0);
 	f = spin_lock_irq(&fs->cache_lock);
 	ext2_batch_t **pp = &fs->running;
@@ -1310,8 +1344,8 @@ static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, bc_ent_t *be, bc_ent_t *me)
 
 /* The jbd2 on-disk format, big-endian, so e2fsck and Linux can replay what we
  * commit. One commit at a time: its metadata is in place and durable before the
- * next begins, so nothing older than the last commit is ever replayed and no
- * revoke records are needed. */
+ * next begins, so nothing older than the last commit is ever replayed and it needs
+ * no revoke records. A log Linux left has them, and they are honoured (jrev_t). */
 #define JBD_MAGIC        0xC03B3998u
 #define JBD_DESCRIPTOR   1
 #define JBD_COMMIT       2
@@ -1336,7 +1370,6 @@ static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, bc_ent_t *be, bc_ent_t *me)
 
 #define EXT2_FEAT_HAS_JOURNAL 0x4
 #define EXT2_IN_RECOVER       0x4
-#define EXT2_VALID_FS         1
 
 static inline uint32_t be32(const void *p)
 {
@@ -1612,6 +1645,7 @@ static int flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 	uint32_t n = 0;
 	l = bc_live(fs, l);
 	if (!l) { mutex_unlock(&fs->lock); return 0; }
+	if (fs->resting) ext2_rouse(fs);
 	for (bc_ent_t *e = l; e; e = e->dnext) csum_fill(fs, e);
 	if (fs->jmap) {
 		l = bc_sort(l);
@@ -1703,7 +1737,7 @@ static int flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 static int flush_all(ext2_fs_t *fs, int all)
 {
 	for (int i = 1;; i++) {
-		data_out(fs, NULL, all ? OUT_ALL : OUT_FRESH);
+		if (!fs->resting) data_out(fs, NULL, all ? OUT_ALL : OUT_FRESH);   /* else below, with fs->lock */
 		batches_wait(fs, __atomic_load_n(&fs->batches, __ATOMIC_ACQUIRE));
 		mutex_lock(&fs->lock);
 		if (i == FLUSH_TRIES || !__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE)) break;
@@ -2323,7 +2357,10 @@ static vfs_inode_t *ext2_vfs_inode(ext2_fs_t *fs, ext2_inode_priv_t *priv)
 	vi->iops     = &ext2_iops;
 	if (S_ISCHR(vi->mode) || S_ISBLK(vi->mode))
 		vi->rdev = raw->i_block[0] ? raw->i_block[0] : raw->i_block[1];
-	if (S_ISREG(vi->mode)) vi->fops = fs->block_size == PAGE_SIZE ? &ext2_fops_paged : &ext2_fops;
+	if (S_ISREG(vi->mode)) {
+		vi->fops = fs->block_size == PAGE_SIZE ? &ext2_fops_paged : &ext2_fops;
+		vi->turn = &priv->turn;
+	}
 	if (S_ISDIR(vi->mode)) vi->fops = &ext2_dir_fops;
 	vi->i_sb = fs;
 	/* A FIFO's pipe is its open files'. A device node opens its driver, found by
@@ -2835,6 +2872,19 @@ static void free_inode(ext2_fs_t *fs, uint32_t ino, int isdir)
 		fs->free_inodes++;
 		fs->sb_dirty = 1;
 	}
+}
+
+/* Whether the inode bitmap says ino is in use. */
+static int inode_used(ext2_fs_t *fs, uint32_t ino)
+{
+	uint32_t bit = (ino - 1) % fs->inodes_per_group;
+	bc_ent_t *be;
+	ext2_bgd_t *bgd = bgd_get(fs, (ino - 1) / fs->inodes_per_group, &be);
+	if (!bgd || (fs->csum && (bgd->bg_flags & EXT4_BG_INODE_UNINIT))) return 0;
+	bc_ent_t *me = ibitmap_get(fs, bgd);
+	int used = me && (me->buf[bit / 8] >> (bit & 7) & 1);
+	if (me) bput(fs, me);
+	return used;
 }
 
 /* Allocate and link a physical block at logical position lbn in inode.
@@ -4208,6 +4258,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	size_t done = 0;
 	int err = 0, full = 0, marked = 0;
 	uint8_t few[256], *page = NULL;
+	uint64_t filled = 0, filled_end = 0;   /* where holes a mapping may have read got blocks */
 
 	while (done < len) {
 		/* Over what the file has, and the cache too, the bytes go where they belong at
@@ -4268,6 +4319,10 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 				}
 			}
 			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
+			if (phys && priv->hole_mapped) {
+				if (!filled_end) filled = pos;
+				filled_end = pos + chunk;
+			}
 		}
 		int wait = er == -ENOSPC && pend_any(fs);
 		mutex_unlock(&fs->lock);
@@ -4292,6 +4347,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 		done += chunk;
 	}
 	ext2_free_page(page);
+	if (filled_end) vm_file_pages_changed(f->inode, filled, filled_end);
 
 	f->pos = (off_t)pos;
 	if (!marked || pos > vn_size(f->inode)) {
@@ -4460,6 +4516,14 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 		if (!wait || full == FULL_TRIES || !frees_commit(fs)) return 0;
 		mutex_lock(&fs->lock);
 	}
+	if (!phys) {   /* told under the lock: whoever fills the hole has done it by now, or sees hole_mapped */
+		mutex_lock(&fs->lock);
+		if ((uint64_t)off < ino_size(in)) phys = inode_map_read(fs, in, lbn, &merr);
+		if (!phys && !merr) priv->hole_mapped = 1;
+		mutex_unlock(&fs->lock);
+		if (merr) return 0;
+		size = ino_size(in);
+	}
 	if (!phys) {
 		uint8_t *pg = ext2_alloc_page_key(lbn);
 		if (!pg) return 0;
@@ -4469,7 +4533,9 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	/* a block just allocated holds whatever was there, and must not be read */
 	bc_ent_t *e = created ? bnew_key(fs, phys, lbn)
 	                      : bget_file(fs, in, lbn, phys, (size - 1 - (uint64_t)off) / PAGE_SIZE);
+	int filled = created && priv->hole_mapped;
 	if (shared_write && inside) mutex_unlock(&fs->lock);
+	if (filled) vm_file_pages_changed(f->inode, (uint64_t)off, (uint64_t)off + PAGE_SIZE);
 	if (!e) return 0;
 	uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
 	pmm_hold((void *)pa);
@@ -4480,6 +4546,20 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	}
 	bput(fs, e);
 	return pa;
+}
+
+/* fops->maps_changed: every link's vfs_inode, and one made after its name was dropped */
+static int ext2_maps_changed(vfs_inode_t *vi)
+{
+	ext2_inode_priv_t *priv = vi->priv;
+	int mapped = 0;
+	uint64_t f = spin_lock_irq(&priv->fs->vn_lock);
+	for (ext2_vnode_t *v = priv->vnodes; v; v = v->next) {
+		__atomic_add_fetch(&v->vi.map_gen, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&v->vi.vma_maps, __ATOMIC_SEQ_CST)) mapped = 1;
+	}
+	spin_unlock_irq(&priv->fs->vn_lock, f);
+	return mapped;
 }
 
 /* fops->mmap_pages: the cached pages of a read-only window, a reference each,
@@ -4902,9 +4982,23 @@ static int dir_drop_index(ext2_fs_t *fs, uint32_t dino, ext2_inode_t *dir)
 
 /* Add a dirent to a directory. Modifies dir_in in memory; caller writes inode.
  * With a hash, the first block with room is known and only it is read. */
+/* fscrypt files (ext4's encrypt feature). There is no way to add a key here, so
+ * they are what Linux's Documentation/filesystems/fscrypt.rst ("Without the key")
+ * makes them: their attributes read and they can be removed, but a regular file
+ * does not open or change size, a link's target does not read, and an encrypted
+ * directory takes no new names (ENOKEY). The rest of the filesystem is ordinary. */
+#define EXT4_INCOMPAT_ENCRYPT 0x10000
+#define EXT4_ENCRYPT_FL       0x800
+
+static int key_missing(const ext2_inode_t *in)
+{
+	return in->i_flags & EXT4_ENCRYPT_FL ? -ENOKEY : 0;
+}
+
 static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
                          uint32_t ino, const char *name, uint8_t ftype)
 {
+	if (key_missing(dir_in)) return -ENOKEY;
 	uint8_t nlen = 0; while (name[nlen]) nlen++;
 	uint16_t need = dirent_need(nlen);
 	if (dir_in->i_flags & EXT4_INDEX_FL) {
@@ -5117,9 +5211,9 @@ static int do_truncate(ext2_fs_t *fs, ext2_inode_priv_t *priv, vfs_inode_t *vi, 
 	int ext = (in->i_flags & EXT4_EXTENTS_FL) != 0;
 	if (len > ino_max_blocks(fs) * fs->block_size) return -EFBIG;
 	uint64_t old = ino_size(in);
-	/* an extent file also loses what fallocate KEEP_SIZE put past its end, when
-	 * truncated to the size it has (Linux ext4_truncate frees from the new end) */
-	if (len < old || (ext && len == old)) {
+	/* truncated to the size it has, a file still loses what is past its end: what
+	 * fallocate KEEP_SIZE put there, or a truncate the power cut short */
+	if (len <= old) {
 		uint32_t tail = (uint32_t)(len % fs->block_size);
 		uint64_t keep = (len + fs->block_size - 1) / fs->block_size;
 		if (ext) {
@@ -5128,7 +5222,9 @@ static int do_truncate(ext2_fs_t *fs, ext2_inode_priv_t *priv, vfs_inode_t *vi, 
 		} else {
 			inode_free_blocks(fs, in, keep);
 		}
-		if (tail) {   /* what a later extension must read as zeros */
+		/* what a later extension must read as zeros; cipher text without its key
+		 * (an orphan at the mount) stays whole, as its last bytes are not told apart */
+		if (tail && !key_missing(in)) {
 			uint64_t phys = inode_map_block(fs, in, (uint32_t)(len / fs->block_size));
 			bc_ent_t *e = phys ? bget(fs, phys) : NULL;
 			if (e) {
@@ -5217,6 +5313,11 @@ static int ext2_open(vfs_inode_t *vi, vfs_file_t *f, int flags)
 		ext2_drop(fs, &fs->opens);
 		return -ESTALE;         /* the VFS says ENOENT, or with O_CREAT makes the file */
 	}
+	if (!(flags & O_PATH) && (r = key_missing(&priv->raw))) {
+		mutex_unlock(&fs->lock);
+		ext2_drop(fs, &fs->opens);
+		return r;
+	}
 	priv->opens++;
 	int trunc = (flags & O_TRUNC) && (flags & 3) && ino_size(&priv->raw);
 	if (trunc)
@@ -5266,7 +5367,8 @@ static int ext2_truncate(vfs_inode_t *vi, off_t len)
 	ext2_fs_t *fs = priv->fs;
 	if (len < 0) return -EINVAL;
 	mutex_lock(&fs->lock);
-	int r = priv->dead ? -ENOENT : do_truncate(fs, priv, vi, (uint64_t)len);
+	int r = priv->dead ? -ENOENT : key_missing(&priv->raw);
+	if (!r) r = do_truncate(fs, priv, vi, (uint64_t)len);
 	mutex_unlock(&fs->lock);
 	return r;
 }
@@ -5651,6 +5753,7 @@ static int ext2_rename_locked(vfs_inode_t *odir, const char *oname, vfs_inode_t 
 	int r = 0;
 	uint8_t ft = 0;
 	if (op->dead || np->dead) { r = -ENOENT; goto out; }
+	if (key_missing(&op->raw) || key_missing(&np->raw)) { r = -ENOKEY; goto out; }
 	uint32_t ino = dir_find(fs, &op->raw, oname, &ft);
 	if (!ino) { r = -2; goto out; }
 	ext2_inode_priv_t *p = iget(fs, ino);
@@ -5723,6 +5826,7 @@ static int ext2_exchange_locked(vfs_inode_t *odir, const char *oname, vfs_inode_
 	ext2_inode_priv_t *op = odir->priv, *np = ndir->priv;
 	ext2_fs_t *fs = op->fs;
 	if (op->dead || np->dead) return -ENOENT;
+	if (key_missing(&op->raw) || key_missing(&np->raw)) return -ENOKEY;
 	uint8_t ft1 = 0, ft2 = 0;
 	uint32_t i1 = dir_find(fs, &op->raw, oname, &ft1), i2 = dir_find(fs, &np->raw, nname, &ft2);
 	if (!i1 || !i2) return -ENOENT;
@@ -6158,11 +6262,12 @@ static int ext2_punch_hole(vfs_inode_t *vi, uint64_t off, uint64_t len)
 	if (!(in->i_flags & EXT4_EXTENTS_FL)) return -EOPNOTSUPP;
 	mutex_lock(&fs->lock);
 	int r = priv->dead ? -ENOENT : 0;
-	uint64_t size = ino_size(in);
+	uint64_t size = ino_size(in), gone = 0, gone_end = 0;
 	if (!r && off < size && len) {
 		if (len > size - off) len = size - off;
 		uint64_t end = off + len, first = (off + bs - 1) / bs, last = end / bs;
 		r = ext_remove_range(fs, priv->ino, in, first, last);
+		if (first < last) { gone = first * bs; gone_end = last * bs; }
 		if (first > last) {   /* inside one block */
 			ino_zero_range(fs, priv, (uint32_t)(off / bs), (uint32_t)(off % bs), (uint32_t)(end % bs));
 		} else if (!r) {
@@ -6173,10 +6278,29 @@ static int ext2_punch_hole(vfs_inode_t *vi, uint64_t off, uint64_t len)
 		if (ino_write(fs, priv) && !r) r = -EIO;
 	}
 	mutex_unlock(&fs->lock);
+	if (gone_end) vm_file_pages_changed(vi, gone, gone_end);   /* mapped pages of the old blocks */
 	return r;
 }
 
+/* EXT4_IOC_RESIZE_FS on any file of the filesystem: its new size in blocks. Images
+ * ask at their first boot (systemd-growfs), most of them for the size they have.
+ * It does not grow here (resize2fs does that unmounted) and says so; making a
+ * mounted one smaller is EINVAL on Linux too. */
+#define EXT4_IOC_RESIZE_FS 0x40086610u   /* _IOW('f', 16, __u64) */
+
+static int ext2_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
+{
+	if (cmd != EXT4_IOC_RESIZE_FS) return -ENOTTY;
+	const ext2_fs_t *fs = ((ext2_inode_priv_t *)f->inode->priv)->fs;
+	uint64_t n;
+	if (copy_from_user(&n, (void *)(uintptr_t)arg, sizeof n)) return -EFAULT;
+	if (!capable_task(task_current(), CAP_SYS_RESOURCE)) return -EPERM;
+	if (fs->rdonly || (f->mnt && (f->mnt->flags & MS_RDONLY))) return -EROFS;
+	return n == fs->total_blocks ? 0 : n < fs->total_blocks ? -EINVAL : -EOPNOTSUPP;
+}
+
 static vfs_fops_t ext2_fops = {
+	.ioctl = ext2_ioctl,
 	.seek_data = ext2_seek_data,
 	.extents = ext2_extents,
 	.open  = ext2_open,
@@ -6196,12 +6320,14 @@ static vfs_fops_t ext2_fops = {
 
 /* the rest is the VFS's: read gives EISDIR, getdents goes through iops */
 static vfs_fops_t ext2_dir_fops = {
+	.ioctl = ext2_ioctl,
 	.open  = ext2_dir_open,
 	.close = ext2_dir_close,
 };
 
 /* Pages are blocks, so mapping needs no copy. */
 static vfs_fops_t ext2_fops_paged = {
+	.ioctl = ext2_ioctl,
 	.seek_data = ext2_seek_data,
 	.open  = ext2_open,
 	.close = ext2_close,
@@ -6211,6 +6337,8 @@ static vfs_fops_t ext2_fops_paged = {
 	.write = ext2_write,
 	.seek  = ext2_seek,
 	.mmap_page = ext2_mmap_page,
+	.mmap_ask_write = 1,
+	.maps_changed = ext2_maps_changed,
 	.mmap_pages = ext2_mmap_pages,
 	.page_cached = ext2_page_cached,
 	.cache_advise = ext2_cache_advise,
@@ -6371,6 +6499,7 @@ static int ext2_readlink(vfs_inode_t *vi, char *buf, size_t bufsize)
 	uint64_t           len  = vi->size;
 
 	if (priv->dead) return -ENOENT;
+	if (key_missing(in)) return -ENOKEY;
 	if (len == 0 || len >= bufsize) return -1;
 
 	if (len < 60) {
@@ -6380,6 +6509,7 @@ static int ext2_readlink(vfs_inode_t *vi, char *buf, size_t bufsize)
 	}
 
 	ext2_fs_t *fs = priv->fs;
+	if (len > fs->block_size) return -EUCLEAN;   /* the text is one block (ext4 disk layout, "Symbolic Links") */
 	uint8_t *blk = ext2_alloc_page();
 	if (!blk) return -1;
 	uint64_t phys = inode_map_block(fs, in, 0);
@@ -6554,7 +6684,7 @@ static void sb_state(ext2_fs_t *fs, int clean)
 	int64_t s, ns;
 	ranix_walltime(&s, &ns);
 	if (clean) {
-		sb->s_state |= EXT2_VALID_FS;
+		if (!fs->unchecked) sb->s_state |= EXT2_VALID_FS;
 		sb->s_feature_incompat &= ~EXT2_IN_RECOVER;
 		sb->s_wtime = (uint32_t)s;
 	} else {
@@ -6569,6 +6699,99 @@ static void sb_state(ext2_fs_t *fs, int clean)
 	bput(fs, e);
 }
 
+/* Everything is on the disk: it now reads as cleanly unmounted. Caller holds
+ * fs->flush_lock. */
+static void sb_clean(ext2_fs_t *fs)
+{
+	/* empty log first: e2fsck refuses one with no recovery flag */
+	if (fs->jmap) { jsb_store(fs, 0, fs->jseq); block_flush(fs->bdev); }
+	sb_state(fs, 1);
+	block_flush(fs->bdev);
+}
+
+/* The counts in core are the disk's now. */
+static void rest_begin(ext2_fs_t *fs)
+{
+	fs->rest_blocks = fs->free_blocks;
+	fs->rest_inodes = fs->free_inodes;
+	fs->resting = 1;
+}
+
+static void set_resting(ext2_fs_t *fs, int on)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	fs->resting = on;
+	spin_unlock_irq(&fs->cache_lock, f);
+}
+
+/* Remounted read-only. A boot that checks its root does so now, and e2fsck wants
+ * no log to replay and a filesystem marked clean, as ext4 leaves it on Linux.
+ * Another mount of it, or a later remount, may write again: the first write that
+ * goes to the disk takes the mark off before it (ext2_rouse), whoever makes it.
+ * Not with a file unlinked and still open: e2fsck would take its blocks. */
+static void ext2_rest(void *priv)
+{
+	ext2_fs_t *fs = priv;
+	if (fs->rdonly) return;
+	ext2_flush(fs, 1);
+	mutex_lock(&fs->flush_lock);
+	mutex_lock(&fs->lock);
+	int can = !fs->frozen && !fs->aborted && !fs->resting && !fs->err && !fs->last_orphan &&
+	          !fs->sb_dirty && !fs->ichanged && !fs->pend->n;
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	can = can && !fs->dirty_head && !fs->dfiles && !fs->data.head && !fs->running;
+	if (can) rest_begin(fs);
+	spin_unlock_irq(&fs->cache_lock, f);
+	if (can) sb_clean(fs);
+	mutex_unlock(&fs->lock);
+	mutex_unlock(&fs->flush_lock);
+}
+
+/* In use again. What e2fsck noted in the superblock meanwhile is kept. Caller
+ * holds fs->flush_lock and fs->lock. */
+static void ext2_rouse(ext2_fs_t *fs)
+{
+	uint32_t off = fs->block_size == 1024 ? 0 : 1024;
+	uint64_t blk = fs->block_size == 1024 ? 1 : 0;
+	uint8_t *d = ext2_alloc_page();
+	bc_ent_t *e = bget(fs, blk);
+	if (d && e && block_read(fs->bdev, blk * fs->sectors_per_block, d, fs->sectors_per_block) == 0) {
+		ext2_super_t *sb = (ext2_super_t *)(e->buf + off), *now = (ext2_super_t *)(d + off);
+		sb->s_mnt_count = now->s_mnt_count;
+		sb->s_lastcheck = now->s_lastcheck;
+		sb->s_state = now->s_state;   /* its verdict: checked, or an error taken away */
+		if (now->s_state & EXT2_VALID_FS) fs->unchecked = 0;
+		if (!(now->s_state & EXT2_ERROR_FS)) fs->sb_error = 0;
+		/* The counts by as much as it put them right: ours may have moved since
+		 * the rest began, by what is about to be written. */
+		uint64_t blocks, inodes;
+		sb_counts(now, &blocks, &inodes);
+		fs->free_blocks += blocks - fs->rest_blocks;
+		fs->free_inodes += inodes - fs->rest_inodes;
+		sb_counts_set(fs, sb);
+	}
+	if (e) bput(fs, e);
+	ext2_free_page(d);
+	sb_state(fs, 0);
+	/* the recovery flag first, as at the mount; without the log no more writes */
+	if (block_flush(fs->bdev) || (fs->jmap && jsb_store(fs, fs->jhead, fs->jseq))) {
+		kprintf(KERN_ERR "ext2: %s: cannot be marked in use, no further writes\n", fs->bdev->name);
+		fs->aborted = 1;
+	}
+	set_resting(fs, 0);
+}
+
+static void ext2_wake(ext2_fs_t *fs)
+{
+	mutex_lock(&fs->flush_lock);
+	mutex_lock(&fs->lock);
+	if (fs->resting && !fs->frozen && !fs->aborted) ext2_rouse(fs);
+	mutex_unlock(&fs->lock);
+	mutex_unlock(&fs->flush_lock);
+}
+
+static const vfs_sb_ops_t ext2_sb_ops = { .rest = ext2_rest };
+
 /* The last flush of a mount: on disk it now reads as cleanly unmounted. */
 static void ext2_seal(ext2_fs_t *fs)
 {
@@ -6582,10 +6805,7 @@ static void ext2_seal(ext2_fs_t *fs)
 		spin_unlock_irq(&fs->cache_lock, f);
 		batches_wait(fs, last);   /* an fsync's */
 		if (fs->aborted) { mutex_unlock(&fs->flush_lock); return; }
-		/* empty log first: e2fsck refuses one with no recovery flag */
-		if (fs->jmap) { jsb_store(fs, 0, fs->jseq); block_flush(fs->bdev); }
-		sb_state(fs, 1);
-		block_flush(fs->bdev);
+		if (!fs->resting) sb_clean(fs);
 	}
 	mutex_unlock(&fs->flush_lock);
 }
@@ -6878,10 +7098,70 @@ static int jtag_ok(const ext2_fs_t *fs, const uint8_t *t, uint32_t seq, const ui
 	return ((uint32_t)t[4] << 8 | t[5]) == (c & 0xFFFF);
 }
 
-/* Blocks a descriptor maps; with apply, write them home too. A block whose tag
- * checksum is wrong is skipped and counted in *bad, as Linux does: the others
- * still go home, and the replay fails in the end. */
-static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, uint8_t *tmp, uint32_t *bad)
+/* What the revoke records of a log say: transactions up to seq must not write
+ * their copy of blk home. The block was freed after them, may hold a file's
+ * contents by now, and those are in no log. A hash of the block numbers with twice
+ * the room the records need; 0, the superblock's, is nobody's and marks a free slot. */
+typedef struct {
+	struct { uint64_t blk; uint32_t seq; } *slot;
+	uint32_t mask, n;
+} jrev_t;
+
+static uint32_t jrev_find(const jrev_t *rv, uint64_t blk)
+{
+	uint32_t i = (uint32_t)((blk * 0x9E3779B97F4A7C15ull) >> 32) & rv->mask;
+	while (rv->slot[i].blk && rv->slot[i].blk != blk) i = (i + 1) & rv->mask;
+	return i;
+}
+
+static void jrev_note(jrev_t *rv, uint64_t blk, uint32_t seq)
+{
+	if (!blk) return;
+	uint32_t i = jrev_find(rv, blk);
+	if (!rv->slot[i].blk || (int32_t)(seq - rv->slot[i].seq) > 0) rv->slot[i].seq = seq;
+	rv->slot[i].blk = blk;
+}
+
+static int jrevoked(const jrev_t *rv, uint64_t blk, uint32_t seq)
+{
+	if (!rv->slot || !blk) return 0;
+	uint32_t i = jrev_find(rv, blk);
+	return rv->slot[i].blk && (int32_t)(rv->slot[i].seq - seq) >= 0;
+}
+
+/* Room for the records counted in rv->n. */
+static int jrev_room(jrev_t *rv)
+{
+	if (!rv->n) return 0;
+	uint32_t cap = 16;
+	while (cap < 1u << 30 && cap / 2 < rv->n) cap <<= 1;
+	rv->slot = kmalloc((size_t)cap * sizeof(*rv->slot));
+	if (!rv->slot) return -1;
+	memset(rv->slot, 0, (size_t)cap * sizeof(*rv->slot));
+	rv->mask = cap - 1;
+	return 0;
+}
+
+/* The three walks a replay makes, in Linux's order. */
+enum { JW_SCAN, JW_REVOKE, JW_REPLAY };
+
+/* The records of a revoke block: counted by the scan, noted by the walk after it. */
+static int jrevoke_block(const ext2_fs_t *fs, const uint8_t *d, uint32_t seq, int pass, jrev_t *rv)
+{
+	uint32_t used = be32(d + 12), w = fs->j64 ? 8 : 4;
+	if (used < 16 || used > fs->block_size - (fs->jcsum ? 4 : 0)) return -1;
+	if (pass == JW_SCAN) rv->n += (used - 16) / w;
+	if (pass != JW_REVOKE) return 0;
+	for (uint32_t o = 16; o + w <= used; o += w)
+		jrev_note(rv, fs->j64 ? (uint64_t)be32(d + o) << 32 | be32(d + o + 4) : be32(d + o), seq);
+	return 0;
+}
+
+/* Blocks a descriptor maps; with apply, write them home too, but for those revoked.
+ * A block whose tag checksum is wrong is skipped and counted in *bad, as Linux does:
+ * the others still go home, and the replay fails in the end. */
+static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, const jrev_t *rv,
+                 uint8_t *tmp, uint32_t *bad)
 {
 	uint32_t off = 12, n = 0, bs = fs->block_size, seq = be32(d + 8);
 	while (off + fs->jtag <= bs - (fs->jcsum ? 4 : 0)) {
@@ -6892,7 +7172,7 @@ static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, uint8
 		off += fs->jtag;
 		if (!(fl & JBD_FLAG_SAME)) off += 16;
 		n++;
-		if (apply) {
+		if (apply && !jrevoked(rv, blk, seq)) {
 			if (jread(fs, jnext(fs, pos, n), tmp)) return -1;
 			if (fs->jcsum && !jtag_ok(fs, t, seq, tmp, !!(fl & JBD_FLAG_ESCAPE))) {
 				kprintf(KERN_ERR "ext2: log: bad checksum on the copy of block %lu, skipped\n",
@@ -6908,62 +7188,65 @@ static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, uint8
 	return (int)n;
 }
 
-/* One walk of the log from start. Without apply (Linux's PASS_SCAN) it finds
- * where the committed transactions end, as do_one_pass does: a commit block with
+/* One walk of the log from start. The scan (Linux's PASS_SCAN) finds where the committed transactions end, as do_one_pass does: a commit block with
  * a wrong checksum ends the log before its transaction, unless its time is
  * older than the last good commit's (then it is a leftover of an older log and
- * the log simply ends there); a descriptor with a wrong checksum is a leftover
- * too if its commit's time is older, corruption if not. With apply, it writes
- * the transactions before *end home. -1 on failure. */
-static int jwalk(ext2_fs_t *fs, uint32_t start, uint32_t seq, int apply, uint32_t *end,
-                 uint32_t *nblk, uint32_t *bad, uint8_t *tmp)
+ * the log simply ends there); a descriptor or revoke block with a wrong checksum is
+ * a leftover too if its commit's time is older, corruption if not. The second walk
+ * notes what is revoked, the third writes the transactions before *end home. -1 on
+ * failure. */
+static int jwalk(ext2_fs_t *fs, uint32_t start, uint32_t seq, int pass, uint32_t *end,
+                 uint32_t *nblk, uint32_t *bad, jrev_t *rv, uint8_t *tmp)
 {
+	int scan = pass == JW_SCAN, apply = pass == JW_REPLAY;
 	uint8_t *d = fs->jbuf;
 	uint32_t pos = start, s = seq;
 	uint64_t last_ct = 0;
 	int stale_desc = 0;
-	for (uint32_t steps = 0; steps < fs->jlen && (apply ? s != *end : 1); steps++) {
+	for (uint32_t steps = 0; steps < fs->jlen && (scan || s != *end); steps++) {
 		if (jread(fs, pos, d)) return -1;
 		if (be32(d) != JBD_MAGIC || be32(d + 8) != s) break;
 		uint32_t type = be32(d + 4);
 		if (type == JBD_DESCRIPTOR) {
 			if (fs->jcsum && !jblk_csum_ok(fs, d, fs->block_size - 4)) {
-				if (apply) return -1;
+				if (!scan) return -1;
 				stale_desc = 1;
 			}
-			int c = jdesc(fs, d, pos, apply, tmp, bad);
+			int c = jdesc(fs, d, pos, apply, rv, tmp, bad);
 			if (c < 0 || (uint32_t)c >= fs->jlen - fs->jfirst) return -1;
 			pos = jnext(fs, pos, (uint32_t)c + 1);
 			if (apply) *nblk += (uint32_t)c;
 		} else if (type == JBD_COMMIT) {
 			uint64_t ct = (uint64_t)be32(d + JC_SEC) << 32 | be32(d + JC_SEC + 4);
-			if (!apply && (stale_desc || (fs->jcsum && !jblk_csum_ok(fs, d, JC_CSUM)))) {
+			if (scan && (stale_desc || (fs->jcsum && !jblk_csum_ok(fs, d, JC_CSUM)))) {
 				if (stale_desc && ct >= last_ct) {
-					kprintf(KERN_ERR "ext2: log: transaction %u has a descriptor with a wrong checksum\n", s);
+					kprintf(KERN_ERR "ext2: log: transaction %u has a descriptor or revoke block with a wrong checksum\n", s);
 					return -1;
 				}
 				break;   /* damaged commit, or a block of an older log */
 			}
-			if (!apply) last_ct = ct;
+			if (scan) last_ct = ct;
 			pos = jnext(fs, pos, 1);
 			s++;
-			if (!apply) *end = s;
+			if (scan) *end = s;
 		} else if (type == JBD_REVOKE) {
-			if (fs->jcsum && !jblk_csum_ok(fs, d, fs->block_size - 4))
-				kprintf(KERN_ERR "ext2: log: revoke block with a wrong checksum\n");
-			else
-				kprintf(KERN_ERR "ext2: log holds revoke records, run e2fsck\n");
-			return -1;
+			if (fs->jcsum && !jblk_csum_ok(fs, d, fs->block_size - 4)) {
+				if (!scan) return -1;
+				stale_desc = 1;
+			} else if (jrevoke_block(fs, d, s, pass, rv)) {
+				kprintf(KERN_ERR "ext2: log: revoke block with a wrong length\n");
+				return -1;
+			}
+			pos = jnext(fs, pos, 1);
 		} else {
 			break;
 		}
 	}
-	if (!apply) fs->jctime = fs->jctime > last_ct ? fs->jctime : last_ct;
+	if (scan) fs->jctime = fs->jctime > last_ct ? fs->jctime : last_ct;
 	return 0;
 }
 
-/* Bring the metadata to the last transaction that committed. Our own commits
- * have no revokes; one from another kernel's crash needs e2fsck. */
+/* Bring the metadata to the last transaction that committed, ours or Linux's. */
 static int jrecover(ext2_fs_t *fs)
 {
 	uint32_t start = be32(fs->jsb + JSB_START), seq = be32(fs->jsb + JSB_SEQUENCE);
@@ -6972,15 +7255,18 @@ static int jrecover(ext2_fs_t *fs)
 	if (start < fs->jfirst || start >= fs->jlen) return -1;
 	uint8_t *tmp = ext2_alloc_page();
 	if (!tmp) return -1;
-	int r = jwalk(fs, start, seq, 0, &end, &n, &bad, tmp);
-	if (!r) r = jwalk(fs, start, seq, 1, &end, &n, &bad, tmp);
+	jrev_t rv = { 0 };
+	int r = jwalk(fs, start, seq, JW_SCAN, &end, &n, &bad, &rv, tmp);
+	if (!r && rv.n) r = jrev_room(&rv) ? -1 : jwalk(fs, start, seq, JW_REVOKE, &end, &n, &bad, &rv, tmp);
+	if (!r) r = jwalk(fs, start, seq, JW_REPLAY, &end, &n, &bad, &rv, tmp);
+	kfree(rv.slot);
 	ext2_free_page(tmp);
 	if (r) return -1;
 	uint64_t *jm = fs->jmap;
 	fs->jmap = NULL;           /* straight home, not into the log being replayed */
 	ext2_flush(fs, 0);
 	fs->jmap = jm;
-	if (block_flush(fs->bdev)) return -1;
+	if (fs->err || block_flush(fs->bdev)) return -1;   /* not all home: the log is still needed */
 	if (bad) {
 		/* Linux fails the recovery too, and leaves the log for e2fsck */
 		kprintf(KERN_ERR "ext2: log replay skipped %u blocks with a wrong checksum\n", bad);
@@ -7000,32 +7286,43 @@ static void sb_reload(ext2_fs_t *fs)
 	bc_ent_t *e = bget(fs, fs->block_size == 1024 ? 1 : 0);
 	if (!e) return;
 	ext2_super_t *sb = (ext2_super_t *)(e->buf + off);
-	fs->free_blocks = sb->s_free_blocks_count_lo;
-	if (sb->s_feature_incompat & 0x80)
-		fs->free_blocks |= (uint64_t)sb->s_free_blocks_count_hi << 32;
-	fs->free_inodes = sb->s_free_inodes_count;
+	sb_counts(sb, &fs->free_blocks, &fs->free_inodes);
 	fs->last_orphan = sb->s_last_orphan;
 	bput(fs, e);
 }
 
-/* Unlinked while open and then the machine went down: finish the job. */
+/* What the machine went down in the middle of, finished. An inode on the list with
+ * no name left was unlinked while open: it is released. One that still has names is
+ * a file Linux was truncating, or writing past its end: it keeps its size and loses
+ * the blocks beyond it. */
 static void orphans_reap(ext2_fs_t *fs)
 {
+	uint32_t gone = 0, cut = 0;
 	mutex_lock(&fs->lock);
-	uint32_t ino = fs->last_orphan, n = 0;
-	fs->last_orphan = 0;
-	fs->sb_dirty = 1;
-	while (ino && n < fs->total_inodes) {
-		ext2_inode_priv_t *p = iget(fs, ino);
-		if (!p) break;
-		ino = p->raw.i_dtime;
-		p->raw.i_links_count = 0;
-		p->raw.i_size_lo = p->raw.i_size_high = 0;
-		ino_release(fs, p);
-		n++;
+	while (fs->last_orphan && gone + cut < fs->total_inodes) {
+		uint32_t ino = fs->last_orphan;
+		ext2_inode_priv_t *p = ino >= fs->first_ino && ino <= fs->total_inodes && inode_used(fs, ino) ? iget(fs, ino) : NULL;
+		fs->last_orphan = p ? p->raw.i_dtime : 0;
+		fs->sb_dirty = 1;
+		if (!p) {
+			kprintf(KERN_ERR "ext2: %s: orphan list names inode %u, run e2fsck\n", fs->bdev->name, ino);
+			fs->sb_error = 1;   /* what came after it on the list is lost */
+			break;
+		}
+		p->raw.i_dtime = 0;
+		if (!p->raw.i_links_count) {
+			p->raw.i_size_lo = p->raw.i_size_high = 0;
+			ino_release(fs, p);
+			gone++;
+			continue;
+		}
+		int blocks = S_ISREG(p->raw.i_mode) || S_ISDIR(p->raw.i_mode);
+		if (blocks ? do_truncate(fs, p, NULL, ino_size(&p->raw)) : ino_write(fs, p))
+			kprintf(KERN_ERR "ext2: %s: inode %u keeps blocks past its end, run e2fsck\n", fs->bdev->name, ino);
+		cut++;
 	}
 	mutex_unlock(&fs->lock);
-	if (n) kprintf(KERN_INFO "ext2: %u orphan inodes released\n", n);
+	if (gone || cut) kprintf(KERN_INFO "ext2: %u orphan inodes released, %u truncated\n", gone, cut);
 }
 
 /* A filesystem in core for the superblock sb of bdev, block size bs: its
@@ -7103,65 +7400,93 @@ static ext2_fs_t *ext2_fs_new(block_device_t *bdev, const ext2_super_t *sb, uint
 	return fs;
 }
 
+static const char *ext2_rw_refusal(ext2_fs_t *fs);
+
+/* A disk that cannot be trusted with a write, or a log that could not be replayed:
+ * read-only for good. No mount of it can be made writable (ro_lock), and nothing
+ * that is dirtied all the same leaves memory (frozen): a write past a log that is
+ * still to be replayed is lost to the replay, or torn by it. */
+static void ext2_never_write(ext2_fs_t *fs)
+{
+	ext2_free_page(fs->jsb); ext2_free_page(fs->jbuf);
+	kfree(fs->jmap); kfree(fs->jm);
+	fs->jsb = fs->jbuf = NULL; fs->jmap = NULL; fs->jm = NULL;
+	fs->rdonly = 1;
+	fs->frozen = 1;
+}
+
+/* What fs lets a mount of it be */
+static void ext2_mount_mode(vfs_mount_t *mnt, const ext2_fs_t *fs)
+{
+	if (!fs->rdonly) return;
+	mnt->flags |= MS_RDONLY;
+	mnt->ro_lock = fs->bdev->ro ? 1 : MNT_RO_FS;
+}
+
+/* The log replayed if the last mount crashed: 0 when the disk may be written. A
+ * mount asked for read-only replays too, as on Linux: without it, it would show
+ * the state before the crash. */
+static int ext2_recover(ext2_fs_t *fs, int have_log)
+{
+	const char *why = fs->rdonly ? (fs->bdev->ro ? "the disk is read-only (ranix.safe writes only the boot disk)"
+	                                             : "it is only ever read here")
+	                : !have_log ? "its log cannot be used here" : NULL;
+	if (!why && jrecover(fs) == 0) return 0;
+	/* say which filesystem and why: on a laptop booted from a USB stick in
+	 * ranix.safe every other disk is read-only, and an unexplained "not
+	 * replayed" reads like a fault (Nitro, 11-24) */
+	if (why) kprintf(KERN_WARN "ext2: %s: journal needs recovery, not replayed: %s; mounted read-only as it "
+	                 "was before the last unclean shutdown\n", fs->bdev->name, why);
+	else kprintf(KERN_ERR "ext2: %s: recovery failed, read-only until e2fsck has seen it\n", fs->bdev->name);
+	return -1;
+}
+
 /* Open the jbd2 log if there is one we can use, replay it if the last mount
  * crashed, and get a writable filesystem going: marked in use, log armed,
- * orphans released. Whatever cannot be trusted mounts read-only. */
-static void ext2_log_start(ext2_fs_t *fs, vfs_mount_t *mnt, uint32_t compat, uint32_t jinum,
-                           uint32_t incompat)
+ * orphans released. One asked for read-only starts at rest (ext2_rest): nothing is
+ * written until something is changed, after a remount or through another mount. */
+static void ext2_log_start(ext2_fs_t *fs, int ask_ro, uint32_t compat, uint32_t jinum, uint32_t incompat,
+                           uint16_t state)
 {
-	int have_log = 0;
-	if ((compat & EXT2_FEAT_HAS_JOURNAL) && jinum)
-		have_log = jload(fs, jinum) == 0;
-	if (!have_log) {
-		ext2_free_page(fs->jsb); ext2_free_page(fs->jbuf);
-		kfree(fs->jmap); kfree(fs->jm);
-		fs->jsb = fs->jbuf = NULL; fs->jmap = NULL; fs->jm = NULL;
-		/* a log that exists but can't be used: writing past it would lie to e2fsck */
-		if ((compat & EXT2_FEAT_HAS_JOURNAL) && jinum) { mnt->flags |= MS_RDONLY; fs->rdonly = 1; }
-	}
-	if (incompat & EXT2_IN_RECOVER) {
-		if (fs->rdonly || !have_log) {
-			/* reads see the state before the crash, consistent but stale. Say
-			 * which filesystem and why: on a laptop booted from a USB stick in
-			 * ranix.safe every other disk is read-only, and an unexplained
-			 * "not replayed" reads like a fault (Nitro, 11-24) */
-			kprintf(KERN_WARN "ext2: %s: journal needs recovery, not replayed: %s; "
-			        "mounted read-only as it was before the last unclean shutdown\n",
-			        fs->bdev->name,
-			        !have_log ? "its log cannot be used here"
-			        : fs->bdev->ro ? "the disk is read-only (ranix.safe writes only the boot disk)"
-			        : "mounted read-only on request");
-			if (!fs->rdonly) { mnt->flags |= MS_RDONLY; fs->rdonly = 1; }
-		} else {
-			if (jrecover(fs) != 0) {
-				kprintf(KERN_ERR "ext2: recovery failed, mounting read-only\n");
-				mnt->flags |= MS_RDONLY;
-				fs->rdonly = 1;
-			}
-		}
-	}
+	const char *why = NULL;
+	int has_log = (compat & EXT2_FEAT_HAS_JOURNAL) && jinum;
+	int have_log = has_log && jload(fs, jinum) == 0;
+	/* a log that exists but can't be used: writing past it would lie to e2fsck */
+	int never = fs->rdonly || (has_log && !have_log);
+	if ((incompat & EXT2_IN_RECOVER) && ext2_recover(fs, have_log)) never = 1;
 	sb_reload(fs);
-	if (fs->rdonly) {
-		ext2_free_page(fs->jsb); ext2_free_page(fs->jbuf);
-		kfree(fs->jmap); kfree(fs->jm);
-		fs->jsb = fs->jbuf = NULL; fs->jmap = NULL; fs->jm = NULL;
-	} else {
-		sb_state(fs, 0);
-		/* the recovery flag first: e2fsck refuses a live log without it */
-		if (block_flush(fs->bdev)) kprintf(KERN_ERR "ext2: flush failed at mount\n");
-		if (fs->jmap && jsb_store(fs, fs->jfirst, fs->jseq)) {
-			kfree(fs->jmap);
-			fs->jmap = NULL;
-		}
-		char arg[16];
-		if (cmdline_get("ranix.fscrash", arg, sizeof(arg))) {
-			uint64_t secs = 0;
-			for (char *c = arg; *c >= '0' && *c <= '9'; c++) secs = secs * 10 + (uint64_t)(*c - '0');
-			fscrash_tick = kernel_ticks + secs * TIMER_HZ;
-		}
-		if (fs->jmap) kprintf(KERN_INFO "ext2: log active, %u blocks\n", fs->jlen);
-		orphans_reap(fs);
+	/* asked only now: the log held newer superblocks and descriptors */
+	if (!never && (why = ext2_rw_refusal(fs)))
+		kprintf(KERN_INFO "ext2: %s: read-only: %s\n", fs->bdev->name, why);
+	if (never || why) {
+		ext2_never_write(fs);
+		return;
 	}
+	/* written all the same, as Linux does by default, and never marked clean here */
+	fs->unchecked = !has_log && !(state & EXT2_VALID_FS);
+	if (fs->unchecked || (state & EXT2_ERROR_FS))
+		kprintf(KERN_WARN "ext2: %s: %s, run e2fsck\n", fs->bdev->name,
+		        state & EXT2_ERROR_FS ? "an earlier error is noted on it" : "not cleanly unmounted, and it has no log");
+	if (ask_ro && !(incompat & EXT2_IN_RECOVER) && !fs->last_orphan) {
+		rest_begin(fs);
+		return;
+	}
+	sb_state(fs, 0);
+	/* the recovery flag first: e2fsck refuses a live log without it */
+	if (block_flush(fs->bdev)) kprintf(KERN_ERR "ext2: flush failed at mount\n");
+	if (fs->jmap && jsb_store(fs, fs->jfirst, fs->jseq)) {
+		kfree(fs->jmap);
+		fs->jmap = NULL;
+	}
+	char arg[16];
+	if (cmdline_get("ranix.fscrash", arg, sizeof(arg))) {
+		uint64_t secs = 0;
+		for (char *c = arg; *c >= '0' && *c <= '9'; c++) secs = secs * 10 + (uint64_t)(*c - '0');
+		fscrash_tick = kernel_ticks + secs * TIMER_HZ;
+	}
+	if (fs->jmap) kprintf(KERN_INFO "ext2: log active, %u blocks\n", fs->jlen);
+	orphans_reap(fs);
+	if (ask_ro) ext2_rest(fs);
 }
 
 /* A second mount of a disk already mounted shows the same filesystem, as on
@@ -7185,38 +7510,43 @@ static int ext2_mount_shared(vfs_mount_t *mnt, ext2_fs_t *fs)
 	mnt->priv    = fs;
 	mnt->kill_sb = ext2_kill_sb;
 	mnt->get_sb  = ext2_get_sb;
+	mnt->sb_ops  = &ext2_sb_ops;
 	mnt->busy    = ext2_busy;
 	mnt->root    = root_dentry;
 	mnt->sdev    = fs->sdev;
-	if (fs->rdonly) mnt->flags |= MS_RDONLY;
-	if (fs->bdev->ro) { mnt->flags |= MS_RDONLY; mnt->ro_lock = 1; }
+	ext2_mount_mode(mnt, fs);
 	kprintf(KERN_DEBUG "ext2: %s mounted already, sharing it\n", fs->bdev->name);
 	return 0;
 }
 
-/* Why this driver must not write the filesystem, or NULL. ro_compat and
- * incompat are allowlists of what it maintains. Run after ext2_fs_new: the
+/* An incompatible feature that is not kept here, or NULL. Allowed: filetype
+ * needs_recovery extent 64bit flex_bg encrypt, and the checksum seed */
+static const char *ext2_incompat_refusal(const ext2_super_t *sb)
+{
+	uint32_t ok = 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | EXT4_INCOMPAT_ENCRYPT;
+	if (sb->s_feature_ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) ok |= EXT4_INCOMPAT_CSUM_SEED;
+	return sb->s_feature_incompat & ~ok ? "incompatible features not supported" : NULL;
+}
+
+/* Why this driver must not write the filesystem, or NULL. ro_compat is an
+ * allowlist of what it maintains. Run after ext2_fs_new: the
  * group descriptors are read through the cache. */
-static const char *ext2_rw_refusal(ext2_fs_t *fs, const ext2_super_t *sb)
+static const char *ext2_sb_rw_refusal(ext2_fs_t *fs, const ext2_super_t *sb)
 {
 	const uint8_t *raw = (const uint8_t *)sb;
-	uint32_t ro = sb->s_feature_ro_compat, in = sb->s_feature_incompat;
+	uint32_t ro = sb->s_feature_ro_compat;
 	/* sparse_super large_file huge_file dir_nlink extra_isize */
 	uint32_t ro_ok = 0x1 | 0x2 | 0x8 | 0x20 | 0x40;
-	/* filetype needs_recovery extent 64bit flex_bg */
-	uint32_t in_ok = 0x2 | 0x4 | 0x40 | 0x80 | 0x200;
-	if (fs->csum) {
-		/* gdt_csum beside metadata_csum is redundant: Linux uses the latter */
-		ro_ok |= EXT4_RO_COMPAT_METADATA_CSUM | EXT4_RO_COMPAT_GDT_CSUM;
-		in_ok |= EXT4_INCOMPAT_CSUM_SEED;
-	}
+	/* gdt_csum beside metadata_csum is redundant: Linux uses the latter */
+	if (fs->csum) ro_ok |= EXT4_RO_COMPAT_METADATA_CSUM | EXT4_RO_COMPAT_GDT_CSUM;
+	uint64_t blocks = sb->s_blocks_count_lo | (sb->s_feature_incompat & 0x80 ? (uint64_t)sb->s_blocks_count_hi << 32 : 0);
+	if (blocks != fs->total_blocks) return "its log held a resize, mount it again";
 	/* The orphan file is Linux's; ours is the s_last_orphan list, which Linux
 	 * and e2fsck process as well. A filesystem with entries in the orphan file
 	 * (unclean Linux shutdown) must be cleaned there first. */
 	if (ro & EXT4_RO_COMPAT_ORPHAN_PRESENT) return "its orphan file is in use, run e2fsck";
 	if ((ro & EXT4_RO_COMPAT_GDT_CSUM) && !fs->csum) return "uninit_bg (crc16 group checksums) is not kept";
 	if (ro & ~ro_ok) return "read-only compatible features not kept here (quota, bigalloc, project...)";
-	if (in & ~in_ok) return "incompatible features not supported";
 	/* the allocator and block maps hand out 32-bit block numbers */
 	if (fs->total_blocks > 0xFFFFFFFFull) return "more than 2^32 blocks";
 	if (!fs->csum) return NULL;
@@ -7230,6 +7560,18 @@ static const char *ext2_rw_refusal(ext2_fs_t *fs, const ext2_super_t *sb)
 			return "a group descriptor checksum does not match, run e2fsck";
 	}
 	return NULL;
+}
+
+/* The same of the superblock as it is now, a replayed log included */
+static const char *ext2_rw_refusal(ext2_fs_t *fs)
+{
+	bc_ent_t *e = bget(fs, fs->block_size == 1024 ? 1 : 0);
+	if (!e) return "superblock unreadable";
+	const ext2_super_t *sb = (const ext2_super_t *)(e->buf + (fs->block_size == 1024 ? 0 : 1024));
+	const char *why = ext2_incompat_refusal(sb);
+	if (!why) why = ext2_sb_rw_refusal(fs, sb);
+	bput(fs, e);
+	return why;
 }
 
 /* Why the superblock cannot be mounted, or NULL: every size and count in it
@@ -7310,21 +7652,21 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 
 	/* Only what this driver keeps correct is written: a feature it does not
 	 * maintain (a checksum it would not update, quota, bigalloc...) would be
-	 * corrupted by a write. */
+	 * corrupted by a write. An unknown incompatible one forbids even the replay of
+	 * the log; the others are looked at after it (ext2_log_start). */
 	uint32_t incompat = sb->s_feature_incompat;
 	uint32_t compat = sb->s_feature_compat, jinum = sb->s_journal_inum;
-	const char *why = ext2_rw_refusal(fs, sb);
-	if (bdev->ro || why || fs->total_blocks * fs->sectors_per_block > bdev->size_blocks)
-		mnt->flags |= MS_RDONLY;
+	uint16_t state = sb->s_state;
+	const char *why = ext2_incompat_refusal(sb);
+	fs->rdonly = bdev->ro || why || fs->total_blocks * fs->sectors_per_block > bdev->size_blocks;
 	if (why && !bdev->ro) kprintf(KERN_INFO "ext2: %s: read-only: %s\n", bdev->name, why);
-	fs->rdonly = !!(mnt->flags & MS_RDONLY);
 	fs->pend = (ext2_pend_t *)ext2_alloc_page();
 	if (!fs->pend) { ext2_free_page(sb_buf); kfree(fs->hash); kfree(fs); return -1; }
 	fs->pend->n = 0;
 	fs->pend->next = NULL;
 	ext2_free_page(sb_buf);
 
-	ext2_log_start(fs, mnt, compat, jinum, incompat);
+	ext2_log_start(fs, !!(mnt->flags & MS_RDONLY), compat, jinum, incompat, state);
 	ext2_zone_build(fs, (compat & 0x4) ? jinum : 0);   /* has_journal */
 
 	/* read root inode */
@@ -7353,13 +7695,11 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 	mnt->priv    = fs;
 	mnt->kill_sb = ext2_kill_sb;
 	mnt->get_sb  = ext2_get_sb;
+	mnt->sb_ops  = &ext2_sb_ops;
 	mnt->busy    = ext2_busy;
 	mnt->root    = root_dentry;
 	fs->sdev     = mnt->sdev;
-	if (bdev->ro) {
-		mnt->flags  |= MS_RDONLY;
-		mnt->ro_lock = 1;
-	}
+	ext2_mount_mode(mnt, fs);
 	kprintf(KERN_DEBUG "ext2: mounted (ino root=%u)\n", EXT2_ROOT_INO);
 	return 0;
 }

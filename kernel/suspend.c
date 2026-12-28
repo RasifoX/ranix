@@ -21,6 +21,7 @@
  * CPUs back, the vDSO, the watchdog, the drivers' resume in order.
  */
 #include <uapi/types.h>
+#include <kernel/ino.h>
 #include <kernel/sleep.h>
 #include <kernel/block.h>
 #include <kernel/capabilities.h>
@@ -237,7 +238,6 @@ static vfs_inode_t *mk(int id)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino = 0xd6000000ULL + (uint64_t)id;
 	in->refcount = 1;
 	in->priv = (void *)(uintptr_t)id;
 	in->priv_static = 1;
@@ -266,7 +266,7 @@ static int pdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	for (int i = 1; i < N_MAX; i++) {
 		if (!nodes[i].name || nodes[i].parent != dir_id(dir)) continue;
 		if (k++ != idx) continue;
-		out->ino = 0xd6000000ULL + (uint64_t)i;
+		out->ino = 0;
 		out->mode = nodes[i].mode;
 		out->next_off = idx + 1;
 		memcpy(out->name, nodes[i].name, strlen(nodes[i].name) + 1);
@@ -360,7 +360,7 @@ static ssize_t pfile_write(vfs_file_t *f, const void *buf, size_t len)
 	return e ? e : (ssize_t)len;
 }
 
-static vfs_iops_t pdir_iops = { .lookup = pdir_lookup, .readdir = pdir_readdir };
+INO_DIR_IOPS(pdir_iops, pdir_lookup, pdir_readdir);
 static vfs_fops_t pfile_fops = { .read = pfile_read, .write = pfile_write };
 static vfs_fops_t pdir_fops = { 0 };
 

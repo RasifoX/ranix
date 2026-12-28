@@ -252,3 +252,6 @@ long copy_from_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n);
 long copy_to_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
 int capable_task(struct process *p, int cap) { (void)p; (void)cap; return 1; }
 int fs_owner_or_capable(uid_t iuid, gid_t igid) { (void)iuid; (void)igid; return 1; }
+
+/* nothing maps a file here */
+void vm_file_pages_changed(struct vfs_inode *in, uint64_t from, uint64_t to) { (void)in; (void)from; (void)to; }

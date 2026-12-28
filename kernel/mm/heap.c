@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/cmdline.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
@@ -391,6 +392,7 @@ void *kmalloc(size_t size) {
     if (p && kmt_tab) kmt_add(p, size);
     return p;
 }
+EXPORT(kmalloc);
 
 /* Not zeroed, past an empty string at its start: for a buffer its owner fills
  * before it reads it, a path being built, and never copies to user space whole
@@ -586,3 +588,4 @@ void kfree(void *ptr) {
     }
     spin_unlock_irq(&heap_lock, f);
 }
+EXPORT(kfree);

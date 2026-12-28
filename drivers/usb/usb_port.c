@@ -11,6 +11,25 @@
  * and is not built on its own.
  */
 
+/* Reset a root port (how: PORTSC_PR, or PORTSC_WPR for a USB 3 link that is stuck) and
+ * give its state afterwards. */
+static uint32_t root_port_reset(xhci_t *x, uint32_t i, uint32_t how)
+{
+	uint32_t reg = OP_PORTS + i * 0x10, psc = rd32(x->op, reg);
+	uint32_t done = PORTSC_PRC | PORTSC_WRC;
+	wr32(x->op, reg, (psc & PORTSC_KEEP) | done);
+	wr32(x->op, reg, (psc & PORTSC_KEEP) | how);
+	uint64_t pt = usb_now();
+	for (;;) {
+		psc = rd32(x->op, reg);
+		if ((psc & (how == PORTSC_WPR ? PORTSC_WRC : PORTSC_PRC)) || usb_since(pt) > 500 * USB_NS_PER_MS) break;
+		cpu_relax();
+	}
+	wr32(x->op, reg, (psc & PORTSC_KEEP) | done);
+	delay_ms(20);
+	return rd32(x->op, reg);
+}
+
 /* Reset what is on a port and let it enumerate. */
 static void port_bringup(xhci_t *x, uint32_t i)
 {
@@ -19,16 +38,7 @@ static void port_bringup(xhci_t *x, uint32_t i)
 	wr32(x->op, reg, (psc & PORTSC_KEEP) | PORTSC_CSC);
 	if (i < MAX_PORTS) x->port_tried |= 1ULL << i;
 
-	wr32(x->op, reg, (psc & PORTSC_KEEP) | PORTSC_PR);
-	uint64_t pt = usb_now();
-	for (;;) {
-		psc = rd32(x->op, reg);
-		if ((psc & PORTSC_PRC) || usb_now() - pt > 500 * USB_NS_PER_MS) break;
-		cpu_relax();
-	}
-	wr32(x->op, reg, (psc & PORTSC_KEEP) | PORTSC_PRC);
-	delay_ms(20);
-	psc = rd32(x->op, reg);
+	psc = root_port_reset(x, i, PORTSC_PR);
 	if (!(psc & PORTSC_PED)) return;       /* not enabled */
 
 	if (enumerate(x, (int)i, 0, 0, (psc >> 10) & 0xF) != 0)
@@ -70,6 +80,93 @@ static void dev_unplug(usb_dev_t *d)
 	dev_release(d);
 }
 
+/* Port p of hub d: its status, the changes in the upper half; 0: no answer. */
+static uint32_t hub_port_status(usb_dev_t *d, uint32_t p)
+{
+	if (ctrl_xfer(d, 0xA3, 0, 0, (uint16_t)p, 4, 1) != 0) return 0;
+	return d->dma[0] | (uint32_t)d->dma[1] << 8 | (uint32_t)d->dma[2] << 16 | (uint32_t)d->dma[3] << 24;
+}
+
+/* Reset port p of hub d. Its status afterwards, or 0 when the hub does not answer. */
+static uint32_t hub_port_reset(usb_dev_t *d, uint32_t p)
+{
+	uint32_t st;
+	ctrl_xfer(d, 0x23, 3, 4, (uint16_t)p, 0, 0);     /* PORT_RESET */
+	for (int t = 0; ; t++) {
+		delay_ms(10);
+		if (!(st = hub_port_status(d, p)) || t > 50) return 0;
+		if (st >> 16 & 0x10) break;
+	}
+	ctrl_xfer(d, 0x23, 1, 20, (uint16_t)p, 0, 0);    /* C_PORT_RESET */
+	return st;
+}
+
+/* The device on d's port after its reset: the one d was? A stick pulled, and another of
+ * its make put in while a transfer to the first was waited for, must not get the
+ * first one's writes. */
+static int dev_same(usb_dev_t *d)
+{
+	if (ctrl_xfer(d, 0x80, 6, 0x0100, 0, 18, 1) != 0) return 0;
+	const uint8_t *dd = d->dma;
+	uint8_t serial_idx = dd[16];
+	if ((dd[8] | dd[9] << 8) != d->vid || (dd[10] | dd[11] << 8) != d->pid ||
+	    (dd[12] | dd[13] << 8) != d->bcd) return 0;
+	memset(d->serial, 0, sizeof(d->serial));
+	string_serial(d, serial_idx);
+	return memcmp(d->serial, d->bot.serial, sizeof(d->serial)) == 0;
+}
+
+/* A disk that no longer answers: its port reset, then address, configuration and
+ * endpoints again. The device stays the one it was, with its slot, its rings and its
+ * name: what is mounted from it goes on. 0, or -1 when it does not come back, or was
+ * pulled meanwhile: then the port's change is left for usbd to see. */
+static int dev_restart(usb_dev_t *d)
+{
+	xhci_t *x = d->x;
+	uint32_t slot = (uint32_t)d->slot << 24, reg = OP_PORTS + d->port * 0x10;
+	int warm = 0;
+	if (d->gone) return -1;
+	ep_quiesce(d, (uint32_t)d->dci_in, &d->ep_in);
+	ep_quiesce(d, (uint32_t)d->dci_out, &d->ep_out);
+	if (d->parent) {
+		uint32_t st = hub_port_status(d->parent, d->hub_port);
+		if ((st & 0x10001) != 1) return -1;      /* connected, and all the time */
+		st = hub_port_reset(d->parent, d->hub_port);
+		if ((st & 0x10003) != 3) return -1;
+	} else {
+		uint32_t psc = rd32(x->op, reg);
+		if ((psc & (PORTSC_CCS | PORTSC_CSC)) != PORTSC_CCS) return -1;
+		psc = root_port_reset(x, d->port, PORTSC_PR);
+		if (psc & PORTSC_CSC) return -1;
+		if (!(psc & PORTSC_PED) && d->speed >= 4) {
+			warm = 1;                        /* this one may say "connected" anew */
+			psc = root_port_reset(x, d->port, PORTSC_WPR);
+		}
+		if (!(psc & PORTSC_PED) || (psc >> 10 & 0xF) != d->speed) return -1;
+	}
+	int cc = cmd_exec(x, 0, TRB_TYPE(TRB_RESET_DEVICE) | slot, 0);
+	/* refused in the Default state: an earlier try came only so far */
+	if (cc != CC_SUCCESS && !(cc == CC_CTX_STATE && slot_state(d) == SLOT_DEFAULT)) return -1;
+
+	uint32_t *ic = ctx_ctrl(d), *sc = ctx_slot(d), *ep0 = ctx_ep(d, 1);
+	uint32_t entries = sc[0] & (0x1Fu << 27);
+	uint64_t at = (d->ep0.phys + (uint64_t)d->ep0.idx * sizeof(trb_t)) | d->ep0.cycle;
+	memset(ic, 0, x->ctxsize);
+	ic[1] = 3;                                       /* the slot and EP0 */
+	sc[0] = (sc[0] & ~(0x1Fu << 27)) | 1u << 27;
+	ep0[2] = (uint32_t)at;
+	ep0[3] = (uint32_t)(at >> 32);
+	cc = cmd_exec(x, d->in_ctx_phys, TRB_TYPE(TRB_ADDRESS_DEVICE) | slot, 0);
+	sc[0] = (sc[0] & ~(0x1Fu << 27)) | entries;
+	if (cc != CC_SUCCESS) return -1;
+	delay_ms(10);
+	/* a warm reset hides a swap, and without a serial number nothing else tells */
+	if (warm && !d->bot.serial[0]) return -1;
+	if (!dev_same(d) || ctrl_xfer(d, 0x00, 9, d->cfgval, 0, 0, 0) != 0) return -1;
+	if (warm) wr32(x->op, reg, (rd32(x->op, reg) & PORTSC_KEEP) | PORTSC_CSC);
+	return bulk_restart(d, BULK_BOTH);
+}
+
 /* One port of a hub, after its status endpoint named it. */
 static void hub_port(usb_dev_t *d, uint32_t p)
 {
@@ -97,14 +194,7 @@ static void hub_port(usb_dev_t *d, uint32_t p)
 	d->hub_tried |= 1u << p;
 	delay_ms(100);
 
-	ctrl_xfer(d, 0x23, 3, 4, (uint16_t)p, 0, 0);     /* PORT_RESET */
-	for (int t = 0; ; t++) {
-		delay_ms(10);
-		if (ctrl_xfer(d, 0xA3, 0, 0, (uint16_t)p, 4, 1) != 0 || t > 50) return;
-		if (d->dma[2] & 0x10) break;
-	}
-	st = d->dma[0] | (uint32_t)d->dma[1] << 8;
-	ctrl_xfer(d, 0x23, 1, 20, (uint16_t)p, 0, 0);    /* C_PORT_RESET */
+	st = hub_port_reset(d, p);
 	if (!(st & 2)) return;
 	uint32_t speed = d->speed >= 4 ? 4 : st & 0x200 ? 2 : st & 0x400 ? 3 : 1;
 	delay_ms(20);

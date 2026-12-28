@@ -9,7 +9,7 @@
 # The root= line is written as Linux distributions write theirs: root=UUID=
 # of the filesystem grub-mkconfig found mounted on / (GRUB_DEVICE_UUID, from
 # grub-probe), else root=PARTUUID=, else the device name.
-# Optional, in /etc/default/grub:
+# Optional, in /etc/default/grub or /etc/default/grub.d/*.cfg:
 #   GRUB_CMDLINE_RANIX="..."      more Ranix command line options
 #   GRUB_RANIX_ROOT_RW=false      do not open the root partition for writing
 #   GRUB_RANIX_UNAME=ranix        let uname -s say "Ranix". By default it says
@@ -17,10 +17,17 @@
 #                                 build tools and scripts choose by that name;
 #                                 uname -r and -v still name Ranix
 # Ranix keeps every disk read-only unless ranix.disk.rw names it, so by default
-# the entry names the root partition there (GPT partitions only: the kernel
-# knows a partition by its GPT partition GUID).
+# the entry names the root partition there, by its PARTUUID (a GPT partition
+# GUID, or SSSSSSSS-PP on a disk with an MBR).
 # An initramfs is added as module2 when /boot/initramfs-ranix-VERSION.cpio
 # (or .img) exists.
+# With the ranix-kernel package (docs/PACKAGE.md) the entry also leaves a note
+# in GRUB's environment block that Ranix was started, which Ranix takes back
+# when all went well, and a start GRUB cannot make says why and restarts. That
+# package installs this file as 42_ranix, behind the user's own entries
+# (41_custom), and its entry starts without a key only for ranix-try and
+# ranix-keep ($ranix_go, 06_ranix): GRUB_DEFAULT may be a number, and one more
+# entry in the menu must not make that number mean Ranix.
 set -e
 
 prefix="/usr"
@@ -36,6 +43,17 @@ case "$(uname -m)" in
 x86_64|i?86) ;;
 *) exit 0 ;;   # multiboot2 is the x86 boot path
 esac
+
+# grub-mkconfig hands on the settings it knows itself, and those are not it
+eval "$(
+	for f in /etc/default/grub /etc/default/grub.d/*.cfg; do
+		if [ -e "$f" ]; then . "$f"; fi
+	done >/dev/null 2>&1
+	for v in GRUB_CMDLINE_RANIX GRUB_RANIX_ROOT_RW GRUB_RANIX_UNAME; do
+		eval "val=\${$v}"
+		printf "%s='%s'\n" "$v" "$(printf '%s' "$val" | sed "s/'/'\\\\''/g")"
+	done
+)"
 
 # grub-probe finds no partition GUID on some hosts (on Ranix itself: it reads
 # /proc/devices); blkid reads it from the partition table.
@@ -54,13 +72,63 @@ fi
 rw_arg=
 if [ "${GRUB_RANIX_ROOT_RW:-true}" = "true" ]; then
 	case "${GRUB_DEVICE_PARTUUID}" in
-	????????-????-????-????-????????????) rw_arg="ranix.disk.rw=partuuid:${GRUB_DEVICE_PARTUUID}" ;;
-	*) gettext_printf "40_ranix: the root is not on a GPT partition; it stays read-only under Ranix\n" >&2 ;;
+	????????-????-????-????-????????????|????????-??) rw_arg="ranix.disk.rw=partuuid:${GRUB_DEVICE_PARTUUID}" ;;
+	*) gettext_printf "40_ranix: the partition / is on has no PARTUUID; nothing but / can be written under Ranix\n" >&2 ;;
 	esac
+fi
+
+# A /boot of its own is part of the installed system: kernels are installed
+# there, and GRUB's environment block is in it.
+if [ -n "$rw_arg" ] && [ -n "${GRUB_DEVICE_BOOT}" ] && [ "${GRUB_DEVICE_BOOT}" != "${GRUB_DEVICE}" ]; then
+	boot_partuuid=$(blkid -s PARTUUID -o value "${GRUB_DEVICE_BOOT}" 2>/dev/null || true)
+	[ -z "$boot_partuuid" ] || rw_arg="$rw_arg,partuuid:$boot_partuuid"
 fi
 
 uname_arg="ranix.uname=linux"
 [ "${GRUB_RANIX_UNAME}" = "ranix" ] && uname_arg=
+
+packaged=
+[ -x /usr/lib/ranix-kernel/boot-check ] && packaged=1
+
+# Lines around multiboot2 for the packaged kernel: $1 is the image, $2 its
+# options. ranix-try's options for one start stand behind them: of an option
+# given twice the later one holds. BOOT_IMAGE= tells the running system which
+# file it was started from, as GRUB does for Linux.
+# $lockdown is GRUB's own word for Secure Boot being on.
+packaged_start() {
+	cat <<EOF
+	if [ "\$ranix_go" != 1 ]; then
+		echo	'Neither ranix-try nor ranix-keep asked for this start of Ranix.'
+		echo	'Press ESC within 10 seconds to start Ranix. Otherwise Linux starts.'
+		if sleep --interruptible 10; then
+			set ranix_unasked=1
+			export ranix_unasked
+			configfile \$prefix/grub.cfg
+		fi
+	fi
+	if [ "\$lockdown" = y ]; then
+		set ranix_pending=secureboot
+		save_env ranix_pending
+		echo
+		echo	'Secure Boot is on, and Ranix is not signed, so it cannot start.'
+		echo	'To try Ranix, turn Secure Boot off in the firmware setup.'
+		echo	'This computer starts again in 20 seconds, with Linux.'
+		sleep 20
+		reboot
+	fi
+	set ranix_pending=start
+	if multiboot2 $1 BOOT_IMAGE=$1 $2 \$ranix_args; then
+		set ranix_args=
+		save_env ranix_pending ranix_args
+	else
+		set ranix_pending=load
+		save_env ranix_pending
+		echo	'GRUB could not load Ranix. This computer starts again in 20 seconds.'
+		sleep 20
+		reboot
+	fi
+EOF
+}
 
 for kernel in $(ls -1 "$bootdir"/ranix-* 2>/dev/null | sort -r -V); do
 	[ -f "$kernel" ] || continue
@@ -81,7 +149,11 @@ for kernel in $(ls -1 "$bootdir"/ranix-* 2>/dev/null | sort -r -V); do
 	fi
 	echo "	echo	'Loading Ranix ${version} ...'"
 	args="${root_arg} ro${rw_arg:+ $rw_arg}${uname_arg:+ $uname_arg}${GRUB_CMDLINE_RANIX:+ $GRUB_CMDLINE_RANIX}"
-	echo "	multiboot2	${rel_dir}/${base} ${args}"
+	if [ -n "$packaged" ]; then
+		packaged_start "${rel_dir}/${base}" "${args}"
+	else
+		echo "	multiboot2	${rel_dir}/${base} ${args}"
+	fi
 	if [ -n "$initrd" ]; then
 		echo "	module2	${rel_dir}/${initrd}"
 	fi

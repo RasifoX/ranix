@@ -8,11 +8,11 @@
  * may also change two things: IPv4 routes (`ip route add|del|replace|change`) and a link's up/down state
  * (`ip link set X up|down`); every other change is refused as unsupported.
  * A request is answered in full during the send, so "dump state" is just
- * datagrams on the socket's receive queue. Of rtnetlink's notifications only
- * IPv6 route changes root makes (RTNLGRP_IPV6_ROUTE) and a device's carrier
- * and up/down changes (RTNLGRP_LINK) are sent, which NetworkManager and
- * `ip monitor` join; the other groups can be joined but nothing is sent on
- * them yet.
+ * datagrams on the socket's receive queue. Of rtnetlink's notifications a
+ * device's carrier and up/down changes (RTNLGRP_LINK), its addresses coming and
+ * going (RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR) and the routes root adds and
+ * deletes (RTNLGRP_IPV4_ROUTE, RTNLGRP_IPV6_ROUTE) are sent; the other groups
+ * can be joined but nothing is sent on them yet.
  * Replies come from the socket's namespace, not the caller's: an fd that crossed
  * setns() keeps describing the namespace it was opened in.
  *
@@ -36,6 +36,8 @@
 #include <kernel/sync.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
+#include <kernel/vfs.h>
+#include <kernel/net/vlink.h>
 
 /* wire format */
 typedef struct { uint32_t len; uint16_t type, flags; uint32_t seq, pid; } nl_hdr_t;
@@ -61,6 +63,7 @@ typedef struct {
 #define NLT_RT_FIRST  16
 #define NETLINK_GENERIC_ 16        /* below this is netlink control, never rtnetlink */
 
+#define RTM_DELLINK  17
 #define RTM_NEWLINK   16
 #define RTM_GETLINK   18
 #define RTM_SETLINK   19
@@ -76,7 +79,16 @@ typedef struct {
 #define IFLA_BROADCAST  2
 #define IFLA_IFNAME     3
 #define IFLA_MTU        4
+#define IFLA_LINK       5
 #define IFLA_QDISC      6
+#define IFLA_MASTER    10
+#define IFLA_PROTINFO  12
+#define IFLA_LINKINFO  18
+#define IFLA_NET_NS_PID 19
+#define IFLA_NET_NS_FD 28
+#define IFLA_NUM_TX_QUEUES 31
+#define IFLA_NUM_RX_QUEUES 32
+#define IFLA_LINK_NETNSID 37
 #define IFLA_OPERSTATE 16
 #define IFLA_LINKMODE  17
 #define IFLA_PERM_ADDRESS 54
@@ -96,6 +108,9 @@ typedef struct {
 #define RTA_TABLE   15
 #define RTA_PREF    20
 
+#define RTNLGRP_IPV4_IFADDR 5
+#define RTNLGRP_IPV4_ROUTE 7
+#define RTNLGRP_IPV6_IFADDR 9
 #define RTNLGRP_IPV6_ROUTE 11
 #define ICMPV6_ROUTER_PREF_MEDIUM 0
 
@@ -105,8 +120,6 @@ typedef struct {
 #define IF_RUNNING   0x00040
 #define IF_MULTICAST 0x01000
 #define IF_LOWER_UP  0x10000
-#define OPER_DOWN    2
-#define OPER_UP      6
 #define ARPHRD_ETHER_    1
 #define ARPHRD_LOOPBACK_ 772
 
@@ -215,10 +228,8 @@ static int nl_queue(socket_t *s, skb_t *skb, int bounded)
     else              s->recv_head = skb;
     s->recv_tail = skb;
     s->rcv_buffered += skb->len;
-    process_t *w = s->recv_waiter;
-    s->recv_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
+    wq_wake(&s->recv_wait);
     sock_ready(s, POLLIN_SET);
     return 0;
 }
@@ -303,7 +314,39 @@ static uint8_t mask_prefix(uint32_t mask)
     return n;
 }
 
-static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
+enum { IFLA_INFO_KIND = 1, IFLA_INFO_DATA = 2, IFLA_INFO_SLAVE_KIND = 4, VETH_INFO_PEER = 1 };
+
+/* one attribute with a name in it, into a nest being put together at buf */
+static size_t nest_str(uint8_t *buf, uint16_t type, const char *str)
+{
+    nl_attr_t a = { (uint16_t)(sizeof(a) + strlen(str) + 1), type };
+    size_t all = (a.len + 3u) & ~3u;
+    memset(buf, 0, all);
+    memcpy(buf, &a, sizeof(a));
+    memcpy(buf + sizeof(a), str, strlen(str));
+    return all;
+}
+
+/* What root's own devices say beside: their kind, the bridge they are in, and a veth's
+ * other end by its number, of a namespace that has no number here (-1). */
+static void nl_link_info(nl_out_t *o, netdev_t *d)
+{
+    uint8_t nest[64];
+    size_t n = 0;
+    uint64_t f = spin_lock_irq(&link_lock);
+    netdev_t *br = d->master, *peer = d->peer;
+    int master = br ? br->ifindex : 0, other = peer ? peer->ifindex : 0;
+    int away = peer && peer->net_ns != d->net_ns;
+    spin_unlock_irq(&link_lock, f);
+    if (master) nl_attr_u32(o, IFLA_MASTER, (uint32_t)master);
+    if (other) nl_attr_u32(o, IFLA_LINK, (uint32_t)other);
+    if (other && away) nl_attr_u32(o, IFLA_LINK_NETNSID, (uint32_t)-1);
+    if (d->kind) n = nest_str(nest, IFLA_INFO_KIND, d->kind->name);
+    if (master) n += nest_str(nest + n, IFLA_INFO_SLAVE_KIND, bridge_kind.name);
+    if (n) nl_attr(o, IFLA_LINKINFO, nest, (uint16_t)n);
+}
+
+static void nl_link_as(nl_out_t *o, uint16_t type, netdev_t *d, int ifindex, uint16_t flags)
 {
     static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
     int lo = dev_is_lo(d), up = dev_up(d);
@@ -312,15 +355,15 @@ static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
     m.type   = lo ? ARPHRD_LOOPBACK_ : ARPHRD_ETHER_;
     m.index  = ifindex;
     m.flags  = (d->admin_down ? 0 : IF_UP) | (lo ? IF_LOOPBACK : IF_BROADCAST | IF_MULTICAST);
-    if (up) m.flags |= IF_RUNNING | IF_LOWER_UP;
+    uint8_t op = (uint8_t)netdev_operstate(d), mode = d->linkmode;
+    if (up) m.flags |= IF_LOWER_UP | (op == IF_OPER_DORMANT ? 0 : IF_RUNNING);
     m.change = 0xffffffffu;
 
-    nl_begin(o, RTM_NEWLINK, flags);
+    nl_begin(o, type, flags);
     nl_put(o, &m, sizeof(m));
     nl_attr(o, IFLA_IFNAME, d->name, (uint16_t)(strlen(d->name) + 1));
     nl_attr_u32(o, IFLA_MTU, netdev_mtu(d));
     nl_attr(o, IFLA_QDISC, "noqueue", 8);
-    uint8_t op = !up ? OPER_DOWN : lo ? 0 /* unknown, as Linux: it has no carrier */ : OPER_UP, mode = 0;
     nl_attr(o, IFLA_OPERSTATE, &op, 1);
     nl_attr(o, IFLA_LINKMODE, &mode, 1);
     nl_attr(o, IFLA_ADDRESS, d->mac, 6);
@@ -329,7 +372,13 @@ static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
     if (memcmp(d->perm_mac, none, 6)) nl_attr(o, IFLA_PERM_ADDRESS, d->perm_mac, 6);
     if (lo) nl_attr(o, IFLA_BROADCAST, d->mac, 6);
     else    nl_attr(o, IFLA_BROADCAST, bcast, 6);
+    nl_link_info(o, d);
     nl_end(o);
+}
+
+static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
+{
+    nl_link_as(o, RTM_NEWLINK, d, ifindex, flags);
 }
 
 /* What Linux puts at the end of every address: its lifetimes (seconds left,
@@ -348,16 +397,17 @@ static void nl_addr_tail(nl_out_t *o)
     nl_addr_tail_ci(o, IFA_F_PERMANENT_, 0xFFFFFFFFu, 0xFFFFFFFFu, 0);
 }
 
-static void nl_addr4(nl_out_t *o, netdev_t *d, int ifindex)
+static void nl_addr4(nl_out_t *o, uint16_t type, uint16_t nlflags, netdev_t *d,
+                     uint32_t ip, uint32_t mask, int ifindex)
 {
-    nl_addr_t m = { AF_INET, mask_prefix(d->mask), IFA_F_PERMANENT_, SCOPE_UNIVERSE,
+    nl_addr_t m = { AF_INET, mask_prefix(mask), IFA_F_PERMANENT_, SCOPE_UNIVERSE,
                     (uint32_t)ifindex };
     if (dev_is_lo(d)) m.scope = SCOPE_HOST;
-    nl_begin(o, RTM_NEWADDR, NLF_MULTI);
+    nl_begin(o, type, nlflags);
     nl_put(o, &m, sizeof(m));
-    nl_attr_ip(o, IFA_ADDRESS, d->ip);
-    nl_attr_ip(o, IFA_LOCAL, d->ip);
-    if (!dev_is_lo(d)) nl_attr_ip(o, IFA_BROADCAST, d->ip | ~d->mask);
+    nl_attr_ip(o, IFA_ADDRESS, ip);
+    nl_attr_ip(o, IFA_LOCAL, ip);
+    if (!dev_is_lo(d)) nl_attr_ip(o, IFA_BROADCAST, ip | ~mask);
     nl_attr(o, IFA_LABEL, d->name, (uint16_t)(strlen(d->name) + 1));
     nl_addr_tail(o);
     nl_end(o);
@@ -388,13 +438,13 @@ static uint32_t nl_left(uint64_t until)
 
 /* an address root added: permanent when its valid lifetime is forever, as on
  * Linux; deprecated once its preferred one has run out */
-static void nl_addr6_conf(nl_out_t *o, const netaddr6_t *c, int ifindex)
+static void nl_addr6_conf(nl_out_t *o, uint16_t type, uint16_t nlflags, const netaddr6_t *c, int ifindex)
 {
     uint32_t flags = c->flags;
     if (!c->valid_until) flags |= IFA_F_PERMANENT_;
     if (c->pref_until && kernel_ticks >= c->pref_until) flags |= IN6_IFA_F_DEPRECATED;
     nl_addr_t m = { AF_INET6, c->plen, (uint8_t)flags, nl_scope6(&c->addr), (uint32_t)ifindex };
-    nl_begin(o, RTM_NEWADDR, NLF_MULTI);
+    nl_begin(o, type, nlflags);
     nl_put(o, &m, sizeof(m));
     nl_attr(o, IFA_ADDRESS, &c->addr, 16);
     nl_addr_tail_ci(o, flags, nl_left(c->pref_until), nl_left(c->valid_until),
@@ -406,7 +456,7 @@ static void nl_dump_addrs(nl_out_t *o, netdev_t *d, int ifindex, int family)
 {
     int lo = dev_is_lo(d);
     if (family != AF_INET6 && d->ip)
-        nl_addr4(o, d, ifindex);
+        nl_addr4(o, RTM_NEWADDR, NLF_MULTI, d, d->ip, d->mask, ifindex);
     if (family == AF_INET) return;
     if (lo) {
         if (!in6_is_unspec(&d->ip6))   /* gone while IPv6 is off on it */
@@ -419,13 +469,13 @@ static void nl_dump_addrs(nl_out_t *o, netdev_t *d, int ifindex, int family)
     }
     netaddr6_t c;
     for (uint32_t i = 0; !o->err && ipv6_conf_get(d, i, &c) == 0; i++)
-        nl_addr6_conf(o, &c, ifindex);
+        nl_addr6_conf(o, RTM_NEWADDR, NLF_MULTI, &c, ifindex);
 }
 
-static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
-                      uint32_t dst, uint32_t gw, uint32_t src, uint32_t metric)
+static void nl_route4_msg(nl_out_t *o, uint16_t type, uint16_t flags, nl_route_t m, int ifindex,
+                          uint32_t dst, uint32_t gw, uint32_t src, uint32_t metric)
 {
-    nl_begin(o, RTM_NEWROUTE, flags);
+    nl_begin(o, type, flags);
     nl_put(o, &m, sizeof(m));
     nl_attr_u32(o, RTA_TABLE, m.table);
     if (m.dst_len) nl_attr_ip(o, RTA_DST, dst);
@@ -434,6 +484,22 @@ static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
     if (src)       nl_attr_ip(o, RTA_PREFSRC, src);
     nl_attr_u32(o, RTA_OIF, (uint32_t)ifindex);
     nl_end(o);
+}
+
+static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
+                      uint32_t dst, uint32_t gw, uint32_t src, uint32_t metric)
+{
+    nl_route4_msg(o, RTM_NEWROUTE, flags, m, ifindex, dst, gw, src, metric);
+}
+
+/* a route of the table (route.c) as a message */
+static void nl_route4_entry(nl_out_t *o, uint16_t type, uint16_t flags, const route4_t *r)
+{
+    nl_route_t m = { .family = AF_INET, .dst_len = mask_prefix(r->mask),
+                     .table = TABLE_MAIN, .protocol = r->proto,
+                     .scope = r->gw ? SCOPE_UNIVERSE : SCOPE_LINK, .type = RTN_UNICAST_ };
+    if (r->dev->link_check && !r->dev->link_up) m.flags = RTNH_F_LINKDOWN_;
+    nl_route4_msg(o, type, flags, m, net_ifindex(r->dev), r->dst & r->mask, r->gw, r->src, r->metric);
 }
 
 /* one IPv6 route, as Linux's rt6_fill_node puts it: every route has a
@@ -480,21 +546,66 @@ static void nl_notify_route6(nl_out_t *o, const route6_t *r, uint16_t type)
     if (n.skb) skb_free(n.skb);
 }
 
+/* The same for an IPv4 route, on RTNLGRP_IPV4_ROUTE (Linux's rtmsg_fib). */
+static void nl_notify_route4(nl_out_t *o, const route4_t *r, uint16_t type)
+{
+    nl_out_t n = { .s = o->s, .seq = o->seq };
+    nl_route4_entry(&n, type, 0, r);
+    if (n.skb && !n.err)
+        nl_multicast(o->s->net_ns, NULL, 0, NETLINK_ROUTE, RTNLGRP_IPV4_ROUTE,
+                     n.skb->data, n.skb->len, 0, 0, 0);
+    if (n.skb) skb_free(n.skb);
+}
+
+/* A device has an address, or (gone) has it no longer: told to the sockets of
+ * its namespace that joined RTNLGRP_IPV4_IFADDR or RTNLGRP_IPV6_IFADDR,
+ * whoever changed it: a request, an ioctl, DHCP, a Router Advertisement or a
+ * lifetime that ended (Linux's rtmsg_ifa and inet6_ifa_notify). A manager acts
+ * on the message, not on the answer to its request: systemd-networkd held a
+ * card for "configuring" for good without it, and network-online never came. */
+static void nl_tell_addr(netdev_t *d, nl_out_t *n, uint32_t group)
+{
+    if (n->skb && !n->err)
+        nl_multicast(d->net_ns, NULL, 0, NETLINK_ROUTE, group, n->skb->data, n->skb->len, 0, 0, 0);
+    if (n->skb) skb_free(n->skb);
+}
+
+void netlink_addr4_notify(netdev_t *d, uint32_t ip, uint32_t mask, int gone)
+{
+    int idx = net_ifindex(d);
+    if (!idx) return;
+    nl_out_t n = { 0 };
+    nl_addr4(&n, gone ? RTM_DELADDR : RTM_NEWADDR, 0, d, ip, mask, idx);
+    nl_tell_addr(d, &n, RTNLGRP_IPV4_IFADDR);
+}
+
+void netlink_addr6_notify(netdev_t *d, const netaddr6_t *a, int gone)
+{
+    int idx = net_ifindex(d);
+    if (!idx) return;
+    nl_out_t n = { 0 };
+    nl_addr6_conf(&n, gone ? RTM_DELADDR : RTM_NEWADDR, 0, a, idx);
+    nl_tell_addr(d, &n, RTNLGRP_IPV6_IFADDR);
+}
+
 /* A device's carrier or up/down state changed: RTM_NEWLINK from the kernel
  * to every socket of its namespace that joined RTNLGRP_LINK, as Linux's
  * rtmsg_ifinfo. NetworkManager waits for it: a carrier that came after it
  * started went unseen, it never ran DHCP and Casper stayed off the network. */
 #define RTNLGRP_LINK 1
-void netlink_link_notify(netdev_t *d)
+static void nl_tell_link(netdev_t *d, uint16_t type)
 {
     int idx = net_ifindex(d);
     if (!idx) return;
     nl_out_t n = { 0 };
-    nl_link(&n, d, idx, 0);
+    nl_link_as(&n, type, d, idx, 0);
     if (n.skb && !n.err)
         nl_multicast(d->net_ns, NULL, 0, NETLINK_ROUTE, RTNLGRP_LINK, n.skb->data, n.skb->len, 0, 0, 0);
     if (n.skb) skb_free(n.skb);
 }
+
+void netlink_link_notify(netdev_t *d) { nl_tell_link(d, RTM_NEWLINK); }
+void netlink_link_gone(netdev_t *d)   { nl_tell_link(d, RTM_DELLINK); }   /* it leaves its namespace */
 
 /* The IPv4 table (route.c), then loopback's local 127/8 route */
 static void nl_dump_routes4(nl_out_t *o)
@@ -502,11 +613,7 @@ static void nl_dump_routes4(nl_out_t *o)
     net_namespace_t *ns = o->s->net_ns;
     route4_t r;
     for (int i = 0; route4_get(ns, i, &r) == 0 && !o->err; i++) {
-        nl_route_t m = { .family = AF_INET, .dst_len = mask_prefix(r.mask),
-                         .table = TABLE_MAIN, .protocol = r.proto,
-                         .scope = r.gw ? SCOPE_UNIVERSE : SCOPE_LINK, .type = RTN_UNICAST_ };
-        if (r.dev->link_check && !r.dev->link_up) m.flags = RTNH_F_LINKDOWN_;
-        nl_route4(o, NLF_MULTI, m, net_ifindex(r.dev), r.dst, r.gw, r.src, r.metric);
+        nl_route4_entry(o, RTM_NEWROUTE, NLF_MULTI, &r);
     }
     netdev_t *lo = &ns->lo;
     if (!lo->ip) return;   /* no address, no local route, as Linux */
@@ -527,7 +634,7 @@ static const void *nl_find(const uint8_t *p, size_t len, uint16_t want, uint16_t
         nl_attr_t a;
         memcpy(&a, p, sizeof(a));
         if (a.len < sizeof(a) || a.len > len) return NULL;
-        if (a.type == want) { *out_len = (uint16_t)(a.len - sizeof(a)); return p + sizeof(a); }
+        if ((a.type & 0x3fff) == want) { *out_len = (uint16_t)(a.len - sizeof(a)); return p + sizeof(a); }
         uint32_t adv = (a.len + 3u) & ~3u;
         if (adv >= len) return NULL;
         p += adv; len -= adv;
@@ -545,8 +652,7 @@ static int nl_get_link(nl_out_t *o, const uint8_t *body, size_t blen)
 
     uint16_t nlen = 0;
     const char *name = nl_find(body + sizeof(req), blen - sizeof(req), IFLA_IFNAME, &nlen);
-    netdev_t *d;
-    for (int i = 0; (d = net_dev_in(ns, i)); i++) {
+    for_each_netdev(d, ns) {
         if (req.index ? req.index == net_ifindex(d)
                       : (name && nlen && strlen(d->name) + 1 == nlen &&
                          memcmp(d->name, name, nlen) == 0)) {
@@ -577,7 +683,7 @@ static int nl_get_route(nl_out_t *o, const uint8_t *body, size_t blen)
     a = nl_find(attrs, attrs_len, RTA_OIF, &alen);
     if (a && alen == 4) memcpy(&oifx, a, 4);
     netdev_t *oif = NULL;
-    if (oifx && !(oif = net_dev_in(ns, (int)oifx - 1))) return -ENODEV;
+    if (oifx && !(oif = net_dev_by_index(ns, (int)oifx))) return -ENODEV;
 
     nl_route_t m = { .family = AF_INET, .dst_len = 32, .table = TABLE_MAIN,
                      .protocol = PROTO_BOOT, .scope = SCOPE_UNIVERSE,
@@ -623,7 +729,7 @@ static int nl_parse_route(nl_out_t *o, const uint8_t *body, size_t blen, route4_
     if ((a = nl_find(at, alen, RTA_PREFSRC, &n)) && n == 4)  { memcpy(&v, a, 4); r->src = ntohl(v); }
     if ((a = nl_find(at, alen, RTA_OIF, &n)) && n == 4) {
         memcpy(&v, a, 4);
-        if (v == 0 || !(r->dev = net_dev_in(ns, (int)v - 1))) return -ENODEV;
+        if (v == 0 || !(r->dev = net_dev_by_index(ns, (int)v))) return -ENODEV;
     }
     return req.flags & RTNH_F_ONLINK_ ? 1 : 0;
 }
@@ -652,7 +758,7 @@ static int nl_parse_route6(nl_out_t *o, const uint8_t *body, size_t blen, route6
     if ((a = nl_find(at, alen, RTA_PRIORITY, &n)) && n == 4)  memcpy(&r->metric, a, 4);
     if ((a = nl_find(at, alen, RTA_OIF, &n)) && n == 4) {
         memcpy(&v, a, 4);
-        if (v == 0 || !(r->dev = net_dev_in(o->s->net_ns, (int)v - 1))) return -ENODEV;
+        if (v == 0 || !(r->dev = net_dev_by_index(o->s->net_ns, (int)v))) return -ENODEV;
     }
     if (r->has_gw && in6_is_unspec(&r->gw)) r->has_gw = 0;   /* :: is no gateway */
     return req.flags & RTNH_F_ONLINK_ ? 1 : 0;
@@ -719,7 +825,9 @@ static int nl_new_route(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, siz
     int mode = RT_ADD;
     if (h->flags & NLF_REPLACE) mode = (h->flags & NLF_CREATE) ? RT_REPLACE : RT_CHANGE;
     else if (!(h->flags & NLF_CREATE)) mode = RT_CHANGE;
-    return route4_add_user(ns, &r, onlink, mode);
+    int rc = route4_add_user(ns, &r, onlink, mode);
+    if (rc == 0) nl_notify_route4(o, &r, RTM_NEWROUTE);
+    return rc;
 }
 
 /* AF_INET6 RTM_NEWADDR / RTM_DELADDR: `ip -6 addr add|replace|del`, and
@@ -731,7 +839,7 @@ static int nl_change_addr6(nl_out_t *o, const nl_hdr_t *h, const nl_addr_t *req,
                            const uint8_t *at, size_t alen)
 {
     if (req->prefixlen > 128) return -EINVAL;
-    netdev_t *d = req->index ? net_dev_in(o->s->net_ns, (int)req->index - 1) : NULL;
+    netdev_t *d = req->index ? net_dev_by_index(o->s->net_ns, (int)req->index) : NULL;
     if (!d) return -ENODEV;
     uint16_t n = 0;
     const void *a = nl_find(at, alen, IFA_LOCAL, &n);
@@ -766,7 +874,7 @@ static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, s
         return nl_change_addr6(o, h, &req, body + sizeof(req), blen - sizeof(req));
     if (req.family != AF_INET) return -EOPNOTSUPP;   /* Linux: no handler for the family */
     if (req.prefixlen > 32) return -EINVAL;
-    netdev_t *d = req.index ? net_dev_in(o->s->net_ns, (int)req.index - 1) : NULL;
+    netdev_t *d = req.index ? net_dev_by_index(o->s->net_ns, (int)req.index) : NULL;
     if (!d) return -ENODEV;
     const uint8_t *at = body + sizeof(req);
     size_t alen = blen - sizeof(req);
@@ -784,10 +892,13 @@ static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, s
         return 0;
     }
     if (!ip) return -EINVAL;
-    if (d->ip == ip && d->mask == mask) return (h->flags & NLF_EXCL) ? -EEXIST : 0;
+    if (d->ip == ip && d->mask == mask) {
+        if (h->flags & NLF_EXCL) return -EEXIST;
+        netlink_addr4_notify(d, ip, mask, 0);   /* confirmed to who asked, as Linux */
+        return 0;
+    }
     if (d->ip && !(h->flags & NLF_REPLACE)) return -EOPNOTSUPP;   /* one address per device */
-    net_addr4_set(d, ip, mask);
-    return 0;
+    return net_addr4_set(d, ip, mask);
 }
 
 /* RTM_DELROUTE: `ip route del`; fields left out match anything */
@@ -803,7 +914,10 @@ static int nl_del_route(nl_out_t *o, const uint8_t *body, size_t blen)
     route4_t r;
     int rc = nl_parse_route(o, body, blen, &r);
     if (rc < 0) return rc;
-    return route4_del(o->s->net_ns, &r);
+    route4_t gone4;
+    rc = route4_del(o->s->net_ns, &r, &gone4);
+    if (rc == 0) nl_notify_route4(o, &gone4, RTM_DELROUTE);
+    return rc;
 }
 
 #define IFLA_TXQLEN    13
@@ -851,6 +965,185 @@ static int nl_link_af_spec(netdev_t *d, const uint8_t *p, size_t n)
 
 /* RTM_NEWLINK/RTM_SETLINK on an existing device: IFF_UP, the MTU, IFLA_AF_SPEC. A new
  * device (NEWLINK + CREATE for a name we lack) cannot be made here. */
+/* What a request says of the devices of vlink.h, and of where a device belongs. */
+typedef struct {
+    const uint8_t *mac;
+    int has_master;
+    netdev_t *master;       /* NULL with has_master: out of the one it is in */
+    net_namespace_t *to;    /* held; NULL: it stays */
+} nl_vlink_t;
+
+/* the namespace behind a descriptor or a task, held, for a caller who may put devices there */
+static int nl_target_ns(uint16_t type, const uint8_t *v, net_namespace_t **out)
+{
+    int32_t id;
+    memcpy(&id, v, 4);
+    net_namespace_t *ns = NULL;
+    if (type == IFLA_NET_NS_PID) {
+        ns = proc_get_ns(pid_from_user((pid_t)id), PROC_NS_NET);
+        if (!ns) return -ESRCH;
+    } else {
+        vfs_file_t *f = fget(task_current()->fds, id);
+        net_namespace_t *n = f ? nsfile_to_net(f) : NULL;
+        if (n) ns = net_ns_get(n);
+        if (f) fput(f);
+        if (!ns) return f ? -EINVAL : -EBADF;
+    }
+    if (!net_capable(ns, CAP_NET_ADMIN)) { net_ns_put(ns); return -EPERM; }
+    if (*out) net_ns_put(*out);
+    *out = ns;
+    return 0;
+}
+
+/* every attribute of a nest to one of the kind's functions */
+static int nl_nest_options(netdev_t *d, const uint8_t *p, size_t n,
+                           int (*fn)(netdev_t *, uint16_t, const uint8_t *, size_t))
+{
+    while (n >= sizeof(nl_attr_t)) {
+        nl_attr_t a;
+        memcpy(&a, p, sizeof(a));
+        if (a.len < sizeof(a) || a.len > n) return -EINVAL;
+        int r = fn ? fn(d, a.type & 0x3fff, p + sizeof(a), a.len - sizeof(a)) : -EOPNOTSUPP;
+        if (r) return r;
+        uint32_t adv = (a.len + 3u) & ~3u;
+        if (adv >= n) break;
+        p += adv; n -= adv;
+    }
+    return 0;
+}
+
+static int nl_vlink_attr(netdev_t *d, uint16_t type, const uint8_t *v, size_t n, int made, nl_vlink_t *c)
+{
+    uint32_t id;
+    uint16_t len = 0;
+    switch (type) {
+    case IFLA_ADDRESS:
+        if (n != 6) return -EINVAL;
+        c->mac = v;
+        return d->kind ? 0 : -EOPNOTSUPP;
+    case IFLA_MASTER:
+        if (n < 4) return -EINVAL;
+        memcpy(&id, v, 4);
+        c->has_master = 1;
+        c->master = id ? net_dev_by_index(d->net_ns, (int)id) : NULL;
+        return id && !c->master ? -ENODEV : 0;
+    case IFLA_NET_NS_PID: case IFLA_NET_NS_FD:
+        /* a bridge stays with its ports, a loopback with its namespace */
+        if (n < 4 || dev_is_lo(d) || d->kind == &bridge_kind) return -EINVAL;
+        return nl_target_ns(type, v, &c->to);
+    case IFLA_PROTINFO: return nl_nest_options(d, v, n, bridge_port_option);
+    case IFLA_NUM_TX_QUEUES: case IFLA_NUM_RX_QUEUES: return 0;   /* there is one */
+    case IFLA_LINKINFO: {
+        const uint8_t *k = nl_find(v, n, IFLA_INFO_KIND, &len);
+        if (!d->kind || !k || vlink_kind(k, len) != d->kind) return -EOPNOTSUPP;
+        const uint8_t *data = nl_find(v, n, IFLA_INFO_DATA, &len);
+        if (!data || (d->kind == &veth_kind && made)) return 0;   /* its other end is made already */
+        return nl_nest_options(d, data, len, d->kind->option);
+    }
+    default: return -EOPNOTSUPP;
+    }
+}
+
+/* name: what it is to be called where it goes, NULL as it is */
+static int nl_vlink_apply(netdev_t *d, const nl_vlink_t *c, const char *name)
+{
+    int r = c->mac ? vlink_set_mac(d, c->mac) : 0;
+    if (!r && c->has_master && c->master != d->master) {
+        vlink_leave(d);
+        if (c->master) r = bridge_add_port(c->master, d);
+        if (!r && c->master) vlink_admin(d);
+    }
+    return !r && c->to ? net_move(d, c->to, name) : r;
+}
+
+static int nl_apply_link(netdev_t *d, const uint8_t *body, size_t blen, int made);
+
+static int nl_link_set_up(netdev_t *d, const nl_link_t *req)
+{
+    if (!req->flags && !req->change) return 0;
+    /* change == 0 means "all of flags", as on Linux */
+    if (req->change && !(req->change & IF_UP)) return 0;
+    return net_set_admin_up(d, (req->flags & IF_UP) != 0);
+}
+
+static int nl_name(const uint8_t *at, size_t n, char out[IFNAMSIZ])
+{
+    uint16_t len = 0;
+    const uint8_t *v = nl_find(at, n, IFLA_IFNAME, &len);
+    size_t w = 0;
+    while (v && w < len && v[w]) w++;
+    if (w >= IFNAMSIZ) return -ERANGE;
+    memset(out, 0, IFNAMSIZ);
+    if (w) memcpy(out, v, w);
+    return 0;
+}
+
+/* RTM_NEWLINK of a device that is not there: made, and then what the request says of it
+ * is done as with any other; a veth's other end the same way, from the request of its own
+ * in VETH_INFO_PEER. All of it or nothing. */
+static int nl_new_link(net_namespace_t *ns, const uint8_t *body, size_t blen)
+{
+    const uint8_t *at = body + sizeof(nl_link_t), *pbody = NULL;
+    size_t alen = blen - sizeof(nl_link_t);
+    uint16_t ilen = 0, klen = 0, dlen = 0, plen = 0;
+    char name[IFNAMSIZ], pname[IFNAMSIZ] = { 0 };
+    const uint8_t *info = nl_find(at, alen, IFLA_LINKINFO, &ilen);
+    const uint8_t *kn = info ? nl_find(info, ilen, IFLA_INFO_KIND, &klen) : NULL;
+    const link_kind_t *k = kn ? vlink_kind(kn, klen) : NULL;
+    if (!k) return -EOPNOTSUPP;
+    int r = nl_name(at, alen, name);
+    if (r) return r;
+    if (k == &veth_kind) {
+        const uint8_t *data = nl_find(info, ilen, IFLA_INFO_DATA, &dlen);
+        if (data) {
+            pbody = nl_find(data, dlen, VETH_INFO_PEER, &plen);
+        }
+        if (pbody && plen < sizeof(nl_link_t)) return -EINVAL;
+        if (pbody && (r = nl_name(pbody + sizeof(nl_link_t), plen - sizeof(nl_link_t), pname))) return r;
+    }
+    nl_link_t req, preq = { 0 };
+    memcpy(&req, body, sizeof(req));
+    if (pbody) memcpy(&preq, pbody, sizeof(preq));
+    netdev_t *d = vlink_make(k, ns, name, req.index, &r), *p = NULL;
+    if (!d) return r;
+    if (k == &veth_kind) {
+        /* the peer in a namespace of its own may have a name that is taken here: it is
+         * made under another, and named when it is there */
+        nl_vlink_t c = { 0 };
+        uint16_t n = 0;
+        const uint8_t *v = pbody ? nl_find(pbody + sizeof(nl_link_t), plen - sizeof(nl_link_t), IFLA_NET_NS_FD, &n) : NULL;
+        uint16_t t = IFLA_NET_NS_FD;
+        if (pbody && !v) v = nl_find(pbody + sizeof(nl_link_t), plen - sizeof(nl_link_t), t = IFLA_NET_NS_PID, &n);
+        r = v && n >= 4 ? nl_target_ns(t, v, &c.to) : 0;
+        if (!r) p = vlink_make(k, c.to ? c.to : ns, pname, preq.index, &r);
+        if (p) {
+            vlink_pair(d, p);
+            if (pbody) r = nl_apply_link(p, pbody, plen, 1);
+        }
+        if (c.to) net_ns_put(c.to);   /* not before p is done with: the namespace may end with it */
+    }
+    if (!r) r = nl_apply_link(d, body, blen, 1);
+    if (r) vlink_del(d);
+    return r;
+}
+
+static int nl_del_link(net_namespace_t *ns, const uint8_t *body, size_t blen)
+{
+    nl_link_t req;
+    char name[IFNAMSIZ];
+    if (blen < sizeof(req)) return -EINVAL;
+    memcpy(&req, body, sizeof(req));
+    int r = nl_name(body + sizeof(req), blen - sizeof(req), name);
+    if (r) return r;
+    if (req.index <= 0 && !*name) return -EINVAL;
+    for_each_netdev(d, ns)
+        if (req.index > 0 ? d->ifindex == req.index : !strcmp(d->name, name)) return vlink_del(d);
+    return -ENODEV;
+}
+
+/* one change of the devices at a time (Linux's rtnl_mutex) */
+static mutex_t link_mutex = MUTEX_INIT;
+
 static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
 {
     net_namespace_t *ns = o->s->net_ns;
@@ -858,21 +1151,31 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
     if (blen < sizeof(req)) return -EINVAL;
     memcpy(&req, body, sizeof(req));
 
-    const uint8_t *at = body + sizeof(req);
-    size_t alen = blen - sizeof(req);
-    uint16_t nlen = 0;
-    const char *name = nl_find(at, alen, IFLA_IFNAME, &nlen);
+    char name[IFNAMSIZ];
+    int r = nl_name(body + sizeof(req), blen - sizeof(req), name);
+    if (r) return r;
     netdev_t *d = NULL;
     if (req.index > 0) {
         d = net_dev_by_index(ns, req.index);
-    } else if (name && nlen) {
-        netdev_t *e;
-        for (int i = 0; (e = net_dev_in(ns, i)); i++)
-            if (strlen(e->name) + 1 == nlen && memcmp(e->name, name, nlen) == 0) d = e;
+    } else if (*name) {
+        d = net_dev_by_name(ns, name);
     } else if (h->type == RTM_SETLINK) {
         return -EINVAL;
     }
-    if (!d) return (h->type == RTM_NEWLINK && (h->flags & NLF_CREATE)) ? -EOPNOTSUPP : -ENODEV;
+    if (!d) return (h->type == RTM_NEWLINK && (h->flags & NLF_CREATE)) ? nl_new_link(ns, body, blen) : -ENODEV;
+    if (h->type == RTM_NEWLINK && (h->flags & NLF_EXCL)) return -EEXIST;
+    return nl_apply_link(d, body, blen, 0);
+}
+
+/* made: the request has just made d, under the name in it and in its namespace */
+static int nl_apply_link(netdev_t *d, const uint8_t *body, size_t blen, int made)
+{
+    nl_link_t req;
+    memcpy(&req, body, sizeof(req));
+    const uint8_t *at = body + sizeof(req);
+    size_t alen = blen - sizeof(req);
+    nl_vlink_t c = { 0 };
+    int r = 0;
 
     /* The attributes NetworkManager and systemd-networkd send with every link
      * they take over: the MTU, the queue length and group, and in IFLA_AF_SPEC
@@ -881,58 +1184,66 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
      * 95" for every device at every start (Casper, 12-15). Checked first, so a
      * request is applied whole or not at all; anything else stays EOPNOTSUPP. */
     uint32_t mtu = 0;
+    int oper = -1, mode = -1;
     char want[IFNAMSIZ] = { 0 };
     int rename = 0;
     while (alen >= sizeof(nl_attr_t)) {
         nl_attr_t a;
         memcpy(&a, at, sizeof(a));
-        if (a.len < sizeof(a) || a.len > alen) return -EINVAL;
+        if (a.len < sizeof(a) || a.len > alen) { r = -EINVAL; goto out; }
         const uint8_t *v = at + sizeof(a);
         size_t vl = a.len - sizeof(a);
         switch (a.type & 0x3fff) {   /* NLA_F_NESTED, NLA_F_NET_BYTEORDER */
         case IFLA_IFNAME: {   /* the name to find it by, or beside an index its new one */
-            if (req.index <= 0) break;
+            if (req.index <= 0 || made) break;
             size_t w = 0;
             while (w < vl && v[w]) w++;
-            if (w >= sizeof(want)) return -ERANGE;
+            if (w >= sizeof(want)) { r = -ERANGE; break; }
             memcpy(want, v, w);
             rename = w != 0;
             break;
         }
         case IFLA_MTU:
-            if (vl < 4) return -EINVAL;
-            memcpy(&mtu, v, 4);
-            if (mtu < 1280 || mtu > 1500) return -EINVAL;   /* as SIOCSIFMTU here */
+            if (vl >= 4) memcpy(&mtu, v, 4);
+            if (mtu < 1280 || mtu > 1500) r = -EINVAL;   /* as SIOCSIFMTU here */
+            break;
+        case IFLA_OPERSTATE:     /* as Linux: only up and dormant are for a program to say */
+            if (vl < 1) r = -EINVAL;
+            else if (*v == IF_OPER_UP || *v == IF_OPER_DORMANT) oper = *v == IF_OPER_UP;
+            break;
+        case IFLA_LINKMODE:
+            if (vl < 1 || *v > 1) r = -EINVAL;
+            else mode = *v;
             break;
         case IFLA_TXQLEN: case IFLA_GROUP: break;          /* no queue, no groups to keep */
-        case IFLA_AF_SPEC: {
-            int r = nl_link_af_spec(d, v, vl);
-            if (r) return r;
-            break;
+        case IFLA_AF_SPEC: r = nl_link_af_spec(d, v, vl); break;
+        default: r = nl_vlink_attr(d, a.type & 0x3fff, v, vl, made, &c);
         }
-        default: return -EOPNOTSUPP;
-        }
+        if (r) goto out;
         uint32_t adv = (a.len + 3u) & ~3u;
         if (adv >= alen) break;
         at += adv; alen -= adv;
     }
-    if (rename) {
-        int r = net_rename(d, want);
-        if (r) return r;
-    }
+    int goes = c.to && c.to != d->net_ns;                    /* the name counts where it goes */
+    if (rename && !goes && (r = net_rename(d, want))) goto out;
+    if ((r = nl_vlink_apply(d, &c, rename && goes ? want : NULL))) goto out;
     if (mtu) d->mtu = (uint16_t)mtu;
-    if (!req.flags && !req.change) return 0;
-    /* change == 0 means "all of flags", as on Linux */
-    if (req.change && !(req.change & IF_UP)) return 0;
-    return net_set_admin_up(d, (req.flags & IF_UP) != 0);
+    int was = netdev_operstate(d);
+    if (mode >= 0) d->linkmode = (uint8_t)mode;
+    if (oper >= 0) d->oper_up = (uint8_t)oper;
+    if (netdev_operstate(d) != was) netlink_link_notify(d);
+    r = nl_link_set_up(d, &req);
+out:
+    if (c.to) net_ns_put(c.to);
+    return r;
 }
 
 static void nl_dump(nl_out_t *o, uint16_t type, int family)
 {
-    netdev_t *d;
     if (type == RTM_GETROUTE && family != AF_INET6) nl_dump_routes4(o);
     if (type == RTM_GETROUTE && family == AF_INET) { nl_done(o); return; }
-    for (int i = 0; (d = net_dev_in(o->s->net_ns, i)) && !o->err; i++) {
+    for_each_netdev(d, o->s->net_ns) {
+        if (o->err) break;
         if (type == RTM_GETLINK) {
             nl_link(o, d, net_ifindex(d), NLF_MULTI);
         } else if (type == RTM_GETADDR) {
@@ -974,9 +1285,11 @@ static void nl_handle(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_
             else if (h->type == RTM_DELROUTE) err = nl_del_route(o, body, blen);
             else if (h->type == RTM_NEWADDR || h->type == RTM_DELADDR)
                 err = nl_change_addr(o, h, body, blen);
-            else if (h->type == RTM_NEWLINK || h->type == RTM_SETLINK)
-                err = nl_set_link(o, h, body, blen);
-            else err = -EOPNOTSUPP;   /* deleting links: not here */
+            else if (h->type == RTM_NEWLINK || h->type == RTM_SETLINK || h->type == RTM_DELLINK) {
+                mutex_lock(&link_mutex);
+                err = h->type == RTM_DELLINK ? nl_del_link(o->s->net_ns, body, blen) : nl_set_link(o, h, body, blen);
+                mutex_unlock(&link_mutex);
+            } else err = -EOPNOTSUPP;
         } else if (h->type != RTM_GETLINK && h->type != RTM_GETADDR && h->type != RTM_GETROUTE) {
             if ((h->flags & NLF_DUMP) == NLF_DUMP && nl_kind_known(h->type)) {
                 nl_done(o);   /* a table Linux has and we keep empty: an empty dump */
@@ -1102,11 +1415,8 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
         if (deadline && kernel_ticks >= deadline) {
             spin_unlock_irq(&s->recv_lock, f); ret = -11; goto out;   /* SO_RCVTIMEO */
         }
-        s->recv_waiter = task_current();
-        if (deadline) { task_current()->wake_deadline = deadline; sched_note_wake_deadline(deadline); }
-        task_sleep_unlock(&s->recv_lock, f);
-        task_current()->wake_deadline = 0;
-        if (task_has_actionable_signal()) { s->recv_waiter = NULL; ret = -4; goto out; }
+        sleep_on_locked_until(&s->recv_wait, &s->recv_lock, f, deadline);
+        if (task_has_actionable_signal()) { ret = -4; goto out; }
     }
 
     uint32_t done = 0;

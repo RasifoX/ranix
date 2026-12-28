@@ -26,6 +26,12 @@ typedef struct {
 extern fb_info_t global_fb;                      /* the boot framebuffer (main.c) */
 extern uint64_t  global_fb_phys;
 
+/* drivers/video/scanout.c: the mode that is on, where the display can be asked */
+typedef struct { u32 ctl, linoff, stride, size, surf, offset, pipesrc; } scanout_regs_t;
+typedef struct { u32 width, height, pitch; } scanout_t;
+int  scanout_decode(const scanout_regs_t *r, u64 aperture, u64 fb_phys, scanout_t *out);
+void fb_ask_display(fb_info_t *fb, u64 phys);
+
 /* drivers/video/backlight.c */
 int  backlight_get(void);
 int  backlight_set(int pct);

@@ -2,13 +2,17 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/ino.h>
 #include <kernel/domain.h>
+#include <kernel/module.h>
+#include <kernel/lib/kfmt.h>
 #include <kernel/kout.h>
 #include <kernel/keys.h>
 #include <kernel/config.h>
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
 #include <kernel/vfs.h>
+#include <kernel/pathbuf.h>
 #include <kernel/syscall_poll.h>
 #include <kernel/eventfd.h>
 #include <kernel/sleep.h>
@@ -38,6 +42,7 @@
 #include <kernel/net/route.h>
 #include <kernel/net/arp.h>
 #include <kernel/block.h>
+#include <kernel/fs/devfs.h>
 #include <kernel/hal.h>
 
 #include <kernel/nsproxy.h>
@@ -276,23 +281,39 @@ static int fill_uptime(char *buf, size_t sz)
 	pb_t b = {buf, sz};
 	pb_u64(&b, secs); pb_char(&b, '.'); pb_u64(&b, centi);
 	pb_str(&b, " ");
-	pb_u64(&b, secs); pb_char(&b, '.'); pb_u64(&b, centi);
+	/* the second is what all CPUs idled, together */
+	uint64_t idle = 0;
+	for (int i = 0; i < smp_ncpus; i++) if (all_cpus[i]) idle += all_cpus[i]->idle_ticks;
+	pb_u64(&b, idle / TIMER_HZ); pb_char(&b, '.');
+	idle = idle % TIMER_HZ * 100 / TIMER_HZ;
+	pb_char(&b, (char)('0' + idle / 10)); pb_char(&b, (char)('0' + idle % 10));
 	pb_char(&b, '\n');
 	return (int)(sz - b.rem);
+}
+
+/* user, nice, system and idle time of the CPUs from..to-1, in USER_HZ */
+static void pb_cpu_times(pb_t *b, int from, int to)
+{
+	uint64_t us = 0, sy = 0, id = 0;
+	for (int i = from; i < to; i++) {
+		if (!all_cpus[i]) continue;
+		us += all_cpus[i]->user_ticks;
+		sy += all_cpus[i]->sys_ticks;
+		id += all_cpus[i]->idle_ticks;
+	}
+	pb_u64(b, TICKS_USER(us)); pb_str(b, " 0 ");
+	pb_u64(b, TICKS_USER(sy)); pb_str(b, " ");
+	pb_u64(b, TICKS_USER(id)); pb_str(b, " 0 0 0 0 0 0\n");
 }
 
 static int fill_stat(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
-	uint64_t tb = 0, ti = 0;
-	for (int i = 0; i < smp_ncpus; i++)
-		if (all_cpus[i]) { tb += all_cpus[i]->busy_ticks; ti += all_cpus[i]->idle_ticks; }
 	pb_str(&b, "cpu  ");
-	pb_u64(&b, TICKS_USER(tb)); pb_str(&b, " 0 0 "); pb_u64(&b, TICKS_USER(ti)); pb_str(&b, " 0 0 0 0\n");
+	pb_cpu_times(&b, 0, smp_ncpus);
 	for (int i = 0; i < smp_ncpus; i++) {
 		pb_str(&b, "cpu"); pb_u64(&b, i); pb_str(&b, " ");
-		pb_u64(&b, TICKS_USER(all_cpus[i] ? all_cpus[i]->busy_ticks : 0)); pb_str(&b, " 0 0 ");
-		pb_u64(&b, TICKS_USER(all_cpus[i] ? all_cpus[i]->idle_ticks : 0)); pb_str(&b, " 0 0 0 0\n");
+		pb_cpu_times(&b, i, i + 1);
 	}
 	{   /* intr: every interrupt taken, then each number's own, as Linux
 		 * (the arch's rows of /proc/interrupts are in the total only) */
@@ -508,6 +529,10 @@ static void pb_cpulist(pb_t *b, const task_cpus_t *m)
 	}
 }
 
+/* A task, group or session as the reader's own pid namespace numbers it, 0 when it is not
+ * in there: ps in a container goes by these. */
+static uint64_t reader_nr(pid_t global) { return global > 0 ? (uint64_t)pid_to_user(global) : 0; }
+
 static int fill_proc_status(char *buf, size_t sz, int pid)
 {
 	process_t *p = find_proc(pid);
@@ -520,14 +545,14 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	               : (p->state == PROC_ZOMBIE || p->state == PROC_DEAD) ? "Z (zombie)"
 	               : "R (running)";
 	pb_str(&b, "State:\t"); pb_str(&b, st); pb_char(&b, '\n');
-	pb_str(&b, "Tgid:\t"); pb_u64(&b, p->tgid ? p->tgid : p->pid); pb_char(&b, '\n');
-	pb_str(&b, "Pid:\t");  pb_u64(&b, p->pid); pb_char(&b, '\n');
-	pb_str(&b, "PPid:\t"); pb_u64(&b, p->ppid); pb_char(&b, '\n');
+	pb_str(&b, "Tgid:\t"); pb_u64(&b, reader_nr(p->tgid ? p->tgid : p->pid)); pb_char(&b, '\n');
+	pb_str(&b, "Pid:\t");  pb_u64(&b, reader_nr(p->pid)); pb_char(&b, '\n');
+	pb_str(&b, "PPid:\t"); pb_u64(&b, reader_nr(p->ppid)); pb_char(&b, '\n');
 	process_t *leader = find_proc(p->tgid ? p->tgid : p->pid);
 	pb_ns_ids(&b, "NStgid:", leader ? leader : p);
 	pb_ns_ids(&b, "NSpid:", p);
 	if (leader) proc_put(leader);
-	pb_str(&b, "TracerPid:\t"); pb_u64(&b, (uint64_t)p->tracer); pb_char(&b, '\n');
+	pb_str(&b, "TracerPid:\t"); pb_u64(&b, reader_nr(p->tracer)); pb_char(&b, '\n');
 	pb_str(&b, "PtraceStop:\t"); pb_u64(&b, (uint64_t)p->ptrace_stop); pb_char(&b, ' ');
 	pb_u64(&b, (uint64_t)p->ptrace_stop_reported); pb_char(&b, ' ');
 	pb_u64(&b, (uint64_t)p->ptrace_in_syscall); pb_char(&b, ' ');
@@ -621,18 +646,20 @@ static int fill_proc_stat(char *buf, size_t sz, int pid, int thread)
 	        : (p->state == PROC_ZOMBIE)   ? 'Z'
 	        : (p->state == PROC_DEAD)     ? 'X' : 'R';
 	int prio = (p->rt_priority > 0) ? -(1 + p->rt_priority) : 20 + p->nice;
-	pb_u64(&b, p->pid); pb_str(&b, " ("); pb_str(&b, p->name); pb_str(&b, ") ");
+	pb_u64(&b, reader_nr(p->pid)); pb_str(&b, " ("); pb_str(&b, p->name); pb_str(&b, ") ");
 	pb_char(&b, st); pb_char(&b, ' ');                          /* 3: state */
-	pb_u64(&b, p->ppid);           pb_char(&b, ' ');            /* 4: ppid */
-	pb_u64(&b, (uint64_t)p->pgrp); pb_char(&b, ' ');            /* 5: pgrp */
-	pb_u64(&b, (uint64_t)p->sid);  pb_char(&b, ' ');            /* 6: session */
+	pb_u64(&b, reader_nr(p->ppid)); pb_char(&b, ' ');            /* 4: ppid */
+	pb_u64(&b, reader_nr(p->pgrp)); pb_char(&b, ' ');            /* 5: pgrp */
+	pb_u64(&b, reader_nr(p->sid)); pb_char(&b, ' ');            /* 6: session */
 	uint32_t tty = 0;
 	pid_t fg = -1;
 	uint64_t f = spin_lock_irq(&sched_lock);                    /* a hangup takes the terminal away under it */
-	if (p->ctty && p->ctty_fops && p->ctty_fops->ctty_info) p->ctty_fops->ctty_info(p->ctty, &tty, &fg);
+	void *ctty = __atomic_load_n(&p->ctty, __ATOMIC_RELAXED);   /* setsid(2) clears both without the lock: read each once */
+	const vfs_fops_t *fops = __atomic_load_n(&p->ctty_fops, __ATOMIC_RELAXED);
+	if (ctty && fops && fops->ctty_info) fops->ctty_info(ctty, &tty, &fg);
 	spin_unlock_irq(&sched_lock, f);
 	pb_u64(&b, tty);               pb_char(&b, ' ');            /* 7: tty_nr, 0 for none */
-	pb_i64(&b, fg);                pb_char(&b, ' ');            /* 8: tpgid */
+	pb_i64(&b, fg > 0 ? (int64_t)reader_nr(fg) : fg); pb_char(&b, ' ');            /* 8: tpgid */
 	/* 9: flags. PF_KTHREAD is how systemd (is_kernel_thread), ps and pkill
 	 * tell a kernel thread: without it systemd-shutdown sent SIGKILL to
 	 * net_rx, usbd, ext2_flush... and waited for them, and Casper never
@@ -793,9 +820,9 @@ static int fill_proc_cmdline(char *buf, size_t sz, int pid)
 	process_t *p = find_proc(pid);
 	if (!p) return 0;
 	pb_t b = {buf, sz};
-	if (p->cmdline && p->cmdline_len) {
-		for (uint32_t i = 0; i < p->cmdline_len; i++)
-			pb_char(&b, p->cmdline[i]);
+	uint32_t n = proc_get_cmdline(p, buf, sz);
+	if (n) {
+		b.rem -= n;
 	} else {
 		/* kernel threads and not-yet-exec'd tasks have no argv: Linux emits the
 		 * comm in [brackets]; keep the bare comm so ps still labels them. */
@@ -1024,7 +1051,7 @@ static smaps_count_t smaps_count(vm_space_t *vs, const vma_t *v)
 	uint64_t va = v->vaddr, end = v->vaddr + v->size;
 	if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) return c;   /* hugetlb: not in Rss (Linux: *_Hugetlb) */
 	while (va < end) {
-		uint64_t *pte = arch_pte_next(vs, &va, end);
+		const uint64_t *pte = arch_pte_next(vs, &va, end);
 		if (!pte) break;
 		if (swp_pte_is(*pte)) c.swap += PAGE_SIZE;
 		else if (arch_pte_page(*pte)) c.rss += PAGE_SIZE;
@@ -1162,6 +1189,8 @@ typedef struct {
 #define PROC_F_FILESYSTEMS 8
 #define PROC_F_MODULES   9
 #define PROC_F_SWAPS     15
+#define PROC_F_DEVICES   240
+#define PROC_F_MISC      241
 #define PROC_F_CGROUPS   166   /* /proc/cgroups: kernel/cgroup.c */
 #define PROC_F_VMSTAT    16
 #define PROC_F_PARTITIONS 17
@@ -1225,6 +1254,7 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_SYS_OSTYPE        26
 #define PROC_F_SYS_PRINTK        106   /* console, default, minimum, boot-time default levels */
 #define PROC_F_SYS_INOTIFY_FIRST 107   /* 107..109: /proc/sys/fs/inotify/max_{user_instances,user_watches,queued_events} */
+#define PROC_F_SYS_PING_GROUPS    262   /* /proc/sys/net/ipv4/ping_group_range, per network namespace */
 #define PROC_F_SYS_IP_FORWARD     110   /* /proc/sys/net/ipv4/ip_forward, per network namespace */
 #define PROC_F_SYS_SWAP_DRAIN     111   /* /proc/sys/vm/swap_drain (Ranix): quiet seconds, 0 off */
 #define PROC_F_SYS_LEAK_SCAN      114   /* /proc/sys/vm/leak_scan (Ranix): seconds between scans, 0 off */
@@ -1272,6 +1302,7 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_DOMAINS           159  /* /proc/domains (kernel/domain.c), root's: it shows where a domain stopped */
 #define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
 #define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
+#define PROC_F_SYS_PROTECTED_FIRST 186   /* 186..189: /proc/sys/fs/protected_{symlinks,hardlinks,fifos,regular} */
 #define PROC_F_SYS_KINT_FIRST    175   /* 175..177: kernel.ctrl-alt-del, kernel.sysrq, kernel.cad_pid */
 static int kint_sysctl_get(int i);
 static int kint_sysctl_set(int i, int v);
@@ -1295,6 +1326,7 @@ static int kint_sysctl_set(int i, int v);
 #define PROC_F_INPUT_DEVICES      182
 #define PROC_F_INPUT_HANDLERS     183
 #define PROC_F_SYS_EPOLL_WATCHES  260   /* /proc/sys/fs/epoll/max_user_watches */
+#define PROC_F_SYS_MODULES_OFF    261   /* /proc/sys/kernel/modules_disabled */
 static const char *const ipc_limit_names[] = { "shmmax", "shmmni", "shmall", "msgmax", "msgmnb", "msgmni" };
 
 /* kernel.kptr_restrict: 0 = show kernel pointers, 1 = hide from non-root, 2 =
@@ -1304,8 +1336,12 @@ static const char *const ipc_limit_names[] = { "shmmax", "shmmni", "shmall", "ms
 int kptr_restrict  = 1;
 int dmesg_restrict = 1;
 
-/* /proc/modules — monolithic kernel: no loadable modules (lsmod shows nothing). */
-static int fill_modules(char *buf, size_t sz) { (void)buf; (void)sz; return 0; }
+/* /proc/modules: what was loaded from files, drivers in domains and modules */
+static int fill_modules(char *buf, size_t sz)
+{
+	int n = domain_drivers_report(buf, sz);
+	return n < 0 || (size_t)n >= sz ? n : n + modules_report(buf + n, sz - (size_t)n);
+}
 
 /* /proc/swaps — no swap areas configured; header only (swapon -s). */
 static int fill_swaps(char *buf, size_t sz)
@@ -1319,6 +1355,92 @@ static void pb_diskno(pb_t *b, const block_device_t *d)
 	pb_str(b, "   "); pb_u64(b, d->devno >> 8); pb_str(b, " "); pb_u64(b, d->devno & 0xff); pb_str(b, " ");
 }
 
+/* v in at least w places */
+static void pb_u64w(pb_t *b, uint64_t v, int w)
+{
+	for (uint64_t t = v; t > 9; t /= 10) w--;
+	while (--w > 0) pb_char(b, ' ');
+	pb_u64(b, v);
+}
+/* /proc/devices: the major numbers in use and whose they are, character then
+ * block (proc(5)). The names are those of Linux's admin-guide/devices.txt and of
+ * what a running one prints; a major not among them goes by its node's name. */
+static const struct { uint16_t major; const char *name; } char_majors[] = {
+	{ 1, "mem" }, { 4, "/dev/vc/0" }, { 4, "tty" }, { 4, "ttyS" }, { 5, "/dev/tty" }, { 5, "/dev/console" },
+	{ 5, "/dev/ptmx" }, { 10, "misc" }, { 13, "input" }, { 14, "sound" }, { 29, "fb" }, { 116, "alsa" },
+	{ 136, "pts" }, { 166, "ttyACM" }, { 188, "ttyUSB" }, { 195, "nvidia" }, { 226, "drm" }, { 253, "bsg" }, { 254, "rtc" },
+};
+#define MISC_MAJOR 10
+struct dev_search { unsigned major, minor; const char *name; };   /* the lowest number from here on */
+
+static unsigned rdev_major(dev_t d) { return (unsigned)((d >> 8) & 0xfff); }
+static unsigned rdev_minor(dev_t d) { return (unsigned)((d & 0xff) | ((d >> 12) & 0xfff00)); }
+
+static int next_char_major(void *arg, const char *name, mode_t mode, dev_t rdev)
+{
+	struct dev_search *s = arg;
+	unsigned m = rdev_major(rdev);
+	if (S_ISCHR(mode) && m >= s->minor && m < s->major) { s->major = m; s->name = name; }
+	return 0;
+}
+static int fill_devices(char *buf, size_t sz)
+{
+	pb_t b = {buf, sz};
+	pb_str(&b, "Character devices:\n");
+	for (unsigned from = 0;;) {
+		struct dev_search s = { ~0u, from, NULL };
+		devfs_each(next_char_major, &s);
+		if (!s.name) break;
+		int known = 0;
+		for (size_t i = 0; i < sizeof char_majors / sizeof char_majors[0]; i++) {
+			if (char_majors[i].major != s.major) continue;
+			pb_u64w(&b, s.major, 3); pb_char(&b, ' '); pb_str(&b, char_majors[i].name); pb_char(&b, '\n');
+			known = 1;
+		}
+		if (!known) {
+			pb_u64w(&b, s.major, 3); pb_char(&b, ' ');
+			for (const char *c = s.name; *c && *c != '/'; c++) pb_char(&b, *c);
+			pb_char(&b, '\n');
+		}
+		from = s.major + 1;
+	}
+	pb_str(&b, "\nBlock devices:\n");
+	const char *n;
+	unsigned m;
+	for (int i = 0; (n = block_major_get(i, &m)); i++) {
+		pb_u64w(&b, m, 3); pb_char(&b, ' '); pb_str(&b, n); pb_char(&b, '\n');
+	}
+	return (int)(sz - b.rem);
+}
+
+/* /proc/misc: the minors of the misc major with their drivers' names, which are
+ * the nodes' but for a node with a directory of its own. Highest first, as the
+ * last registered is on Linux. */
+static int next_misc(void *arg, const char *name, mode_t mode, dev_t rdev)
+{
+	struct dev_search *s = arg;
+	unsigned m = rdev_minor(rdev);
+	if (S_ISCHR(mode) && rdev_major(rdev) == MISC_MAJOR && m < s->major && (!s->name || m > s->minor)) {
+		s->minor = m;
+		s->name = name;
+	}
+	return 0;
+}
+static int fill_misc(char *buf, size_t sz)
+{
+	pb_t b = {buf, sz};
+	for (unsigned below = ~0u;;) {
+		struct dev_search s = { below, 0, NULL };
+		devfs_each(next_misc, &s);
+		if (!s.name) break;
+		pb_u64w(&b, s.minor, 3); pb_char(&b, ' ');
+		pb_str(&b, strcmp(s.name, "mapper/control") ? s.name : "device-mapper");
+		pb_char(&b, '\n');
+		below = s.minor;
+	}
+	return (int)(sz - b.rem);
+}
+
 /* /proc/partitions — registered block devices (lsblk/fdisk/df probe this).
  * #blocks is in 1 KiB units; size_blocks counts 512-byte sectors. */
 static int fill_partitions(char *buf, size_t sz)
@@ -1328,7 +1450,7 @@ static int fill_partitions(char *buf, size_t sz)
 	int n = block_device_count();
 	for (int i = 0; i < n; i++) {
 		block_device_t *d = block_device_get(i);
-		if (!d || !d->size_blocks) continue;   /* a pulled disk, a partition no longer there */
+		if (!d || !d->size_blocks || d->gone) continue;   /* a pulled disk, a partition no longer there */
 		pb_diskno(&b, d);
 		pb_u64(&b, d->size_blocks / 2); pb_str(&b, " ");
 		pb_str(&b, d->name); pb_char(&b, '\n');
@@ -1345,7 +1467,7 @@ static int fill_diskstats(char *buf, size_t sz)
 	int n = block_device_count();
 	for (int i = 0; i < n; i++) {
 		block_device_t *d = block_device_get(i);
-		if (!d || (d->parent && !d->size_blocks)) continue;   /* a partition no longer there */
+		if (!d || d->gone || (d->parent && !d->size_blocks)) continue;   /* a partition no longer there */
 		uint64_t f[BLOCK_STAT_FIELDS];
 		block_stat(d, f);
 		pb_diskno(&b, d);
@@ -1430,6 +1552,8 @@ static const struct {
 	{ "vmstat",   PROC_F_VMSTAT   },
 	{ "partitions", PROC_F_PARTITIONS },
 	{ "diskstats", PROC_F_DISKSTATS },
+	{ "devices",  PROC_F_DEVICES  },
+	{ "misc",     PROC_F_MISC     },
 	{ "interrupts", PROC_F_INTERRUPTS },
 	{ "hwdiag",   PROC_F_HWDIAG   },
 	{ "ioports",  PROC_F_IOPORTS  },
@@ -1637,6 +1761,14 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)net_somaxconn); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PING_GROUPS: {
+		const uint32_t *g = current_net_ns()->ping_gid;
+		user_namespace_t *u = task_current()->user_ns;
+		pb_t b = { tmp, sz };
+		pb_u64(&b, from_kgid(u, g[0])); pb_char(&b, '\t'); pb_u64(&b, from_kgid(u, g[1])); pb_char(&b, '\n');
+		n = (int)(sz - b.rem);
+		break;
+	}
 	case PROC_F_SYS_IP_FORWARD:   { pb_t b = {tmp,sz}; pb_str(&b, current_net_ns()->ip_forward ? "1\n" : "0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
@@ -1652,6 +1784,9 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 		pb_t b = {tmp,sz}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(sz-b.rem);
 	} break;
 	case PROC_F_SYS_EPOLL_WATCHES: { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)epoll_max_watches()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PROTECTED_FIRST: case PROC_F_SYS_PROTECTED_FIRST + 1:
+	case PROC_F_SYS_PROTECTED_FIRST + 2: case PROC_F_SYS_PROTECTED_FIRST + 3:
+		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)*vfs_protected[type - PROC_F_SYS_PROTECTED_FIRST].v); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_KINT_FIRST: case PROC_F_SYS_KINT_FIRST + 1: case PROC_F_SYS_KINT_FIRST + 2:
 		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(int64_t)kint_sysctl_get(type - PROC_F_SYS_KINT_FIRST)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MQ_FIRST: case PROC_F_SYS_MQ_FIRST + 1: case PROC_F_SYS_MQ_FIRST + 2:
@@ -1684,6 +1819,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_PIPE_USER_SOFT: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_user_pages_soft); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_PIPE_USER_HARD: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_user_pages_hard); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,sz}; pb_str(&b, "0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_MODULES_OFF: n = ksnprintf(tmp, sz, "%d\n", modules_disabled); break;
 	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_max_map_count); pb_char(&b, '\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DROP_CACHES:    { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
@@ -1747,6 +1883,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_VMSTAT:   n = fill_vmstat(tmp,   sz); break;
 	case PROC_F_PARTITIONS: n = fill_partitions(tmp, sz); break;
 	case PROC_F_DISKSTATS: n = fill_diskstats(tmp, sz); break;
+	case PROC_F_DEVICES:  n = fill_devices(tmp, sz); break;
+	case PROC_F_MISC:     n = fill_misc(tmp, sz); break;
 	case PROC_F_P_STATUS: n = fill_proc_status(tmp, sz, pr->pid); break;
 	case PROC_F_P_STAT:
 	case PROC_F_T_STAT:   n = fill_proc_stat(tmp, sz, pr->pid, pr->type == PROC_F_T_STAT); break;
@@ -1791,14 +1929,15 @@ typedef struct {
 	mnt_namespace_t *mnt_ns;   /* mounts: whose table it watches, held */
 } procfs_snap_t;
 
-static procfs_snap_t *procfs_snap(vfs_file_t *f)
+/* made as the file is opened: 0 or -ENOMEM */
+static int procfs_snap_make(vfs_file_t *f)
 {
-	if (!f->priv) {
-		procfs_snap_t *sn = kmalloc(sizeof *sn);
-		if (sn) memset(sn, 0, sizeof *sn);
-		f->priv = sn;
-	}
-	return f->priv;
+	procfs_snap_t *sn = kmalloc(sizeof *sn);
+	if (!sn) return -ENOMEM;
+	memset(sn, 0, sizeof *sn);
+	textsnap_init(&sn->text);
+	f->priv = sn;
+	return 0;
 }
 
 static void procfs_snap_text_drop(procfs_snap_t *sn)
@@ -1847,8 +1986,7 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	 * place (textsnap). Each read rendered the whole file again and served one
 	 * slice: a process with 20000 mappings read its maps in 12 s, quadratic in
 	 * their number. */
-	procfs_snap_t *sn = procfs_snap(f);
-	if (!sn) return -ENOMEM;
+	procfs_snap_t *sn = f->priv;
 	int maxo = pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ? PROCFS_MAPS_ORDER : PROCFS_MAX_ORDER;
 	return textsnap_read(&sn->text, f, buf, len, procfs_fill_text, pr, maxo);
 }
@@ -2019,6 +2157,32 @@ static ssize_t printk_sysctl_write(const void *buf, size_t len)
 }
 
 /* net.ipv4.ip_forward: 0 or 1, this network namespace's, CAP_NET_ADMIN */
+/* "LOW HIGH", group ids of the writer's user namespace; LOW above HIGH is nobody, kept
+ * and read as "1 0" */
+static ssize_t sysctl_write_ping_groups(const void *buf, size_t len)
+{
+	process_t *c = task_current();
+	if (!capable_task(c, CAP_NET_ADMIN)) return -EPERM;
+	char t[32];
+	if (!len || len >= sizeof(t)) return -EINVAL;
+	if (fop_copy_from(t, buf, len) != 0) return -EFAULT;
+	t[len] = '\0';
+	uint32_t g[2], *kept = current_net_ns()->ping_gid;
+	const char *q = t;
+	for (int i = 0; i < 2; i++) {
+		uint64_t x = 0;
+		while (*q == ' ' || *q == '\t') q++;
+		if (*q < '0' || *q > '9') return -EINVAL;
+		while (*q >= '0' && *q <= '9') if ((x = x * 10 + (uint64_t)(*q++ - '0')) > 0x7fffffff) return -EINVAL;
+		if (*q && *q != ' ' && *q != '\t' && *q != '\n') return -EINVAL;
+		g[i] = make_kgid(c->user_ns, (uint32_t)x);
+		if (g[i] == (uint32_t)-1) return -EINVAL;
+	}
+	int none = g[0] > g[1];
+	kept[0] = none ? 1 : g[0];
+	kept[1] = none ? 0 : g[1];
+	return (ssize_t)len;
+}
 static ssize_t sysctl_write_ip_forward(const void *buf, size_t len)
 {
 	process_t *c = task_current();
@@ -2028,6 +2192,10 @@ static ssize_t sysctl_write_ip_forward(const void *buf, size_t len)
 	if (v != '0' && v != '1') return -EINVAL;
 	current_net_ns()->ip_forward = v == '1';
 	return (ssize_t)len;
+}
+static ssize_t sysctl_write_ipv4(int type, const void *buf, size_t len)
+{
+	return type == PROC_F_SYS_PING_GROUPS ? sysctl_write_ping_groups(buf, len) : sysctl_write_ip_forward(buf, len);
 }
 
 /* fs.inotify.*: a positive int, CAP_SYS_ADMIN, as on Linux */
@@ -2352,7 +2520,10 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type == PROC_F_SYS_LEASE_BREAK) return sysctl_write_root_int(buf, len, 86400, &vfs_lease_break_time);
 	if (pr->type == PROC_F_SYS_NR_OPEN) return sysctl_write_nr_open(buf, len);
-
+	if (pr->type >= PROC_F_SYS_PROTECTED_FIRST && pr->type < PROC_F_SYS_PROTECTED_FIRST + VFS_PROTECTED_N) {
+		int i = pr->type - PROC_F_SYS_PROTECTED_FIRST;
+		return sysctl_write_root_int(buf, len, vfs_protected[i].max, vfs_protected[i].v);
+	}
 	if (pr->type >= PROC_F_SYS_KINT_FIRST && pr->type <= PROC_F_SYS_KINT_FIRST + 2) {
 		int v = 0;
 		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
@@ -2378,7 +2549,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		if (r < 0) return r;
 		return pty_sysctl_set_max(v) == 0 ? r : -EINVAL;
 	}
-	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
+	if (pr->type == PROC_F_SYS_IP_FORWARD || pr->type == PROC_F_SYS_PING_GROUPS) return sysctl_write_ipv4(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_PID_MAX) {   /* kernel.pid_max: root, 301..PID_MAX_LIMIT (Linux EINVAL outside) */
 		int v = 0;
 		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
@@ -2403,6 +2574,17 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		return (ssize_t)len;
 	}
 	if (pr->type == PROC_F_SYS_PRINTK) return printk_sysctl_write(buf, len);
+#if IS_ENABLED(CONFIG_MODULE_LOAD)
+	if (pr->type == PROC_F_SYS_MODULES_OFF) {   /* 1, once: no write takes it back */
+		if (!capable_task(task_current(), CAP_SYS_MODULE)) return -EPERM;
+		char c[2] = "";
+		if (!len || len > sizeof(c)) return -EINVAL;
+		if (fop_copy_from(c, buf, len) != 0) return -EFAULT;
+		if (c[0] != '1' || (len == 2 && c[1] != '\n')) return -EINVAL;
+		__atomic_store_n(&modules_disabled, 1, __ATOMIC_SEQ_CST);
+		return (ssize_t)len;
+	}
+#endif
 	if (pr->type == PROC_F_SYS_KPTR_RESTRICT || pr->type == PROC_F_SYS_DMESG_RESTRICT) {
 		process_t *c = task_current();
 		if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;   /* uid 0 without the capability is no exception */
@@ -2422,20 +2604,19 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
  * proc_mem_open: EACCES); the fill functions check again at read */
 static int procfs_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
-	(void)f; (void)flags;
+	(void)flags;
 	procfs_inode_priv_t *pr = in->priv;
 	if (pr && (pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ||
 	           pr->type == PROC_F_P_SMAPS_ROLLUP || pr->type == PROC_F_P_AUXV) &&
 	    !procfs_fds_visible(pr->pid))
 		return -EACCES;
-	return 0;
+	return procfs_snap_make(f);
 }
 
 /* /proc files can be watched, as Linux's proc_reg_poll and proc_sys_poll:
  * always readable and writable; /proc/sys/kernel/hostname and domainname add
  * POLLPRI | POLLERR once after a change. systemd-journald watches hostname so,
  * and would not start when epoll refused the file (EPERM). */
-static procfs_snap_t *procfs_snap(vfs_file_t *f);
 static int procfs_sysctl_poll(vfs_file_t *f);
 static struct poll_src *procfs_sysctl_poll_src(vfs_file_t *f);
 static vfs_fops_t procfs_fops = {
@@ -2487,11 +2668,7 @@ static int procfs_sysctl_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	int r = procfs_file_open(in, f, flags);
 	if (r) return r;
-	if (procfs_sys_is_uts(f)) {
-		procfs_snap_t *sn = procfs_snap(f);
-		if (!sn) return -ENOMEM;
-		sn->event = __atomic_load_n(&uts_proc_event, __ATOMIC_ACQUIRE);
-	}
+	((procfs_snap_t *)f->priv)->event = __atomic_load_n(&uts_proc_event, __ATOMIC_ACQUIRE);
 	return 0;
 }
 static int procfs_sysctl_poll(vfs_file_t *f)
@@ -2520,8 +2697,9 @@ static vfs_fops_t procfs_sysctl_fops = {
 static int procfs_mounts_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)in; (void)flags;
-	procfs_snap_t *sn = procfs_snap(f);
-	if (!sn) return -ENOMEM;
+	int r = procfs_snap_make(f);
+	if (r) return r;
+	procfs_snap_t *sn = f->priv;
 	sn->mnt_ns = mnt_ns_get(current_mnt_ns());
 	sn->event  = sn->mnt_ns->event;
 	return 0;
@@ -2555,10 +2733,8 @@ static vfs_fops_t procfs_dir_fops = { 0 };
 
 /* ── inode allocation ────────────────────────────────────────── */
 
-/* Fixed numbers (directories, 0x7ffe..0xbfff and 0x8000 + pid*100 + n) sit below
- * 1<<32; numbers handed out one per lookup start there, so the two never meet. */
-static uint64_t   proc_ino_next = 1ULL << 32;
-static spinlock_t proc_ino_lock = SPINLOCK_INIT;
+/* Fixed numbers (directories, 0x7ffe..0xbfff) sit below 1<<32. A task's directory
+ * has the task's number, and what is in it one by its name there (ino.h). */
 
 /* A name that is a number as this directory would list it: digits, no zero in
  * front, no more than an int holds. Else -1. */
@@ -2571,21 +2747,13 @@ static int proc_name_num(const char *name)
 	return c == name || *c || v > 0x7fffffff ? -1 : (int)v;
 }
 
-static uint64_t proc_ino_alloc(void)
-{
-	uint64_t f = spin_lock_irq(&proc_ino_lock);
-	uint64_t n = proc_ino_next++;
-	spin_unlock_irq(&proc_ino_lock, f);
-	return n;
-}
-
-/* A file made from a table (pid, PROC_F_* type) has one number for its life, the
- * same from stat and from the directory listing, as on Linux: cp, find and tar
- * compare it to tell files apart. pid -1 is a file outside any /proc/<pid>. */
+/* A file made from a table (PROC_F_* type) outside any /proc/<pid> has one number
+ * for its life, the same from stat and from the directory listing, as on Linux:
+ * cp, find and tar compare it to tell files apart. */
 #define PROC_FILE_INO_BASE (1ULL << 40)
-static uint64_t proc_file_ino(int pid, int type)
+static uint64_t proc_file_ino(int type)
 {
-	return PROC_FILE_INO_BASE | ((uint64_t)(uint32_t)(pid + 1) << 12) | (uint32_t)(type & 0xfff);
+	return PROC_FILE_INO_BASE | (uint32_t)(type & 0xfff);
 }
 
 /* ── /proc/<pid>/mem — cross-process memory R/W (gdb) ────────────────────────
@@ -2672,7 +2840,6 @@ static vfs_inode_t *procfs_environ_inode(int pid)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino = proc_file_ino(pid, PROC_F_P_ENVIRON);
 	in->mode = S_IFREG | 0400;
 	in->nlink = 1; in->refcount = 1;
 	in->fops = &procfs_environ_fops;
@@ -2708,10 +2875,10 @@ static uint64_t pagemap_entry(vm_space_t *vm, const vma_t *v, uint64_t va, int s
 		if (show_pfn) e |= (pa >> 12) & PM_FRAME;
 		if ((v->file && !(v->flags & VMA_ANON)) || (v->flags & VMA_SHARED)) e |= PM_FILE;
 		page_t *pg = paddr_to_page(pa & ~(uint64_t)(PAGE_SIZE - 1));
-		if (pg && pg->refcount == 1) e |= PM_EXCLUSIVE;
+		if (pg && pg->refcount == 1 && !arch_table_shared(vm, va)) e |= PM_EXCLUSIVE;
 		return e;
 	}
-	uint64_t *pte = arch_pte_find(vm, va);
+	const uint64_t *pte = arch_pte_find(vm, va);
 	if (pte && swp_pte_is(*pte)) {
 		uint64_t e = PM_SWAP;
 		if (show_pfn) e |= (swp_area(*pte) | (swp_slot(*pte) << 5)) & PM_FRAME;
@@ -2776,7 +2943,6 @@ static vfs_inode_t *procfs_pagemap_inode(int pid)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino = proc_file_ino(pid, PROC_F_P_PAGEMAP);
 	in->mode = S_IFREG | 0400;
 	in->nlink = 1; in->refcount = 1;
 	in->fops = &procfs_pagemap_fops;
@@ -2794,7 +2960,6 @@ static vfs_inode_t *procfs_mem_inode(int pid)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino = proc_ino_alloc();
 	in->mode = S_IFREG | 0600;
 	in->nlink = 1; in->refcount = 1;
 	in->fops = &procfs_mem_fops;
@@ -2811,7 +2976,7 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino     = proc_file_ino(pid, type);
+	in->ino     = pid < 0 ? proc_file_ino(type) : 0;
 	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER || type == PROC_F_P_COMM || type == PROC_F_P_LOGINUID ? 0644 :
 	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : type == PROC_F_DOMAINS ? 0600 : 0444);
 	in->nlink   = 1;
@@ -2893,7 +3058,6 @@ static vfs_inode_t *procfs_fdlink_inode(int pid, int fd_n)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFLNK | 0777;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -2948,7 +3112,8 @@ static void procfs_fds_put(int pid, fd_table_t *fds)
  * getdents64) must not skip any, which "the idx-th open fd" did. */
 static int procfs_fd_from(fd_table_t *fds, uint32_t pos)
 {
-	for (int i = (int)pos; i < fds->cap; i++)
+	int cap = fd_table_cap(fds);
+	for (int i = (int)pos; i < cap; i++)
 		if (fd_is_open(fds, i)) return i;
 	return -1;
 }
@@ -2960,7 +3125,7 @@ static void procfs_num_dirent(vfs_dirent_t *out, int v, uint32_t idx, uint32_t m
 	do { rev[ri++] = (char)('0' + v % 10); v /= 10; } while (v);
 	while (ri) out->name[ti++] = rev[--ri];
 	out->name[ti] = '\0';
-	out->ino      = proc_ino_next;
+	out->ino      = 0;
 	out->mode     = mode;
 	out->next_off = idx + 1;
 }
@@ -2978,17 +3143,13 @@ static int procfs_fddir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	return i >= 0 ? 0 : -1;
 }
 
-static vfs_iops_t procfs_fddir_iops = {
-	.lookup  = procfs_fddir_lookup,
-	.readdir = procfs_fddir_readdir,
-};
+INO_DIR_IOPS(procfs_fddir_iops, procfs_fddir_lookup, procfs_fddir_readdir);
 
 static vfs_inode_t *procfs_fddir_inode(int pid)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFDIR | 0500;   /* Linux: the task's own (root's when not dumpable) */
 	in->nlink    = 2;
 	in->refcount = 1;
@@ -3026,12 +3187,17 @@ static int procfs_fds_visible(int pid)
 /* the inode's owner, as Linux task_dump_owner: the task's euid/egid, but root
  * for all except the world-readable directories (itself, task/, fdinfo/) of a
  * task that is not dumpable (1). Set in->mode first. */
+static void procfs_owned_by(vfs_inode_t *in, process_t *t)
+{
+	in->uid = t->euid; in->gid = t->egid;
+	if (in->mode != (S_IFDIR | 0555) && task_dumpable(t) != 1) { in->uid = 0; in->gid = 0; }
+}
+
 static void procfs_owner(vfs_inode_t *in, int pid)
 {
 	process_t *t = pid ? proc_get((pid_t)pid) : task_current();
 	if (!t) return;
-	in->uid = t->euid; in->gid = t->egid;
-	if (in->mode != (S_IFDIR | 0555) && task_dumpable(t) != 1) { in->uid = 0; in->gid = 0; }
+	procfs_owned_by(in, t);
 	if (pid) proc_put(t);
 }
 
@@ -3110,7 +3276,6 @@ static vfs_inode_t *procfs_fdinfo_inode(int pid, int fd_n)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFREG | 0444;   /* as Linux: fdinfo/ is the gate */
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -3151,10 +3316,7 @@ static int procfs_fdinfodir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t
 	return i >= 0 ? 0 : -1;
 }
 
-static vfs_iops_t procfs_fdinfodir_iops = {
-	.lookup  = procfs_fdinfodir_lookup,
-	.readdir = procfs_fdinfodir_readdir,
-};
+INO_DIR_IOPS(procfs_fdinfodir_iops, procfs_fdinfodir_lookup, procfs_fdinfodir_readdir);
 
 /* fdinfo/ is 0555 on Linux, its gate a permission check: who may not trace
  * the task opens it EACCES (proc_fdinfo_permission) */
@@ -3224,12 +3386,33 @@ static int procfs_pidlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	return 0;
 }
 
-/* exe leads to the image's open file itself (Linux proc_exe_link). cwd and root
- * go by their text. */
+/* The directory task pid (0: the caller) is in. Another's leads there only from below
+ * the caller's root: a chrooted task gets out through nobody's (test_dirfd). */
+static vfs_file_t *procfs_cwd_file(int pid)
+{
+	process_t *me = task_current(), *p = pid ? proc_get((pid_t)pid) : me;
+	fs_struct_t *fs = p ? fs_of_task((struct process *)p) : NULL;
+	if (pid && p) proc_put(p);
+	fs_path_t *cwd = fs_cwd_get(fs);
+	vfs_file_t *f = cwd->dir;
+	if (f && fs != me->fs) {
+		PATHBUF(at);
+		vfs_dentry_t *top;
+		if (!at || vfs_file_dirpath(f, NULL, at, &top) || top) f = VFS_LINK_NOWHERE;
+	}
+	if (f != VFS_LINK_NOWHERE) vfs_file_hold(f);
+	fs_path_put(cwd);
+	fs_put(fs);
+	return f;
+}
+
+/* exe leads to the image's open file itself (Linux proc_exe_link), cwd to the
+ * directory; root goes by its text. */
 static vfs_file_t *procfs_pidlink_file(vfs_inode_t *in)
 {
 	procfs_pidlink_priv_t *pr = in->priv;
-	if (!pr || pr->kind != PIDLINK_EXE || !procfs_fds_visible(pr->pid)) return NULL;
+	if (!pr || pr->kind == PIDLINK_ROOT || !procfs_fds_visible(pr->pid)) return NULL;
+	if (pr->kind == PIDLINK_CWD) return procfs_cwd_file(pr->pid);
 	vm_space_t *vm = proc_get_vm((pid_t)(pr->pid ? pr->pid : (int)task_current()->pid));
 	if (!vm) return NULL;
 	vfs_file_t *f = vm->exe_file;   /* as long as vm is: only exec sets it, before vm is anyone's */
@@ -3247,7 +3430,6 @@ static vfs_inode_t *procfs_pidlink_inode(int pid, int kind)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFLNK | 0777;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -3268,65 +3450,95 @@ static const char *ns_kinds[] = { "uts", "ipc", "time", "mnt", "pid", "user", "n
                                   "time_for_children" };
 #define NS_KINDS_N ((int)(sizeof(ns_kinds) / sizeof(ns_kinds[0])))
 
-typedef struct { int pid; int kind; } procfs_nslink_priv_t;
+/* ns: the namespace itself, held while the inode is there, so that a bind mount of the
+ * file keeps it after its last task has gone (ip-netns(8), namespaces(7)). NULL for a
+ * mount namespace: bound on a mount of its own it would keep itself for ever. */
+typedef struct { int pid; int kind; void *ns; } procfs_nslink_priv_t;
 static int procfs_ns_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg);   /* nsfs ioctls, below */
 
-/* Identity of pid's namespace of this kind (pid 0 = caller); 0 if gone. */
-static unsigned long nslink_inum(int pid, int kind, const char **prefix_out)
+/* another hold on a namespace the caller has one on */
+static void *ns_hold(int kind, void *ns)
 {
-	procfs_nslink_priv_t tmp = { pid, kind };
-	procfs_nslink_priv_t *pp = &tmp;
-
-	/* Pin the target's ns of this kind, snapshot its inum, then drop the pin —
-	 * so a concurrent exit can never free the ns out from under the read. */
-	const char *prefix;
-	unsigned long inum;
-	if (pp->pid == 0) {
-		process_t *p = task_current();
-		switch (pp->kind) {
-		case NS_IPC:    prefix = "ipc:[";    inum = (p->ipc_ns ? p->ipc_ns : &init_ipc_ns)->inum; break;
-		case NS_TIME:   prefix = "time:[";   inum = (p->time_ns ? p->time_ns : &init_time_ns)->inum; break;
-		case NS_MNT:    prefix = "mnt:[";    inum = (p->mnt_ns ? p->mnt_ns : &init_mnt_ns)->inum; break;
-		case NS_PID:    prefix = "pid:[";    inum = (p->pid_ns ? p->pid_ns : &init_pid_ns)->inum; break;
-		case NS_USER:   prefix = "user:[";   inum = (p->user_ns ? p->user_ns : &init_user_ns)->inum; break;
-		case NS_NET:    prefix = "net:[";    inum = (p->net_ns ? p->net_ns : &init_net_ns)->inum; break;
-		case NS_CGROUP: prefix = "cgroup:["; inum = cgroup_ns_inum(p->cgroup_ns); break;
-		case NS_TIME_CHILDREN:
-			prefix = "time:[";
-			inum = (p->time_ns_new ? p->time_ns_new : p->time_ns ? p->time_ns : &init_time_ns)->inum;
-			break;
-		default:        prefix = "uts:[";    inum = (p->uts_ns ? p->uts_ns : &init_uts_ns)->inum; break;
-		}
-	} else {
-		void *ns = proc_get_ns((pid_t)pp->pid, pp->kind);
-		if (!ns) return 0;
-		switch (pp->kind) {
-		case NS_IPC:    prefix = "ipc:[";    inum = ((ipc_namespace_t *)ns)->inum;  ipc_ns_put(ns);  break;
-		case NS_TIME:
-		case NS_TIME_CHILDREN:
-		                prefix = "time:[";   inum = ((time_namespace_t *)ns)->inum; time_ns_put(ns); break;
-		case NS_MNT:    prefix = "mnt:[";    inum = ((mnt_namespace_t *)ns)->inum;  mnt_ns_put(ns);  break;
-		case NS_PID:    prefix = "pid:[";    inum = ((pid_namespace_t *)ns)->inum;  pid_ns_put(ns);  break;
-		case NS_USER:   prefix = "user:[";   inum = ((user_namespace_t *)ns)->inum; user_ns_put(ns); break;
-		case NS_NET:    prefix = "net:[";    inum = ((net_namespace_t *)ns)->inum;  net_ns_put(ns);  break;
-		case NS_CGROUP: prefix = "cgroup:["; inum = cgroup_ns_inum(ns);             cgroup_ns_put(ns); break;
-		default:        prefix = "uts:[";    inum = ((uts_namespace_t *)ns)->inum;  uts_ns_put(ns);  break;
-		}
+	switch (kind) {
+	case NS_IPC:    return ipc_ns_get(ns);
+	case NS_TIME:
+	case NS_TIME_CHILDREN: return time_ns_get(ns);
+	case NS_MNT:    return mnt_ns_get(ns);
+	case NS_PID:    return pid_ns_get(ns);
+	case NS_USER:   return user_ns_get(ns);
+	case NS_NET:    return net_ns_get(ns);
+	case NS_CGROUP: return cgroup_ns_get(ns);
+	default:        return uts_ns_get(ns);
 	}
-	if (prefix_out) *prefix_out = prefix;
-	return inum;
+}
+
+static void ns_drop(int kind, void *ns)
+{
+	switch (kind) {
+	case NS_IPC:    ipc_ns_put(ns);  break;
+	case NS_TIME:
+	case NS_TIME_CHILDREN: time_ns_put(ns); break;
+	case NS_MNT:    mnt_ns_put(ns);  break;
+	case NS_PID:    pid_ns_put(ns);  break;
+	case NS_USER:   user_ns_put(ns); break;
+	case NS_NET:    net_ns_put(ns);  break;
+	case NS_CGROUP: cgroup_ns_put(ns); break;
+	default:        uts_ns_put(ns);  break;
+	}
+}
+
+/* pid's namespace of this kind (pid 0 = caller), held; NULL if gone */
+static void *ns_of(int pid, int kind)
+{
+	static const uint8_t which[] = {
+		[NS_UTS] = PROC_NS_UTS, [NS_IPC] = PROC_NS_IPC, [NS_TIME] = PROC_NS_TIME,
+		[NS_MNT] = PROC_NS_MNT, [NS_PID] = PROC_NS_PID, [NS_USER] = PROC_NS_USER,
+		[NS_NET] = PROC_NS_NET, [NS_CGROUP] = PROC_NS_CGROUP,
+		[NS_TIME_CHILDREN] = PROC_NS_TIME_CHILDREN };
+	return proc_get_ns(pid ? (pid_t)pid : task_current()->pid, which[kind]);
+}
+
+static unsigned long ns_inum(int kind, void *ns)
+{
+	switch (kind) {
+	case NS_IPC:    return ((ipc_namespace_t *)ns)->inum;
+	case NS_TIME:
+	case NS_TIME_CHILDREN: return ((time_namespace_t *)ns)->inum;
+	case NS_MNT:    return ((mnt_namespace_t *)ns)->inum;
+	case NS_PID:    return ((pid_namespace_t *)ns)->inum;
+	case NS_USER:   return ((user_namespace_t *)ns)->inum;
+	case NS_NET:    return ((net_namespace_t *)ns)->inum;
+	case NS_CGROUP: return cgroup_ns_inum(ns);
+	default:        return ((uts_namespace_t *)ns)->inum;
+	}
+}
+
+/* the namespace behind the file, with a hold for the caller; NULL if gone */
+static void *nslink_take(const procfs_nslink_priv_t *pp)
+{
+	if (!pp) return NULL;
+	return pp->ns ? ns_hold(pp->kind, pp->ns) : ns_of(pp->pid, pp->kind);
+}
+
+static void procfs_nslink_release(vfs_inode_t *in)
+{
+	procfs_nslink_priv_t *pp = in->priv;
+	if (pp && pp->ns) ns_drop(pp->kind, pp->ns);
+	if (pp) pp->ns = NULL;
 }
 
 static int procfs_nslink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 {
 	procfs_nslink_priv_t *pp = in->priv;
 	if (!pp) return -1;
-	const char *prefix = "";
-	unsigned long inum = nslink_inum(pp->pid, pp->kind, &prefix);
-	if (!*prefix) return -ENOENT;
+	void *ns = nslink_take(pp);
+	if (!ns) return -ENOENT;
+	unsigned long inum = ns_inum(pp->kind, ns);
+	ns_drop(pp->kind, ns);
 
 	char tmp[40]; int i = 0;
-	for (const char *s = prefix; *s; s++) tmp[i++] = *s;
+	for (const char *s = pp->kind == NS_TIME_CHILDREN ? "time" : ns_kinds[pp->kind]; *s; s++) tmp[i++] = *s;
+	tmp[i++] = ':'; tmp[i++] = '[';
 	char rev[20]; int r = 0;
 	if (inum == 0) rev[r++] = '0';
 	while (inum) { rev[r++] = '0' + (int)(inum % 10); inum /= 10; }
@@ -3338,7 +3550,7 @@ static int procfs_nslink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	return 0;
 }
 
-static vfs_iops_t procfs_nslink_iops = { .readlink = procfs_nslink_readlink };
+static vfs_iops_t procfs_nslink_iops = { .readlink = procfs_nslink_readlink, .release = procfs_nslink_release };
 
 /*
  * Opening the ns link captures the target's namespace and pins it for the
@@ -3349,12 +3561,7 @@ static vfs_iops_t procfs_nslink_iops = { .readlink = procfs_nslink_readlink };
 static int procfs_utsns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? uts_ns_get(task_current()->uts_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_UTS);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_utsns_close(vfs_file_t *f)
@@ -3373,12 +3580,7 @@ static vfs_fops_t procfs_utsns_fops = {
 static int procfs_ipcns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? ipc_ns_get(task_current()->ipc_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_IPC);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_ipcns_close(vfs_file_t *f)
@@ -3397,14 +3599,7 @@ static vfs_fops_t procfs_ipcns_fops = {
 static int procfs_timens_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	int children = pp && pp->kind == NS_TIME_CHILDREN;
-	process_t *me = task_current();
-	f->priv = pid == 0 ? time_ns_get(children && me->time_ns_new ? me->time_ns_new : me->time_ns)
-	                   : proc_get_ns((pid_t)pid, children ? PROC_NS_TIME_CHILDREN : PROC_NS_TIME);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_timens_close(vfs_file_t *f)
@@ -3423,12 +3618,7 @@ static vfs_fops_t procfs_timens_fops = {
 static int procfs_mntns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? mnt_ns_get(task_current()->mnt_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_MNT);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 /* The nsfs ioctls on a /proc/<pid>/ns/<kind> file, as Linux's nsfs:
@@ -3475,12 +3665,7 @@ static vfs_fops_t procfs_mntns_fops = {
 static int procfs_pidns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? pid_ns_get(task_current()->pid_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_PID);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_pidns_close(vfs_file_t *f)
@@ -3499,12 +3684,7 @@ static vfs_fops_t procfs_pidns_fops = {
 static int procfs_userns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? user_ns_get(task_current()->user_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_USER);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_userns_close(vfs_file_t *f)
@@ -3523,12 +3703,7 @@ static vfs_fops_t procfs_userns_fops = {
 static int procfs_netns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? net_ns_get(task_current()->net_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_NET);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_netns_close(vfs_file_t *f)
@@ -3547,12 +3722,7 @@ static vfs_fops_t procfs_netns_fops = {
 static int procfs_cgroupns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	procfs_nslink_priv_t *pp = in->priv;
-	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? cgroup_ns_get(task_current()->cgroup_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_CGROUP);
-	if (!f->priv) return -ENOENT;
-	return 0;
+	return (f->priv = nslink_take(in->priv)) ? 0 : -ENOENT;
 }
 
 static int procfs_cgroupns_close(vfs_file_t *f)
@@ -3625,8 +3795,8 @@ static vfs_inode_t *procfs_nslink_inode(int pid, int kind)
 	/* Like Linux nsfs: the inode number is the namespace's identity, so
 	 * stat() on /proc/A/ns/mnt and /proc/B/ns/mnt agree when A and B share
 	 * it (gdb's linux_ns_same relies on this). */
-	unsigned long nsid = nslink_inum(pid, kind, NULL);
-	in->ino      = nsid ? nsid : proc_ino_alloc();
+	void *ns = ns_of(pid, kind);
+	in->ino      = ns ? ns_inum(kind, ns) : 0;
 	in->mode     = S_IFLNK | 0777;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -3640,8 +3810,9 @@ static vfs_inode_t *procfs_nslink_inode(int pid, int kind)
 	               (kind == NS_NET)  ? &procfs_netns_fops  :
 	               (kind == NS_CGROUP) ? &procfs_cgroupns_fops : &procfs_utsns_fops;
 	procfs_nslink_priv_t *pp = kmalloc(sizeof(*pp));
+	if (ns && (!pp || kind == NS_MNT)) { ns_drop(kind, ns); ns = NULL; }
 	if (!pp) { kfree(in); return NULL; }
-	pp->pid = pid; pp->kind = kind;
+	pp->pid = pid; pp->kind = kind; pp->ns = ns;
 	in->priv = pp;
 	return in;
 }
@@ -3658,28 +3829,23 @@ static vfs_inode_t *procfs_nsdir_lookup(vfs_inode_t *dir, const char *name)
 static int procfs_nsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	if (idx >= (uint32_t)NS_KINDS_N) return -1;
-	procfs_fddir_priv_t *pp = dir->priv;
-	int pid = pp ? pp->pid : 0;
+	(void)dir;
 	const char *n = ns_kinds[idx];
 	int nlen = 0; while (n[nlen]) nlen++;
-	out->ino      = 0x8000 + (uint64_t)pid * 100 + 80 + idx;
+	out->ino      = 0;
 	out->mode     = S_IFLNK | 0777;
 	out->next_off = idx + 1;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
 	return 0;
 }
 
-static vfs_iops_t procfs_nsdir_iops = {
-	.lookup  = procfs_nsdir_lookup,
-	.readdir = procfs_nsdir_readdir,
-};
+INO_DIR_IOPS(procfs_nsdir_iops, procfs_nsdir_lookup, procfs_nsdir_readdir);
 
 static vfs_inode_t *procfs_nsdir_inode(int pid)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFDIR | 0555;
 	in->nlink    = 2;
 	in->refcount = 1;
@@ -3803,7 +3969,6 @@ static vfs_inode_t *procfs_timens_off_inode(int pid)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFREG | 0644;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -3940,7 +4105,6 @@ static vfs_inode_t *procfs_uidmap_inode(int pid, int is_gid)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFREG | 0644;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -3973,19 +4137,23 @@ static int procfs_cgroup_fill(void *arg, char *buf, size_t sz)
 
 static ssize_t procfs_cgroup_read(vfs_file_t *f, void *buf, size_t len)
 {
-	procfs_snap_t *sn = procfs_snap(f);
-	if (!sn) return -ENOMEM;
+	procfs_snap_t *sn = f->priv;
 	return textsnap_read(&sn->text, f, buf, len, procfs_cgroup_fill, f->inode->priv, PROCFS_MAX_ORDER);
 }
 
-static vfs_fops_t procfs_cgroup_fops = { .read = procfs_cgroup_read, .close = procfs_file_close };
+static int procfs_cgroup_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	(void)in; (void)flags;
+	return procfs_snap_make(f);
+}
+
+static vfs_fops_t procfs_cgroup_fops = { .open = procfs_cgroup_open, .read = procfs_cgroup_read, .close = procfs_file_close };
 
 static vfs_inode_t *procfs_cgroup_inode(int pid)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFREG | 0444;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -4071,17 +4239,14 @@ static int procfs_asessdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 	if (idx >= (uint32_t)ASESS_FILES_N) return -1;
 	const char *n = asess_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;
-	out->ino      = proc_ino_alloc();
+	out->ino      = 0;
 	out->mode     = S_IFREG | 0444;
 	out->next_off = idx + 1;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
 	return 0;
 }
 
-static vfs_iops_t procfs_asessdir_iops = {
-	.lookup  = procfs_asessdir_lookup,
-	.readdir = procfs_asessdir_readdir,
-};
+INO_DIR_IOPS(procfs_asessdir_iops, procfs_asessdir_lookup, procfs_asessdir_readdir);
 
 static vfs_inode_t *procfs_asessdir_inode(uint64_t id)
 {
@@ -4090,7 +4255,6 @@ static vfs_inode_t *procfs_asessdir_inode(uint64_t id)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = proc_ino_alloc();
 	in->mode     = S_IFDIR | 0555;
 	in->nlink    = 2;
 	in->refcount = 1;
@@ -4122,16 +4286,13 @@ static int procfs_asessroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t
 	do { rev[r++] = (char)('0' + id % 10); id /= 10; } while (id);
 	while (r) out->name[n++] = rev[--r];
 	out->name[n] = '\0';
-	out->ino      = proc_ino_alloc();
+	out->ino      = 0;
 	out->mode     = S_IFDIR | 0555;
 	out->next_off = idx + 1;
 	return 0;
 }
 
-static vfs_iops_t procfs_asessroot_iops = {
-	.lookup  = procfs_asessroot_lookup,
-	.readdir = procfs_asessroot_readdir,
-};
+INO_DIR_IOPS(procfs_asessroot_iops, procfs_asessroot_lookup, procfs_asessroot_readdir);
 
 static vfs_inode_t *procfs_asessroot_inode(void)
 {
@@ -4152,24 +4313,24 @@ static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread);
 static vfs_inode_t *procfs_piddir_lookup(vfs_inode_t *dir, const char *name)
 {
 	procfs_piddir_priv_t *pp = dir->priv;
-	if (!pp) return NULL;
+	process_t *t = NULL;
+	if (!procfs_dir_task(dir, &t) || !t) return NULL;
 	vfs_inode_t *in = procfs_piddir_entry(pp->pid, name, pp->thread);
-	if (!in || strcmp(name, "asess") == 0) return in;
+	if (!in || strcmp(name, "asess") == 0) { proc_put(t); return in; }
 	if (strcmp(name, "syscall") == 0 || strcmp(name, "io") == 0 || strcmp(name, "auxv") == 0 || strcmp(name, "stack") == 0)
 		in->mode = S_IFREG | 0400;
-	procfs_owner(in, pp->pid);
+	procfs_owned_by(in, t);
 	/* a task's own fds stay open to it, dumpable or not (Linux
 	 * proc_fd_permission: its own thread group). The inode is made for this
 	 * walk, so it can carry the walker as its owner. */
 	if (strcmp(name, "fd") == 0) {
 		process_t *me = task_current();
-		process_t *t = pp->pid ? proc_get((pid_t)pp->pid) : NULL;
-		if (!pp->pid || (t && t->tgid == me->tgid)) {
+		if (t->tgid == me->tgid) {
 			in->uid = task_fsuid((struct process *)me);
 			in->gid = task_fsgid((struct process *)me);
 		}
-		if (t) proc_put(t);
 	}
+	proc_put(t);
 	return in;
 }
 
@@ -4229,38 +4390,37 @@ static int procfs_piddir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 	procfs_piddir_priv_t *pp = dir->priv;
 	/* the last entry is task/, which a thread's own dir does not have */
 	if (idx >= (uint32_t)(PID_FILES_N + 4 + PID_LINKS_N) - (pp && pp->thread ? 1 : 0)) return -1;
-	int pid = pp ? pp->pid : 0;
 	if (idx < PID_FILES_N) {
-		out->ino      = proc_file_ino(pid, pid_files[idx].type);
+		out->ino      = 0;
 		out->mode     = S_IFREG | 0444;
 		out->next_off = idx + 1;
 		const char *n = pid_files[idx].name;
 		int nlen = 0; while (n[nlen]) nlen++;
 		memcpy(out->name, n, nlen); out->name[nlen] = '\0';
 	} else if (idx == PID_FILES_N) {
-		out->ino      = 0x8000 + (uint64_t)pid * 100 + 99;
+		out->ino      = 0;
 		out->mode     = S_IFDIR | 0555;
 		out->next_off = idx + 1;
 		memcpy(out->name, "fd", 3);
 	} else if (idx < (uint32_t)(PID_FILES_N + 1 + PID_LINKS_N)) {
 		const char *n = pid_links[idx - PID_FILES_N - 1];
 		int nlen = 0; while (n[nlen]) nlen++;
-		out->ino      = 0x8000 + (uint64_t)pid * 100 + 90 + (idx - PID_FILES_N - 1);
+		out->ino      = 0;
 		out->mode     = S_IFLNK | 0777;
 		out->next_off = idx + 1;
 		memcpy(out->name, n, nlen); out->name[nlen] = '\0';
 	} else if (idx == (uint32_t)(PID_FILES_N + 1 + PID_LINKS_N)) {
-		out->ino      = 0x8000 + (uint64_t)pid * 100 + 81;
+		out->ino      = 0;
 		out->mode     = S_IFDIR | 0555;
 		out->next_off = idx + 1;
 		memcpy(out->name, "ns", 3);
 	} else if (idx == (uint32_t)(PID_FILES_N + 2 + PID_LINKS_N)) {
-		out->ino      = 0x8000 + (uint64_t)pid * 100 + 82;
+		out->ino      = 0;
 		out->mode     = S_IFREG | 0644;
 		out->next_off = idx + 1;
 		memcpy(out->name, "timens_offsets", 15);
 	} else {
-		out->ino      = 0x8000 + (uint64_t)pid * 100 + 70;
+		out->ino      = 0;
 		out->mode     = S_IFDIR | 0555;
 		out->next_off = idx + 1;
 		memcpy(out->name, "task", 5);
@@ -4281,25 +4441,32 @@ static int procfs_piddir_stat(vfs_inode_t *in, vfs_stat_t *out)
 
 static vfs_iops_t procfs_piddir_iops;
 
-/* A /proc/<pid> directory's pid, else 0: Linux takes such an fd as a pidfd */
-int procfs_dir_pid(const vfs_inode_t *in)
+/* Is in a /proc/<pid> directory, which Linux takes as a pidfd? *t is then its task,
+ * with a reference, or NULL when that has ended: by the number, not the pid alone,
+ * which may be another task's by now. */
+int procfs_dir_task(const vfs_inode_t *in, process_t **t)
 {
-	return in && in->iops == &procfs_piddir_iops && in->priv
-	       ? ((const procfs_piddir_priv_t *)in->priv)->pid : 0;
+	*t = NULL;
+	if (!in || in->iops != &procfs_piddir_iops || !in->priv) return 0;
+	const procfs_piddir_priv_t *pp = in->priv;
+	*t = proc_get((pid_t)pp->pid);
+	if (*t && ino_born((*t)->born, pp->thread) != in->ino) {
+		proc_put(*t);
+		*t = NULL;
+	}
+	return 1;
 }
 
-static vfs_iops_t procfs_piddir_iops = {
-	.lookup  = procfs_piddir_lookup,
-	.readdir = procfs_piddir_readdir,
-	.stat    = procfs_piddir_stat,
-};
+INO_DIR_IOPS(procfs_piddir_iops, procfs_piddir_lookup, procfs_piddir_readdir, .stat = procfs_piddir_stat);
 
-static vfs_inode_t *procfs_piddir_inode(int pid)
+/* /proc/<pid> of t, or as thread its task/<pid>: with the task's number, not the
+ * pid's, which another gets later. The caller holds t. */
+static vfs_inode_t *procfs_piddir_inode(process_t *t, int thread)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino     = 0x8000 + (uint64_t)pid * 100 + 50;
+	in->ino     = ino_born(t->born, thread);
 	in->mode    = S_IFDIR | 0555;
 	in->nlink   = 2;
 	in->refcount= 1;
@@ -4308,10 +4475,10 @@ static vfs_inode_t *procfs_piddir_inode(int pid)
 
 	procfs_piddir_priv_t *pp = kmalloc(sizeof(*pp));
 	if (!pp) { kfree(in); return NULL; }
-	pp->pid  = pid;
-	pp->thread = 0;
+	pp->pid  = (int)t->pid;
+	pp->thread = thread;
 	in->priv = pp;
-	procfs_owner(in, pid);
+	procfs_owned_by(in, t);
 	return in;
 }
 
@@ -4330,15 +4497,9 @@ static vfs_inode_t *procfs_taskdir_lookup(vfs_inode_t *dir, const char *name)
 	 * to be reaped: Chromium stops a thread and polls for task/<tid> to vanish */
 	int ok = (t->tgid == (pid_t)pp->pid) && t->state != PROC_DEAD &&
 	         (t->state != PROC_ZOMBIE || t->pid == t->tgid);
+	/* another number than /proc/<tid>'s: the leader's task/<tid> has its pid */
+	vfs_inode_t *in = ok ? procfs_piddir_inode(t, 1) : NULL;
 	proc_put(t);
-	if (!ok) return NULL;
-	vfs_inode_t *in = procfs_piddir_inode(tid);
-	/* distinct ino from /proc/<tid>: the leader's task/<tid> shares pid==tid and
-	 * would otherwise alias the top-level pid dir. */
-	if (in) {
-		in->ino = proc_ino_alloc();
-		((procfs_piddir_priv_t *)in->priv)->thread = 1;
-	}
 	return in;
 }
 /* Enumerate the tgid's live threads. Each readdir(idx) returns the idx-th
@@ -4354,7 +4515,7 @@ static int procfs_taskdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		if (seen == idx) {
 			uint64_t tid = (uint64_t)p->pid;
-			out->ino = 0x8000 + tid * 100 + 70;
+			out->ino = ino_born(p->born, 1);
 			out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 			int nl = 0; char rev[20]; uint64_t v = tid;
 			if (v == 0) rev[nl++] = '0';
@@ -4384,17 +4545,12 @@ static int procfs_taskdir_stat(vfs_inode_t *in, vfs_stat_t *out)
 	out->ino = in->ino; out->mode = in->mode; out->nlink = 2 + (n ? n : 1); out->size = 0;
 	return 0;
 }
-static vfs_iops_t procfs_taskdir_iops = {
-	.lookup  = procfs_taskdir_lookup,
-	.readdir = procfs_taskdir_readdir,
-	.stat    = procfs_taskdir_stat,
-};
+INO_DIR_IOPS(procfs_taskdir_iops, procfs_taskdir_lookup, procfs_taskdir_readdir, .stat = procfs_taskdir_stat);
 static vfs_inode_t *procfs_taskdir_inode(int pid)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino     = proc_ino_alloc();
 	in->mode    = S_IFDIR | 0555;
 	in->nlink   = 2;
 	in->refcount= 1;
@@ -4621,8 +4777,8 @@ static int fill_net_arp(char *buf, size_t sz)
 	pb_str(&b, "IP address       HW type     Flags       HW address            Mask     Device\n");
 	arp_neigh_t n;
 	net_namespace_t *ns = current_net_ns();
-	for (int i = 0, r; (r = arp_neigh_get(i, &n)) >= 0; i++) {
-		if (r || n.dev->net_ns != ns) continue;
+	for (int i = 0, r; (r = arp_neigh_get(ns, i, &n)) >= 0; i++) {
+		if (r) continue;
 		char ip[16], mac[18];
 		int k = 0;
 		for (int o = 3; o >= 0; o--) {
@@ -4654,7 +4810,7 @@ static int fill_net_arp(char *buf, size_t sz)
  * to the root the boot started in; a root switched to later links its
  * /etc/resolv.conf here and so follows every lease, renewal and link change.
  * The default route's device comes first, a server is listed once, a device
- * that is down (or a gadget's link, keep_dns) gives none; three at most, as
+ * that is down (or a gadget's link beside a card, keep_dns) gives none; three at most, as
  * resolvers read no more (MAXNS). */
 static int fill_net_pnp(char *buf, size_t sz)
 {
@@ -4674,7 +4830,7 @@ static int fill_net_pnp(char *buf, size_t sz)
 		netdev_t *dev = i < 0 ? first : net_dev(i);
 		if (i >= 0 && !dev) break;
 		if (!dev || (i >= 0 && dev == first)) continue;
-		if (!dev->dns || dev->keep_dns || !netdev_usable(dev)) continue;
+		if (!netdev_dns_counts(dev)) continue;
 		int dup = 0;
 		for (int k = 0; k < ns; k++) dup |= seen[k] == dev->dns;
 		if (dup) continue;
@@ -4790,7 +4946,7 @@ static int procfs_netdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	(void)dir;
 	if (idx >= (uint32_t)NET_FILES_N) return procreg_readdir("net", NULL, idx - (uint32_t)NET_FILES_N, idx + 1, out);
-	out->ino      = proc_file_ino(-1, net_files[idx].type);
+	out->ino      = proc_file_ino(net_files[idx].type);
 	out->mode     = S_IFREG | 0444;
 	out->next_off = idx + 1;
 	const char *n = net_files[idx].name;
@@ -4851,6 +5007,9 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "core_pattern",  PROC_F_SYS_CORE_PATTERN },
 	{ "kptr_restrict",  PROC_F_SYS_KPTR_RESTRICT  },
 	{ "dmesg_restrict", PROC_F_SYS_DMESG_RESTRICT },
+#if IS_ENABLED(CONFIG_MODULE_LOAD)
+	{ "modules_disabled", PROC_F_SYS_MODULES_OFF },
+#endif
 	{ "ranix_deadline", PROC_F_SYS_RANIX_DEADLINE },
 	{ "ranix_netconsole", PROC_F_SYS_RANIX_NETCON },   /* the log as UDP (kernel/net/netconsole.c) */
 	{ "ranix_splash",   PROC_F_SYS_RANIX_SPLASH },   /* the boot screen (kernel/tty/splash.c) */
@@ -4903,6 +5062,10 @@ static procfs_sysfile_t sys_fs_files[] = {
 	{ "suid_dumpable", PROC_F_SYS_SUID_DUMPABLE },
 	{ "lease-break-time", PROC_F_SYS_LEASE_BREAK },
 	{ "nr_open", PROC_F_SYS_NR_OPEN },
+	{ "protected_symlinks",  PROC_F_SYS_PROTECTED_FIRST },
+	{ "protected_hardlinks", PROC_F_SYS_PROTECTED_FIRST + 1 },
+	{ "protected_fifos",     PROC_F_SYS_PROTECTED_FIRST + 2 },
+	{ "protected_regular",   PROC_F_SYS_PROTECTED_FIRST + 3 },
 };
 #define SYS_FS_N ((int)(sizeof(sys_fs_files) / sizeof(sys_fs_files[0])))
 
@@ -4921,6 +5084,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_DOMAINNAME ||
 	           type == PROC_F_SYS_KPTR_RESTRICT ||
 	           type == PROC_F_SYS_DMESG_RESTRICT ||
+	           type == PROC_F_SYS_MODULES_OFF ||
 	           type == PROC_F_SYS_PRINTK ||
 	           type == PROC_F_SYS_PIPE_MAX ||
 	           type == PROC_F_SYS_PIPE_USER_SOFT || type == PROC_F_SYS_PIPE_USER_HARD ||
@@ -4928,7 +5092,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_EPOLL_WATCHES ||
 	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
 	           (type >= PROC_F_SYS_KEYS_FIRST && type < PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N) ||
-	           type == PROC_F_SYS_IP_FORWARD ||
+	           type == PROC_F_SYS_IP_FORWARD || type == PROC_F_SYS_PING_GROUPS ||
 	           type == PROC_F_SYS_PTY_MAX ||
 	           type == PROC_F_SYS_PID_MAX ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
@@ -4941,6 +5105,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_LEAK_SCAN ||
 	           type == PROC_F_SYS_LEASE_BREAK ||
 	           type == PROC_F_SYS_NR_OPEN ||
+	           (type >= PROC_F_SYS_PROTECTED_FIRST && type < PROC_F_SYS_PROTECTED_FIRST + VFS_PROTECTED_N) ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_NETCON ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
@@ -4969,7 +5134,7 @@ static int procfs_syskeysdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_
 {
 	(void)dir;
 	if (idx >= SYS_KEYS_N) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_KEYS_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_SYS_KEYS_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
 	size_t nlen = strlen(sys_keys_names[idx]);
 	memcpy(out->name, sys_keys_names[idx], nlen + 1);
 	return 0;
@@ -5004,7 +5169,7 @@ static int procfs_sysptydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t
 {
 	(void)dir;
 	if (idx >= 2) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_PTY_MAX + (int)idx);
+	out->ino = proc_file_ino(PROC_F_SYS_PTY_MAX + (int)idx);
 	out->mode = S_IFREG | (idx ? 0444 : 0644); out->next_off = idx + 1;
 	size_t nlen = strlen(sys_pty_names[idx]);
 	memcpy(out->name, sys_pty_names[idx], nlen + 1);
@@ -5039,7 +5204,7 @@ static int procfs_sysrandomdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_diren
 {
 	(void)dir;
 	if (idx >= SYS_RANDOM_N) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_RANDOM_FIRST + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_SYS_RANDOM_FIRST + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	size_t nlen = strlen(sys_random_names[idx]);
 	memcpy(out->name, sys_random_names[idx], nlen + 1);
 	return 0;
@@ -5084,7 +5249,7 @@ static int procfs_syskerneldir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_diren
 		return 0;
 	}
 	if (idx > (uint32_t)SYS_KERNEL_N + 2) return -1;
-	out->ino = proc_file_ino(-1, sys_kernel_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(sys_kernel_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_kernel_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -5124,7 +5289,7 @@ static int procfs_sysnetcoredir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dire
 {
 	(void)dir;
 	if (idx >= (uint32_t)SYS_NET_CORE_N) return -1;
-	out->ino = proc_file_ino(-1, sys_net_core_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(sys_net_core_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_net_core_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -5148,9 +5313,12 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
 
 /* /proc/sys/net/ipv4/conf: all, default and one directory per device of the
  * reader's network namespace, as Linux's devinet sysctls. Only what Ranix acts on
- * or what has no effect on Linux either is here: tag (a label) everywhere, and
- * all/forwarding, which is net.ipv4.ip_forward. A value Ranix would only keep and
- * never apply (rp_filter, accept_redirects...) is not offered as if it worked.
+ * or what has no effect on Linux either is here: tag (a label), rp_filter (is a
+ * packet's source behind the device it came in on: ip.c), arp_notify (a gratuitous
+ * ARP request when a device comes up or its address changes) and route_localnet
+ * (127/8 may come and go through it) everywhere, and all/forwarding, which is
+ * net.ipv4.ip_forward. A value Ranix would only keep and never apply
+ * (accept_redirects...) is not offered as if it worked.
  * Read and written in the namespace of the task doing it (LTP clone09: a child in
  * a new namespace sees its own lo/tag, started from that namespace's default).
  *
@@ -5174,8 +5342,7 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
  * where no device reads them there. */
 #define CONF_ALL     (-1)
 #define CONF_DEFAULT (-2)
-#define CONF_TAG     0
-#define CONF_FWD     1
+#define CONF_FWD     IP4_CNF_N   /* below it: IP4_* */
 #define CONF6_ACCEPT_RA 0
 #define CONF6_DISABLE   1
 #define CONF6_FWD       2
@@ -5184,14 +5351,30 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
 typedef struct { int which; int attr; int v6; } procfs_conf_priv_t;   /* which: ifindex, ALL or DEFAULT */
 typedef struct { int which; int v6; } procfs_confdir_priv_t;
 
+static ip4_cnf_t *conf4_set(net_namespace_t *ns, int which)
+{
+	if (which == CONF_ALL) return &ns->ip4_cnf_all;
+	if (which == CONF_DEFAULT) return &ns->ip4_cnf_default;
+	netdev_t *d = net_dev_by_index(ns, which);
+	return d ? &d->ip4_cnf : NULL;
+}
 static int *conf_value(int which, int attr)
 {
 	net_namespace_t *ns = current_net_ns();
 	if (attr == CONF_FWD) return which == CONF_ALL ? &ns->ip_forward : NULL;
-	if (which == CONF_ALL) return &ns->conf_all_tag;
-	if (which == CONF_DEFAULT) return &ns->conf_default_tag;
-	netdev_t *d = net_dev_by_index(ns, which);
-	return d ? &d->conf_tag : NULL;
+	ip4_cnf_t *c = conf4_set(ns, which);
+	return c ? &c->v[attr] : NULL;
+}
+static int procfs_conf4_write(int which, int attr, int x)
+{
+	net_namespace_t *ns = current_net_ns();
+	ip4_cnf_t *c = conf4_set(ns, which);
+	if (!c) return -ENODEV;
+	c->v[attr] = x;
+	__atomic_fetch_or(&c->own, 1u << attr, __ATOMIC_RELAXED);
+	if (which == CONF_DEFAULT)
+		for_each_netdev(d, ns) if (!(d->ip4_cnf.own >> attr & 1) && !d->ip) d->ip4_cnf.v[attr] = x;
+	return 0;
 }
 static ip6_cnf_t *conf6_set(net_namespace_t *ns, int which)
 {
@@ -5286,10 +5469,13 @@ static ssize_t procfs_conf_write(vfs_file_t *f, const void *buf, size_t len)
 		int r = procfs_conf6_write(pv->which, pv->attr, x);
 		return r ? r : (ssize_t)len;
 	}
-	if (pv->attr == CONF_FWD && x != 0 && x != 1) x = 1;   /* Linux takes any true as 1 */
+	if (pv->attr != CONF_FWD) {
+		int r = procfs_conf4_write(pv->which, pv->attr, (int)x);
+		return r ? r : (ssize_t)len;
+	}
 	int *v = conf_value(pv->which, pv->attr);
 	if (!v) return -ENODEV;
-	*v = (int)x;
+	*v = x != 0;   /* Linux takes any true as 1 */
 	return (ssize_t)len;
 }
 static int procfs_conf_stat(vfs_inode_t *in, vfs_stat_t *out)
@@ -5324,11 +5510,14 @@ static vfs_inode_t *procfs_conf_file(int which, int attr, int v6)
 	return in;
 }
 
-static const char *const conf_attr_names[2] = { "tag", "forwarding" };
+static const char *const conf_attr_names[IP4_CNF_N + 1] = {
+	[IP4_TAG] = "tag", [IP4_RP_FILTER] = "rp_filter", [IP4_ARP_NOTIFY] = "arp_notify",
+	[IP4_ROUTE_LOCALNET] = "route_localnet", [CONF_FWD] = "forwarding",   /* last: all's only */
+};
 static const char *const conf6_attr_names[5] = {
 	"accept_ra", "disable_ipv6", "forwarding", "hop_limit", "use_tempaddr",
 };
-static int conf_nattrs(int which, int v6) { return v6 ? 5 : which == CONF_ALL ? 2 : 1; }
+static int conf_nattrs(int which, int v6) { return v6 ? 5 : which == CONF_ALL ? IP4_CNF_N + 1 : IP4_CNF_N; }
 static const char *conf_attr_name(int v6, int i) { return v6 ? conf6_attr_names[i] : conf_attr_names[i]; }
 
 static vfs_inode_t *procfs_confdev_lookup(vfs_inode_t *dir, const char *name)
@@ -5368,12 +5557,8 @@ static vfs_inode_t *procfs_confdir_lookup_fam(const char *name, int v6)
 {
 	if (strcmp(name, "all") == 0) return procfs_confdev_dir(CONF_ALL, v6);
 	if (strcmp(name, "default") == 0) return procfs_confdev_dir(CONF_DEFAULT, v6);
-	net_namespace_t *ns = current_net_ns();
-	for (int i = 0; ; i++) {
-		netdev_t *d = net_dev_in(ns, i);
-		if (!d) return NULL;
-		if (strcmp(d->name, name) == 0) return procfs_confdev_dir(net_ifindex(d), v6);
-	}
+	netdev_t *d = net_dev_by_name(current_net_ns(), name);
+	return d ? procfs_confdev_dir(net_ifindex(d), v6) : NULL;
 }
 static int procfs_confdir_readdir_fam(uint32_t idx, vfs_dirent_t *out, int v6)
 {
@@ -5457,11 +5642,12 @@ static vfs_inode_t *procfs_sysnetipv6dir_inode(void)
 	return &d;
 }
 
-/* /proc/sys/net/ipv4: ip_forward */
+/* /proc/sys/net/ipv4: ip_forward, conf and ping_group_range */
 static vfs_inode_t *procfs_sysnetipv4dir_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "conf") == 0) return procfs_confdir_inode();
+	if (strcmp(name, "ping_group_range") == 0) return procfs_sysfile_inode(PROC_F_SYS_PING_GROUPS);
 	return strcmp(name, "ip_forward") == 0 ? procfs_sysfile_inode(PROC_F_SYS_IP_FORWARD) : NULL;
 }
 static int procfs_sysnetipv4dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -5472,8 +5658,13 @@ static int procfs_sysnetipv4dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dire
 		memcpy(out->name, "conf", 5);
 		return 0;
 	}
+	if (idx == 2) {
+		out->ino = proc_file_ino(PROC_F_SYS_PING_GROUPS); out->mode = S_IFREG | 0644; out->next_off = 3;
+		memcpy(out->name, "ping_group_range", 17);
+		return 0;
+	}
 	if (idx != 0) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_IP_FORWARD); out->mode = S_IFREG | 0644; out->next_off = 1;
+	out->ino = proc_file_ino(PROC_F_SYS_IP_FORWARD); out->mode = S_IFREG | 0644; out->next_off = 1;
 	memcpy(out->name, "ip_forward", 11);
 	return 0;
 }
@@ -5506,7 +5697,7 @@ static int procfs_sysnetdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t
 {
 	(void)dir;
 	static const char *const names[] = { "core", "ipv4", "ipv6", NULL };
-	static const uint64_t inos[3] = { 0xa210, 0xa220, 0xa250 };
+	static const uint64_t inos[3] = { 0xa200, 0xa220, 0xa250 };
 	if (idx > 2) return procreg_readdir("sys/net", names, idx - 3, idx + 1, out);
 	out->ino = inos[idx]; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	memcpy(out->name, names[idx], 5);
@@ -5542,7 +5733,7 @@ static int procfs_sysinotifydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dire
 {
 	(void)dir;
 	if (idx >= 3) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_INOTIFY_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_SYS_INOTIFY_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
 	const char *n = sys_inotify_names[idx];
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -5574,7 +5765,7 @@ static int procfs_sysepolldir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent
 {
 	(void)dir;
 	if (idx) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_EPOLL_WATCHES); out->mode = S_IFREG | 0644; out->next_off = 1;
+	out->ino = proc_file_ino(PROC_F_SYS_EPOLL_WATCHES); out->mode = S_IFREG | 0644; out->next_off = 1;
 	memcpy(out->name, "max_user_watches", 17);
 	return 0;
 }
@@ -5600,7 +5791,7 @@ static int procfs_sysmqdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 {
 	(void)dir;
 	if (idx >= 5) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYS_MQ_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_SYS_MQ_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
 	const char *n = mq_sysctl[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -5622,6 +5813,19 @@ static vfs_inode_t *procfs_sysmqdir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/fs/binfmt_misc: empty, that filesystem's mount point */
+static vfs_inode_t *procfs_emptydir_lookup(vfs_inode_t *dir, const char *name) { (void)dir; (void)name; return NULL; }
+static int procfs_emptydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out) { (void)dir; (void)idx; (void)out; return -1; }
+static vfs_iops_t procfs_emptydir_iops = {
+	.lookup  = procfs_emptydir_lookup,
+	.readdir = procfs_emptydir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t procfs_binfmtdir = {
+	.ino = 0xa340, .mode = S_IFDIR | 0555, .nlink = 2, .refcount = 1, .iops = &procfs_emptydir_iops,
+	.fops = &procfs_dir_fops, .cached = 1, .static_inode = 1,
+};
+
 /* /proc/sys/fs */
 static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -5632,6 +5836,7 @@ static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "inotify") == 0) return procfs_sysinotifydir_inode();
 	if (strcmp(name, "mqueue") == 0) return procfs_sysmqdir_inode();
 	if (strcmp(name, "epoll") == 0) return &procfs_sysepolldir;
+	if (IS_ENABLED(CONFIG_BINFMT_MISC) && strcmp(name, "binfmt_misc") == 0) return &procfs_binfmtdir;
 	return NULL;
 }
 static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -5652,8 +5857,13 @@ static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 		memcpy(out->name, "epoll", 6);
 		return 0;
 	}
+	if (IS_ENABLED(CONFIG_BINFMT_MISC) && idx == (uint32_t)SYS_FS_N + 3) {
+		out->ino = procfs_binfmtdir.ino; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		memcpy(out->name, "binfmt_misc", 12);
+		return 0;
+	}
 	if (idx > (uint32_t)SYS_FS_N + 2) return -1;
-	out->ino = proc_file_ino(-1, sys_fs_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(sys_fs_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_fs_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -5688,7 +5898,7 @@ static int procfs_sysvmdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 {
 	(void)dir;
 	if (idx >= (uint32_t)SYS_VM_N) return -1;
-	out->ino = proc_file_ino(-1, sys_vm_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(sys_vm_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_vm_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -5724,7 +5934,7 @@ static int procfs_sysvipcdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_
 {
 	(void)dir;
 	if (idx >= 3) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_SYSVIPC_SHM + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_SYSVIPC_SHM + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	memcpy(out->name, sysvipc_names[idx], 4);
 	return 0;
 }
@@ -5758,7 +5968,7 @@ static int procfs_ttydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	(void)dir;
 	if (idx >= 2) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_TTY_DRIVERS + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_TTY_DRIVERS + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	memcpy(out->name, procfs_tty_names[idx], strlen(procfs_tty_names[idx]) + 1);
 	return 0;
 }
@@ -5792,7 +6002,7 @@ static int procfs_inputdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 {
 	(void)dir;
 	if (idx >= 2) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_INPUT_DEVICES + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_INPUT_DEVICES + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	memcpy(out->name, procfs_input_names[idx], strlen(procfs_input_names[idx]) + 1);
 	return 0;
 }
@@ -5842,7 +6052,7 @@ static int procfs_pressuredir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent
 {
 	(void)dir;
 	if (idx >= 3) return -1;
-	out->ino = proc_file_ino(-1, PROC_F_PRESSURE + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = proc_file_ino(PROC_F_PRESSURE + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	size_t l = strlen(pressure_names[idx]);
 	memcpy(out->name, pressure_names[idx], l + 1);
 	return 0;
@@ -5878,7 +6088,8 @@ static int procfs_sysdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 	(void)dir;
 	static const char *subdirs[] = { "kernel", "net", "fs", "vm" };
 	if (idx >= 4) return -1;
-	out->ino = 0xa000 + idx; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	static const uint16_t inos[] = { 0xa100, 0xa210, 0xa300, 0xa400 };   /* as the directories themselves say */
+	out->ino = inos[idx]; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	const char *n = subdirs[idx];
 	int nlen = 0; while (n[nlen]) nlen++;
 	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
@@ -6044,9 +6255,9 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 	if (vnr > 0) {
 		process_t *tp = proc_get_user((pid_t)vnr);
 		if (!tp) return NULL;
-		int pid = (int)tp->pid;
+		vfs_inode_t *in = procfs_piddir_inode(tp, 0);
 		proc_put(tp);
-		return procfs_piddir_inode(pid);
+		return in;
 	}
 
 	return procreg_lookup("", name);
@@ -6082,7 +6293,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	if (idx >= ROOT_MORE) return procfs_root_more(idx - ROOT_MORE, out);
 	/* static files first */
 	if (idx < ROOT_FILES_N) {
-		out->ino      = proc_file_ino(-1, root_files[idx].type);
+		out->ino      = proc_file_ino(root_files[idx].type);
 		out->mode     = S_IFREG | (root_files[idx].type == PROC_F_SYSRQ ? 0200 : 0444);
 		out->next_off = idx + 1;
 		const char *n = root_files[idx].name;
@@ -6116,7 +6327,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 			if (vnr <= 0) continue;                 /* but the idle one, as the lookup */
 		}
 		{
-			out->ino      = 0x8000 + (uint64_t)vnr * 100 + 50;
+			out->ino      = ino_born(p->born, 0);
 			out->mode     = S_IFDIR | 0555;
 			out->next_off = ROOT_FILES_N + ROOT_DIRS_N + (uint32_t)i;
 			char tmp[16]; int ti = 0;

@@ -318,9 +318,9 @@ static int empty_path_attr(int d, const char *p, int flags, int chmod, mode_t m,
 	if (!(flags & AT_EMPTY_PATH) || strncpy_from_user(t, p, 2) < 0 || t[0] != '\0') return 0;
 	process_t *proc = task_current();
 	if (d == AT_FDCWD) {
-		fs_path_t *cwd = fs_cwd_get(proc->fs);
-		*r = chmod ? vfs_chmod(cwd->s, m) : vfs_chown(cwd->s, u, g);
-		fs_path_put(cwd);
+		PATHBUF(cwd);
+		*r = cwd ? resolve_cwd(cwd) : -ENOMEM;
+		if (!*r) *r = chmod ? vfs_chmod(cwd, m) : vfs_chown(cwd, u, g);
 		return 1;
 	}
 	vfs_file_t *f = (proc && proc->fds) ? fget_raw(proc->fds, d) : NULL;
@@ -352,14 +352,24 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
  * dirfd + user path into a kernel path for the path-based opens.
  * ───────────────────────────────────────────────────────────────────────── */
 
+/* A transfer whose buffer is no user memory: a descriptor that is not open, or
+ * not for this direction, is what the caller hears of first. */
+static long bad_buffer(int fd, int writing)
+{
+	FDGET(f, fd);
+	if (!f.file) return -EBADF;
+	int acc = f.file->flags & 3;
+	return acc == (writing ? O_RDONLY : O_WRONLY) ? -EBADF : -EFAULT;
+}
+
 static long sys_write(int fd, const void *buf, size_t len)
 {
-	return task_io_called(access_ok(buf, len) ? vfs_write(fd, buf, len) : -EFAULT, 1);
+	return task_io_called(access_ok(buf, len) ? vfs_write(fd, buf, len) : bad_buffer(fd, 1), 1);
 }
 
 static long sys_read(int fd, void *buf, size_t len)
 {
-	return task_io_called(access_ok(buf, len) ? vfs_read(fd, buf, len) : -EFAULT, 0);
+	return task_io_called(access_ok(buf, len) ? vfs_read(fd, buf, len) : bad_buffer(fd, 0), 0);
 }
 
 /* writev to a pipe of at most what the pipe takes atomically (PIPE_BUF_SIZE - 1,
@@ -422,9 +432,8 @@ static long iov_check(const vfs_file_t *f, const iovec_t *iov, int cnt)
 /* A file whose writes are records (fops->write_record): the pieces gathered
  * and written once, as Linux passes the whole iov_iter to write_iter. Written
  * piece by piece, each piece of systemd's "<30>systemd[1]: text" line became
- * its own kmsg record, and four console lines. Up to 64 KiB (a record file
- * refuses more anyway). Returns 1 when it handled the call (*ret set). */
-#define WRITEV_RECORD_MAX 65536
+ * its own kmsg record, and four console lines. Returns 1 when it handled the
+ * call (*ret set). */
 static int writev_record(vfs_file_t *f, const iovec_t *iov, int cnt, long *ret)
 {
 	if (!f->inode || !f->inode->fops || !f->inode->fops->write_record || cnt < 2) return 0;
@@ -432,7 +441,7 @@ static int writev_record(vfs_file_t *f, const iovec_t *iov, int cnt, long *ret)
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) { *ret = -EFAULT; return 1; }
-		if (v.iov_len > WRITEV_RECORD_MAX - total) { *ret = -EINVAL; return 1; }
+		if (v.iov_len > (size_t)f->inode->fops->write_record - total) { *ret = -EINVAL; return 1; }
 		total += v.iov_len;
 	}
 	if (total == 0) { *ret = 0; return 1; }
@@ -460,6 +469,8 @@ static long writev_pieces(vfs_file_t *f, const iovec_t *iov, int cnt)
 	if (want <= 0) return want;
 
 	long total = 0;
+	VFS_TURN(turn);   /* the pieces are one write */
+	if (vfs_write_turn(f, f->pos, (size_t)want, &turn)) return -EINTR;
 	if (writev_pipe_atomic(f, iov, cnt, &total)) return total;
 	if (writev_record(f, iov, cnt, &total)) return total;
 	if (vfs_file_is_socket(f)) {   /* one message, not one per piece */
@@ -502,7 +513,8 @@ static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 	int out_rdonly = (S_ISREG(om) || S_ISBLK(om) || S_ISCHR(om) || S_ISFIFO(om)) &&
 	                 (out->flags & 3) == O_RDONLY;
 	if (out_rdonly || in_wronly) return -EBADF;
-	if (stream) return -EINVAL;
+	/* nor into a file opened O_APPEND: sendfile writes at a position, as splice */
+	if (stream || ((out->flags & O_APPEND) && !S_ISFIFO(om))) return -EINVAL;
 	/* a call sends one message: 20000 bytes for a UDP socket went as five */
 	int message = vfs_file_takes_messages(out);
 	size_t unit = !message ? 4096 : count && count < SPLICE_MSG_MAX ? count : SPLICE_MSG_MAX;
@@ -627,7 +639,7 @@ static long sys_close_range(unsigned int first, unsigned int last, unsigned int 
 		int e = fd_table_unshare(&p->fds);
 		if (e) return e;
 	}
-	unsigned int cap = (unsigned int)p->fds->cap;
+	unsigned int cap = (unsigned int)fd_table_cap(p->fds);
 	unsigned int hi  = (last >= cap) ? (cap ? cap - 1 : 0) : last;
 	for (unsigned int fd = first; fd < cap && fd <= hi; fd++) {
 		if (flags & 4u) {                       /* CLOSE_RANGE_CLOEXEC */
@@ -650,10 +662,9 @@ static long fd_getattr(int fd, vfs_stat_t *vs)
 {
 	process_t *p = task_current();
 	if (fd == AT_FDCWD) {
-		fs_path_t *cwd = fs_cwd_get(p->fs);
-		int r = vfs_stat(cwd->s, vs);
-		fs_path_put(cwd);
-		return r ? -ENOENT : 0;
+		PATHBUF(cwd);
+		int r = cwd ? resolve_cwd(cwd) : -ENOMEM;
+		return r ? r : vfs_stat(cwd, vs) ? -ENOENT : 0;
 	}
 	vfs_file_t *f = fget_raw(p->fds, fd);
 	if (!f) return -EBADF;

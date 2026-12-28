@@ -29,8 +29,7 @@ int main(void)
 	pid_t c = fork();
 	if (c == 0) {
 		setvbuf(stdout, NULL, _IONBF, 0);
-		/* what Linux asks first (a private namespace, new_root a mount point);
-		 * Ranix needs neither */
+		/* what Linux asks first (a private namespace, new_root a mount point) */
 		(void)unshare(CLONE_NEWNS);
 		(void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 		(void)mount(BASE, BASE, NULL, MS_BIND, NULL);

@@ -39,6 +39,7 @@ struct pagefile {
 	void         *limit_ctx;
 	spinlock_t    lock;
 	wait_queue_t  waiters;
+	vfs_turn_t    turn;         /* of the calls that move its end, over all their pieces */
 };
 
 static uint8_t zeroes[PAGE_SIZE];
@@ -233,6 +234,8 @@ static void pf_clear_tail(pagefile_t *pf, uint64_t size)
 	if (pa) memset((uint8_t *)PHYS_TO_VIRT(pa) + off, 0, PAGE_SIZE - off);
 }
 
+vfs_turn_t *pagefile_turn(pagefile_t *pf) { return &pf->turn; }
+
 pagefile_t *pagefile_new(const pagefile_limit_t *limit, void *ctx)
 {
 	pagefile_t *pf = kmalloc(sizeof(*pf));
@@ -304,8 +307,8 @@ ssize_t pagefile_write(vfs_file_t *f, const void *buf, size_t len)
 	pf_enter(pf);
 	int err = 0;
 	size_t done = 0;
-	uint64_t pos = (f->flags & O_APPEND) ? in->size : (uint64_t)f->pos;
-	if (f->pos < 0 && !(f->flags & O_APPEND)) { err = -22; goto out; }
+	uint64_t pos = (uint64_t)f->pos;
+	if (f->pos < 0) { err = -22; goto out; }
 	if (pos >= MAX_SIZE || len > MAX_SIZE - pos) { err = -27; goto out; } /* EFBIG */
 	if (pos > in->size) pf_clear_tail(pf, in->size);
 
@@ -340,6 +343,16 @@ out:
 	return done ? (ssize_t)done : err;
 }
 
+/* The page at off that the file holds, with a reference for a mapping, or 0; lock
+ * held. As for a reader: what leaves the tree leaves it under lock, and a page
+ * that somebody holds by then stays the file's (pf_prune). */
+static uint64_t pf_take(pagefile_t *pf, const vfs_inode_t *in, off_t off)
+{
+	uint64_t pa = off >= 0 && (uint64_t)off < in->size ? pf_find(pf, (uint64_t)off >> PAGE_SHIFT) : 0;
+	if (pa) pmm_hold((void *)pa);
+	return pa;
+}
+
 /* Hand the generic mmap path the file's own page covering off, with a reference
  * for the mapping. A hole gets its page now: mappings are built eagerly and stores
  * through them must land in the file. Past EOF returns 0 (EINVAL). */
@@ -349,8 +362,12 @@ uint64_t pagefile_mmap(vfs_file_t *f, off_t off)
 	pagefile_t *pf = in->priv;
 	if (!pf || off < 0) return 0;
 
+	/* most are there already, and need no turn among the file's writers */
+	uint64_t l = spin_lock_irq(&pf->lock), pa = pf_take(pf, in, off);
+	spin_unlock_irq(&pf->lock, l);
+	if (pa) return pa;
+
 	pf_enter(pf);
-	uint64_t pa = 0;
 	int err;
 	if ((uint64_t)off < in->size) {
 		uint64_t idx = (uint64_t)off >> PAGE_SHIFT;
@@ -373,6 +390,19 @@ uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 {
 	(void)shared_write;
 	return pagefile_mmap(f, off);
+}
+
+/* The pages of a fault's window that the file holds (mmap_pages fop) */
+int pagefile_mmap_pages(vfs_file_t *f, const off_t *offs, int n, uint64_t *phys)
+{
+	vfs_inode_t *in = f->inode;
+	pagefile_t *pf = in->priv;
+	int got = 0;
+	if (!pf) { for (int i = 0; i < n; i++) phys[i] = 0; return 0; }
+	uint64_t l = spin_lock_irq(&pf->lock);
+	for (int i = 0; i < n; i++) got += (phys[i] = pf_take(pf, in, offs[i])) != 0;
+	spin_unlock_irq(&pf->lock, l);
+	return got;
 }
 
 /* fallocate(PUNCH_HOLE): the bytes [off, off+len) read as zeros from now on,

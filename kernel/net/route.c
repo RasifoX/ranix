@@ -5,8 +5,7 @@
 /* ── IPv4 routing table ──────────────────────────────────────────────────────
  * Which device a packet leaves through, and which neighbour it is handed to.
  *
- * One small table holds the routes of every namespace; a route names its
- * device, and the device names its namespace. Three kinds of entry:
+ * Each namespace has a table of its own, which grows. Three kinds of entry:
  *   connected  dev's own subnet, from its address and mask (proto kernel)
  *   DHCP       default via the gateway the kernel's DHCP client learned (proto boot)
  *   static     whatever root added with `ip route add` (proto static)
@@ -24,63 +23,74 @@
  * back (ip_xmit), as Linux's local table does.
  * ───────────────────────────────────────────────────────────────────────── */
 
+#include <kernel/net/socket.h>
 #include <kernel/net/route.h>
 #include <kernel/sync.h>
 #include <kernel/errno.h>
+#include <kernel/mm/heap.h>
+#include <kernel/lib/string.h>
 
-static route4_t   table[ROUTE4_MAX];
-static int        used[ROUTE4_MAX];        /* slot holds a route */
-static uint32_t   age[ROUTE4_MAX];         /* insertion order, for ties */
-static uint32_t   next_age = 1;
-static spinlock_t table_lock = SPINLOCK_INIT;
+#define RT4_FIRST 8
 
-/* Remove dev's routes: all of them, or (only_auto) just the connected and
- * DHCP ones the kernel made; table_lock held. */
-static void drop_where(netdev_t *dev, int only_auto)
+/* rt4_lock held */
+static void remove_at(net_namespace_t *ns, uint32_t i)
 {
-    for (int i = 0; i < ROUTE4_MAX; i++) {
-        if (!used[i] || table[i].dev != dev) continue;
-        if (only_auto && !table[i].automatic) continue;
-        used[i] = 0;
-    }
+    ns->rt4_n--;
+    memmove(&ns->rt4[i], &ns->rt4[i + 1], (ns->rt4_n - i) * sizeof(route4_t));
 }
 
-/* Slot of the route with this dst/mask/metric, or -1; table_lock held. An
+/* Remove dev's routes: all of them, or (only_auto) just the connected and
+ * DHCP ones the kernel made; rt4_lock held. */
+static void drop_where(net_namespace_t *ns, netdev_t *dev, int only_auto)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < ns->rt4_n; i++)
+        if (ns->rt4[i].dev != dev || (only_auto && !ns->rt4[i].automatic)) ns->rt4[n++] = ns->rt4[i];
+    ns->rt4_n = n;
+}
+
+/* Index of the route with this dst/mask/metric, or -1; rt4_lock held. An
  * automatic route is only ever the same as its own device's: two devices on
  * one subnet each keep their connected route. */
-static int find_same(const route4_t *r)
+static int find_same(net_namespace_t *ns, const route4_t *r)
 {
-    for (int i = 0; i < ROUTE4_MAX; i++)
-        if (used[i] && table[i].dst == r->dst && table[i].mask == r->mask &&
-            table[i].metric == r->metric && table[i].dev->net_ns == r->dev->net_ns &&
-            (!r->automatic || table[i].dev == r->dev))
-            return i;
+    for (uint32_t i = 0; i < ns->rt4_n; i++) {
+        const route4_t *t = &ns->rt4[i];
+        if (t->dst == (r->dst & r->mask) && t->mask == r->mask && t->metric == r->metric &&
+            (!r->automatic || t->dev == r->dev))
+            return (int)i;
+    }
     return -1;
 }
 
-/* table_lock held */
-static int put(const route4_t *r, int mode)
+/* rt4_lock held. What is written goes to the end: it is the youngest. */
+static int put(net_namespace_t *ns, const route4_t *r, int mode)
 {
-    int i = find_same(r);
+    int i = find_same(ns, r);
     if (i >= 0 && mode == RT_ADD) return -EEXIST;
     if (i < 0 && mode == RT_CHANGE) return -ENOENT;
-    if (i < 0)
-        for (i = 0; i < ROUTE4_MAX && used[i]; i++) ;
-    if (i == ROUTE4_MAX) return -ENOBUFS;
-    table[i] = *r;
-    table[i].dst = r->dst & r->mask;
-    used[i] = 1;
-    age[i] = next_age++;
+    if (i >= 0) {
+        remove_at(ns, (uint32_t)i);
+    } else if (ns->rt4_n == ns->rt4_cap) {
+        uint32_t cap = ns->rt4_cap ? ns->rt4_cap * 2 : RT4_FIRST;
+        route4_t *t = kmalloc(cap * sizeof(*t));
+        if (!t) return -ENOMEM;
+        if (ns->rt4_n) memcpy(t, ns->rt4, ns->rt4_n * sizeof(*t));
+        kfree(ns->rt4);
+        ns->rt4 = t;
+        ns->rt4_cap = cap;
+    }
+    ns->rt4[ns->rt4_n] = *r;
+    ns->rt4[ns->rt4_n++].dst = r->dst & r->mask;
     return 0;
 }
 
-int route4_add(const route4_t *r, int mode)
+static int route4_add(net_namespace_t *ns, const route4_t *r, int mode)
 {
-    if (!r->dev) return -ENODEV;
-    if (r->dev->admin_down) return -ENETDOWN;
-    uint64_t f = spin_lock_irq(&table_lock);
-    int rc = put(r, mode);
-    spin_unlock_irq(&table_lock, f);
+    uint64_t f = spin_lock_irq(&ns->rt4_lock);
+    int rc = net_routable(r->dev, ns);
+    if (!rc) rc = put(ns, r, mode);
+    spin_unlock_irq(&ns->rt4_lock, f);
     return rc;
 }
 
@@ -107,78 +117,96 @@ int route4_add_user(net_namespace_t *ns, route4_t *r, int onlink, int mode)
     if (r->dev == &ns->lo) return -EOPNOTSUPP;            /* loopback is not routed */
     if (r->src && r->src != r->dev->ip) return -EINVAL;
     if (!r->src) r->src = r->gw ? 0 : r->dev->ip;
-    return route4_add(r, mode);
+    return route4_add(ns, r, mode);
 }
 
-void net_addr4_set(netdev_t *d, uint32_t ip, uint32_t mask)
+int net_addr4_set(netdev_t *d, uint32_t ip, uint32_t mask)
 {
+    uint32_t old = d->ip, oldmask = d->mask;
     d->ip = ip;
     d->mask = ip ? mask : 0;
     d->static_ip = ip != 0;
     d->renew_tick = 0;   /* no address: the link watcher asks DHCP again */
-    route4_sync_dev(d);
+    int rc = route4_sync_dev(d);
+    if (rc) {
+        d->ip = d->mask = ip = 0;
+        d->static_ip = 0;
+        route4_sync_dev(d);
+    }
+    if (old && (old != ip || oldmask != d->mask)) netlink_addr4_notify(d, old, oldmask, 1);
+    if (ip) netlink_addr4_notify(d, ip, d->mask, 0);
+    return rc;
 }
 
-int route4_del(net_namespace_t *ns, const route4_t *r)
+int route4_del(net_namespace_t *ns, const route4_t *r, route4_t *gone)
 {
     int rc = -ESRCH;
-    uint64_t f = spin_lock_irq(&table_lock);
-    for (int i = 0; i < ROUTE4_MAX; i++) {
-        route4_t *t = &table[i];
-        if (!used[i] || t->dev->net_ns != ns) continue;
+    uint64_t f = spin_lock_irq(&ns->rt4_lock);
+    for (uint32_t i = 0; i < ns->rt4_n; i++) {
+        route4_t *t = &ns->rt4[i];
         if (t->dst != (r->dst & r->mask) || t->mask != r->mask) continue;
         if (r->dev    && t->dev    != r->dev)    continue;
         if (r->gw     && t->gw     != r->gw)     continue;
         if (r->metric && t->metric != r->metric) continue;
         if (r->proto  && t->proto  != r->proto)  continue;
-        used[i] = 0;
+        if (gone) *gone = *t;
+        remove_at(ns, i);
         rc = 0;
         break;
     }
-    spin_unlock_irq(&table_lock, f);
+    spin_unlock_irq(&ns->rt4_lock, f);
     return rc;
 }
 
 int route4_get(net_namespace_t *ns, int n, route4_t *out)
 {
-    int rc = -1;
-    uint64_t f = spin_lock_irq(&table_lock);
-    for (int i = 0; i < ROUTE4_MAX; i++) {
-        if (!used[i] || table[i].dev->net_ns != ns) continue;
-        if (n-- == 0) { *out = table[i]; rc = 0; break; }
-    }
-    spin_unlock_irq(&table_lock, f);
-    return rc;
+    uint64_t f = spin_lock_irq(&ns->rt4_lock);
+    int have = n >= 0 && (uint32_t)n < ns->rt4_n;
+    if (have) *out = ns->rt4[n];
+    spin_unlock_irq(&ns->rt4_lock, f);
+    return have ? 0 : -1;
 }
 
-void route4_sync_dev(netdev_t *dev)
+int route4_sync_dev(netdev_t *dev)
 {
-    if (dev == &dev->net_ns->lo) return;   /* loopback is not routed: see above */
-    uint64_t f = spin_lock_irq(&table_lock);
-    drop_where(dev, 1);
-    if (!dev->admin_down && dev->ip) {
+    net_namespace_t *ns = dev->net_ns;
+    int rc = 0;
+    if (dev == &ns->lo) return 0;   /* loopback is not routed: see above */
+    uint64_t f = spin_lock_irq(&ns->rt4_lock);
+    drop_where(ns, dev, 1);
+    if (dev->ip && !net_routable(dev, ns)) {
         /* the connected route carries the device's metric as well: with two
          * devices on one subnet (cable and Wi-Fi at home) both routes stay,
          * and the one registered first is preferred, as for the default */
         uint32_t metric = RT_DHCP_METRIC_BASE + (uint32_t)net_ifindex(dev);
         route4_t c = { .dst = dev->ip & dev->mask, .mask = dev->mask, .src = dev->ip,
                        .metric = metric, .proto = RT_PROTO_KERNEL, .automatic = 1, .dev = dev };
-        put(&c, RT_REPLACE);
+        rc = put(ns, &c, RT_REPLACE);
         /* a gateway outside the device's own subnet could never be reached */
-        if (dev->gw && (dev->gw & dev->mask) == (dev->ip & dev->mask)) {
+        if (!rc && dev->gw && (dev->gw & dev->mask) == (dev->ip & dev->mask)) {
             route4_t d = { .gw = dev->gw, .proto = RT_PROTO_BOOT, .automatic = 1, .dev = dev,
                            .metric = metric };
-            put(&d, RT_REPLACE);
+            rc = put(ns, &d, RT_REPLACE);
         }
     }
-    spin_unlock_irq(&table_lock, f);
+    spin_unlock_irq(&ns->rt4_lock, f);
+    return rc;
 }
 
-void route4_flush_dev(netdev_t *dev)
+void route4_forget(net_namespace_t *ns, netdev_t *dev)
 {
-    uint64_t f = spin_lock_irq(&table_lock);
-    drop_where(dev, 0);
-    spin_unlock_irq(&table_lock, f);
+    uint64_t f = spin_lock_irq(&ns->rt4_lock);
+    drop_where(ns, dev, 0);
+    spin_unlock_irq(&ns->rt4_lock, f);
+}
+
+void route4_flush_dev(netdev_t *dev) { route4_forget(dev->net_ns, dev); }
+
+void route4_free(net_namespace_t *ns)
+{
+    kfree(ns->rt4);
+    ns->rt4 = NULL;
+    ns->rt4_n = ns->rt4_cap = 0;
 }
 
 netdev_t *route4_lookup(net_namespace_t *ns, uint32_t dst, netdev_t *oif, uint32_t *nexthop)
@@ -191,28 +219,22 @@ netdev_t *route4_lookup(net_namespace_t *ns, uint32_t dst, netdev_t *oif, uint32
     if (local) return local;
     if ((dst >> 24) == 127) return NULL;
 
-    int best = -1;
-    uint64_t f = spin_lock_irq(&table_lock);
-    for (int i = 0; i < ROUTE4_MAX; i++) {
-        route4_t *r = &table[i];
-        if (!used[i] || r->dev->net_ns != ns || !netdev_usable(r->dev)) continue;
-        if (oif && r->dev != oif) continue;
-        if ((dst & r->mask) != r->dst) continue;
-        if (best >= 0) {
-            route4_t *b = &table[best];
-            /* host-order contiguous masks: a longer prefix is a larger number */
-            if (r->mask < b->mask) continue;
-            if (r->mask == b->mask && r->metric > b->metric) continue;
-            if (r->mask == b->mask && r->metric == b->metric && age[i] > age[best]) continue;
-        }
-        best = i;
-    }
+    const route4_t *best = NULL;
     netdev_t *out = NULL;
-    if (best >= 0) {
-        out = table[best].dev;
-        if (table[best].gw) *nexthop = table[best].gw;
+    uint64_t f = spin_lock_irq(&ns->rt4_lock);
+    for (uint32_t i = 0; i < ns->rt4_n; i++) {
+        const route4_t *r = &ns->rt4[i];
+        if (!netdev_usable(r->dev) || (oif && r->dev != oif) || (dst & r->mask) != r->dst) continue;
+        /* host-order contiguous masks: a longer prefix is a larger number; of two
+         * alike the older one, which comes first */
+        if (best && (r->mask < best->mask || (r->mask == best->mask && r->metric >= best->metric))) continue;
+        best = r;
     }
-    spin_unlock_irq(&table_lock, f);
+    if (best) {
+        out = best->dev;
+        if (best->gw) *nexthop = best->gw;
+    }
+    spin_unlock_irq(&ns->rt4_lock, f);
 
     /* the all-ones broadcast on a socket bound to a device goes out on that
      * link even without a route, as on Linux (DHCP clients rely on it) */

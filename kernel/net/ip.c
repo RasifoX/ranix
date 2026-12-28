@@ -195,6 +195,24 @@ static void ip_reasm_add(netdev_t *dev, ip_hdr_t *iph, const uint8_t *frag,
     kfree(buf);
 }
 
+/* May a packet with these addresses have come in through dev? 0.0.0.0 is a source only for
+ * a host that has no address yet, so only to the limited broadcast (a DHCP DISCOVER to a
+ * server here), and 127/8 only ever comes back from this machine unless route_localnet
+ * says otherwise. rp_filter (RFC 3704): 1, an answer to the source would leave through
+ * dev; any other, through some device. What is sent to a device without an address,
+ * where no route can be, is its DHCP client's offer. */
+static int ip_source_ok(netdev_t *dev, uint32_t src, uint32_t dst)
+{
+    if (!src) return dst == 0xffffffff;
+    if (((src >> 24) == 127 || (dst >> 24) == 127) && !net_conf4(dev, IP4_ROUTE_LOCALNET)) return 0;
+    int rp = net_conf4(dev, IP4_RP_FILTER);
+    if (rp <= 0 || (!dev->ip && dst == 0xffffffff)) return 1;
+    uint32_t nexthop;
+    netdev_t *out = route4_lookup(dev->net_ns, src, NULL, &nexthop);
+    if (!out || out->ip == src || netdev_is_loopback(out)) return 0;   /* nobody's, or our own */
+    return rp != 1 || out == dev;
+}
+
 void ip_rx(netdev_t *dev, skb_t *skb)
 {
     if (skb->len < (uint16_t)sizeof(ip_hdr_t)) { skb_free(skb); return; }
@@ -213,6 +231,8 @@ void ip_rx(netdev_t *dev, skb_t *skb)
         skb->len = tot;
     }
 
+    if (!skb->looped && !ip_source_ok(dev, ntohl(iph->src), ntohl(iph->dst))) { skb_free(skb); return; }
+
     /* an answer to a masqueraded flow: back to the inside host it belongs to */
     if (!skb->looped && dev->net_ns && dev->net_ns->ip_forward && nat_in(dev, skb)) {
         ip_forward(dev, skb);
@@ -227,15 +247,7 @@ void ip_rx(netdev_t *dev, skb_t *skb)
         }
         skb_free(skb); return;  /* not for us */
     }
-    /* martians, as Linux's ip_route_input_slow: 0.0.0.0 is a source only for
-     * a host that has no address yet, so only to the limited broadcast (a DHCP
-     * DISCOVER to a server here); 127/8 only ever comes back from this machine */
-    {
-        uint32_t src = ntohl(iph->src);
-        if ((!src && dst != 0xffffffff) ||
-            (!skb->looped && ((src >> 24) == 127 || (dst >> 24) == 127)))
-        { skb_free(skb); return; }
-    }
+    if (!iph->src && dst != 0xffffffff) { skb_free(skb); return; }   /* looped: the same rule */
 
     uint16_t fo = ntohs(iph->frag_off);
     if (fo & (IP_MF | IP_OFFMASK)) {
@@ -272,7 +284,8 @@ static int ip_xmit(netdev_t *dev, skb_t *skb, uint32_t dst_ip)
         memcpy(eh->dst, dev->mac, 6);
         memcpy(eh->src, dev->mac, 6);
         eh->type = htons(ETH_P_IP);
-        netdev_count_tx(dev, skb->len);
+        netdev_count_tx(dev, skb->len + skb->burst_hdrs);
+        if (skb->burst_n) atomic_fetch_add64(&dev->tx_packets, skb->burst_n - 1u);
         if (net_drop_hit()) { skb_free(skb); return 0; }   /* this is the loopback path */
         netdev_loop(dev, skb);
         return 0;
@@ -386,7 +399,7 @@ void ip_forward(netdev_t *in, skb_t *skb)
 
 /* Split a payload larger than the MTU into IP fragments. */
 static int ip_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
-                      uint32_t dst_ip, uint8_t proto)
+                      uint32_t src_ip, uint32_t dst_ip, uint8_t proto)
 {
     uint16_t id = htons(ip_id++);
     uint32_t maxdata = (netdev_mtu(dev) - sizeof(ip_hdr_t)) & ~7u;   /* 8-byte aligned */
@@ -406,7 +419,7 @@ static int ip_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
         iph->frag_off = htons((uint16_t)((off / 8) | (more ? IP_MF : 0)));
         iph->ttl      = 64;
         iph->proto    = proto;
-        iph->src      = htonl(dev->ip);
+        iph->src      = htonl(src_ip);
         iph->dst      = htonl(dst_ip);
         iph->checksum = inet_cksum(iph, sizeof(ip_hdr_t));
         int r = ip_xmit(dev, skb, dst_ip);
@@ -417,11 +430,23 @@ static int ip_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
 
 int ip_tx(netdev_t *dev, skb_t *skb, uint32_t dst_ip, uint8_t proto)
 {
-    if (nf_out_v4(dev, dev->ip, dst_ip, proto, skb->data, skb->len) == NF_DROP)
+    return ip_tx_from(dev, skb, 0, dst_ip, proto);
+}
+
+/* From src: the address a socket is bound to, or that a packet we answer was
+ * for. None (0), or one that only stands for a group or a whole network, and
+ * the device's own address is taken. */
+int ip_tx_from(netdev_t *dev, skb_t *skb, uint32_t src, uint32_t dst_ip, uint8_t proto)
+{
+    if (!src || src >= 0xE0000000u || (dev->mask != 0xffffffffu && src == (dev->ip | ~dev->mask))) src = dev->ip;
+    /* a loopback address is nobody's on a wire, unless route_localnet says so: EINVAL, as Linux */
+    if ((src >> 24) == 127 && (dst_ip >> 24) != 127 && !net_conf4(dev, IP4_ROUTE_LOCALNET) && !netdev_is_loopback(dev) && !net_local4(dev->net_ns, dst_ip))
+    { skb_free(skb); return -EINVAL; }
+    if (nf_out_v4(dev, src, dst_ip, proto, skb->data, skb->len) == NF_DROP)
     { skb_free(skb); return -1; }
 
-    if (sizeof(ip_hdr_t) + skb->len > netdev_mtu(dev)) {
-        int rc = ip_tx_frag(dev, skb->data, skb->len, dst_ip, proto);
+    if (!skb->burst_n && sizeof(ip_hdr_t) + skb->len > netdev_mtu(dev)) {
+        int rc = ip_tx_frag(dev, skb->data, skb->len, src, dst_ip, proto);
         skb_free(skb);
         return rc;
     }
@@ -433,7 +458,7 @@ int ip_tx(netdev_t *dev, skb_t *skb, uint32_t dst_ip, uint8_t proto)
     iph->id       = htons(ip_id++);
     iph->ttl      = 64;
     iph->proto    = proto;
-    iph->src      = htonl(dev->ip);
+    iph->src      = htonl(src);
     iph->dst      = htonl(dst_ip);
     iph->checksum = inet_cksum(iph, sizeof(ip_hdr_t));
 

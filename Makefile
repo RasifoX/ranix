@@ -239,6 +239,7 @@ else ifeq ($(ARCH),x86_64)
         arch/x86_64/sleep.c \
         arch/x86_64/multiboot2.c \
         arch/x86_64/pvh.c \
+        arch/x86_64/kexec.c \
         arch/x86_64/kvm.c \
         arch/x86_64/kvm_cpuid.c \
         arch/x86_64/kvm_emul.c \
@@ -254,7 +255,8 @@ else ifeq ($(ARCH),x86_64)
         arch/x86_64/exceptions_asm.S \
         arch/x86_64/trampoline.S \
         arch/x86_64/wakeup.S \
-        arch/x86_64/vmx_entry.S
+        arch/x86_64/vmx_entry.S \
+        arch/x86_64/kexec_stub.S
     SRCS_DRIVERS = \
         drivers/serial/uart16550/uart16550.c \
         drivers/irqchip/pic8259/pic8259.c \
@@ -271,6 +273,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/block/ata_sat.c \
         drivers/block/ata.c \
         drivers/block/nvme.c \
+        drivers/block/nvmeq.c \
         drivers/usb/xhci.c \
         drivers/usb/hid_kbd.c \
         drivers/usb/usb_bot.c \
@@ -283,6 +286,11 @@ else ifeq ($(ARCH),x86_64)
         drivers/net/rtl8168.c \
         drivers/net/rtl8168_fam.c \
         drivers/net/e1000.c \
+        drivers/net/iwx/iwx.c \
+        drivers/net/iwx/iwx_fw.c \
+        drivers/net/iwx/iwx_mac.c \
+        drivers/net/iwx/iwx_rx.c \
+        drivers/net/iwx/iwx_sta.c \
         drivers/net/rtw8723.c \
         drivers/net/mt7922.c \
         drivers/net/mt7922_hw.c \
@@ -322,11 +330,20 @@ endif
 DOMAIN_IMAGES =
 DOMAIN_GATED_OFF = kernel/domain.c
 ifeq ($(CONFIG_DOMAIN)$(ARCH),yx86_64)
-    DOMAIN_IMAGES = selftest virtio_net
+    DOMAIN_IMAGES = selftest virtio_net virtio_blk nvme
     DOMAIN_GATED_OFF =
     SRCS_ARCH += arch/x86_64/domain.c
-    SRCS_DRIVERS += drivers/net/nic.c drivers/net/vnet.c
+    SRCS_DRIVERS += drivers/net/nic.c drivers/net/vnet.c drivers/block/disk.c drivers/block/vblk.c
     SRCS_ARCH_ASM += arch/x86_64/domain_entry.S
+endif
+
+# Kernel code from files (CONFIG_MODULE_LOAD): where the arch can place it
+MODULE_LOAD_HERE = n
+MODULE_GATED_OFF = kernel/module.c
+ifeq ($(CONFIG_MODULE_LOAD)$(ARCH),yx86_64)
+    MODULE_LOAD_HERE = y
+    MODULE_GATED_OFF =
+    SRCS_ARCH += arch/x86_64/module.c
 endif
 
 # Auto-discovered. proc.c + signal.c are textual-#included by sched.c, and
@@ -334,15 +351,17 @@ endif
 # (syscall_*.c) are #included by syscall.c and live in a subdir the kernel/*.c
 # glob doesn't reach. New files under kernel/{,fs,mm,lib,tty} are picked up
 # automatically — no hand-editing this list.
-SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF),$(wildcard kernel/*.c)) \
+SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF) $(MODULE_GATED_OFF),$(wildcard kernel/*.c)) \
     $(filter-out $(FS_GATED_OFF),$(wildcard kernel/fs/*.c)) \
     $(filter-out kernel/mm/mmu.c,$(wildcard kernel/mm/*.c)) \
     $(wildcard kernel/lib/*.c) \
     $(wildcard kernel/tty/*.c) \
     drivers/video/fbdev.c \
     drivers/video/backlight.c \
+    drivers/video/scanout.c \
     drivers/block/zram.c \
     drivers/block/loop.c \
+    drivers/block/dm.c \
     $(wildcard drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) \
     drivers/input/input_core.c \
     drivers/input/input_dev.c \
@@ -366,21 +385,22 @@ endif
 # A .config that does not mention an option, one from before it, keeps the part.
 OPT_USB               = drivers/usb/%
 OPT_DRM               = drivers/gpu/drm/%
-OPT_NVIDIA_PROBE      = drivers/gpu/nvidia/%
-OPT_WLAN              = drivers/net/rtw8723.c drivers/net/mt7922% kernel/net/wifi% kernel/net/nl80211.c kernel/net/genetlink.c
+OPT_NVIDIA_PROBE      = drivers/gpu/nvidia/nv_%
+OPT_WLAN              = drivers/net/rtw8723.c drivers/net/mt7922% kernel/net/wifi% kernel/net/nl80211% kernel/net/genetlink.c drivers/net/iwx/%
 OPT_SOUND             = drivers/sound/hda%
 OPT_LAPTOP            = drivers/platform/% drivers/thermal/% drivers/input/ec_% kernel/power_supply.c
 OPT_INPUT_EVDEV       = drivers/input/input_dev.c drivers/input/input_sysfs.c drivers/input/uinput.c drivers/input/hidjoy.c
 OPT_ATA               = drivers/block/ahci.c drivers/block/ata.c drivers/block/ata_sat.c
 OPT_SCSI_SG           = kernel/scsi_sg.c
-OPT_BLK_DEV_NVME      = drivers/block/nvme.c
+OPT_BLK_DEV_NVME      = drivers/block/nvme.c drivers/block/nvmeq.c
 OPT_BLK_DEV_LOOP      = drivers/block/loop.c
 OPT_ZRAM              = drivers/block/zram.c
 OPT_E1000             = drivers/net/e1000.c
+OPT_IWX               = drivers/net/iwx/%
 OPT_R8169             = drivers/net/rtl8168%
 OPT_KVM               = arch/x86_64/kvm% arch/x86_64/vmx%
 OPT_SUSPEND           = kernel/suspend.c arch/x86_64/sleep.c arch/x86_64/wakeup.S
-OPT_KEXEC             = kernel/kexec.c
+OPT_KEXEC             = kernel/kexec.c arch/x86_64/kexec.c arch/x86_64/kexec_stub.S
 OPT_BOOT_SPLASH       = kernel/tty/splash.c
 OPT_NETFILTER         = kernel/net/netfilter.c kernel/net/nat.c
 OPT_NETCONSOLE        = kernel/net/netconsole.c
@@ -390,6 +410,8 @@ OPT_SECURITY_LANDLOCK = kernel/landlock.c
 OPT_RESCUE            = kernel/rescue.c
 OPT_CLAIM             = kernel/claim.c
 OPT_FS_NTFS           = kernel/fs/ntfs%
+OPT_FS_FUSE           = kernel/fs/fuse%
+OPT_BINFMT_MISC       = kernel/fs/binfmt_misc.c
 OPTIONS  = $(patsubst OPT_%,%,$(filter OPT_%,$(.VARIABLES)))
 LEFT_OUT = $(foreach o,$(OPTIONS),$(if $(filter n,$(CONFIG_$(o))),$(OPT_$(o))))
 
@@ -440,6 +462,13 @@ $(BUILD_DIR)/domain/%.o: domain/%.c $(AUTOCONF_H)
 $(BUILD_DIR)/domain/%.elf: $(BUILD_DIR)/domain/%.o $(BUILD_DIR)/domain/rt.o domain/domain.lds
 	$(LD) -nostdlib -static -s -z max-page-size=16 -Map=$@.map -T domain/domain.lds $(filter %.o,$^) -o $@
 .PRECIOUS: $(BUILD_DIR)/domain/%.o
+# Drivers in files of their own, for insmod: domain/drivers/NAME.c
+$(BUILD_DIR)/domain/%.ko: domain/drivers/%.c $(BUILD_DIR)/domain/rt.o domain/domain.lds domain/rt.h $(AUTOCONF_H)
+	@mkdir -p $(@D)
+	$(CC) $(DOMAIN_CFLAGS) -Idomain -c $< -o $(@:.ko=.ext.o)
+	$(LD) -nostdlib -static -s -z max-page-size=16 -T domain/domain.lds $(@:.ko=.ext.o) $(BUILD_DIR)/domain/rt.o -o $@
+.PHONY: domain-drivers
+domain-drivers: $(patsubst domain/drivers/%.c,$(BUILD_DIR)/domain/%.ko,$(wildcard domain/drivers/*.c))
 $(BUILD_DIR)/domain_images.h: $(DOMAIN_ELFS) Makefile
 	@mkdir -p $(BUILD_DIR)
 	@{ for n in $(DOMAIN_IMAGES); do \
@@ -513,7 +542,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest kspinstopboottest panicstopboottest smallmemboottest nmistrayboottest ideboottest serialstallboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest multidevboottest blockflushboottest multidiskboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest kspinstopboottest panicstopboottest smallmemboottest nmistrayboottest ideboottest serialstallboottest scriptinitboottest initramfsboottest rootboottest oldcpuboottest e1000boottest multidevboottest blockflushboottest diskslowboottest multidiskboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest hostunpacktest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1229,7 +1258,7 @@ $(BUILD_DIR)/ranix.stage1.elf: $(OBJS) $(LINKER)
 	$(LD) $(LDFLAGS) -T $(LINKER) $(LINK_OBJS) -o $@
 
 $(BUILD_DIR)/ksyms.o: $(BUILD_DIR)/ranix.stage1.elf scripts/gen_ksyms.sh
-	KALLSYMS=$(CONFIG_KALLSYMS) sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c.tmp && mv $(BUILD_DIR)/ksyms_gen.c.tmp $(BUILD_DIR)/ksyms_gen.c
+	KALLSYMS=$(CONFIG_KALLSYMS) MODULE_LOAD=$(MODULE_LOAD_HERE) sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c.tmp && mv $(BUILD_DIR)/ksyms_gen.c.tmp $(BUILD_DIR)/ksyms_gen.c
 	$(CC) $(CFLAGS) -c $(BUILD_DIR)/ksyms_gen.c -o $@
 
 $(TARGET): $(OBJS) $(BUILD_DIR)/ksyms.o $(LINKER)
@@ -1288,6 +1317,24 @@ modules_install:
 	@if command -v depmod >/dev/null 2>&1; then depmod -b $(or $(DESTDIR),/) $(UTS_RELEASE); \
 	else echo "  SKIP    depmod (not found): run depmod $(UTS_RELEASE) on the target"; fi
 
+# ranix-kernel_VERSION-1_amd64.deb: the kernel, its GRUB entry, ranix-try and
+# ranix-keep for an installed Debian or Ubuntu (docs/PACKAGE.md)
+.PHONY: deb
+deb:
+	@test "$(ARCH)" = x86_64 || { echo "make deb: x86_64 only (make ARCH=x86_64 deb)" >&2; exit 1; }
+	sh scripts/deb/mkdeb.sh $(BUILD_DIR) $(KERNELRELEASE)
+
+# Everything a module is built with, without this tree (docs/MODULES.md)
+MODULE_KIT = $(BUILD_DIR)/module-kit
+.PHONY: module-kit module_kit_install
+module-kit: $(TARGET)
+	CC='$(CC)' CFLAGS='$(CFLAGS)' sh scripts/module-kit.sh $(ARCH) $(BUILD_DIR) $(MODULE_KIT)
+module_kit_install: module-kit
+	install -d $(DESTDIR)/usr/src
+	rm -rf $(DESTDIR)/usr/src/ranix-$(KERNELRELEASE)
+	cp -r $(MODULE_KIT) $(DESTDIR)/usr/src/ranix-$(KERNELRELEASE)
+	@echo "  INSTALL $(DESTDIR)/usr/src/ranix-$(KERNELRELEASE)"
+
 # Ranix's own user ABI headers as <ranix/*.h>. A libc is built against the
 # Linux 6.6 UAPI headers, which Ranix keeps (docs/BUILDING.md).
 headers_install:
@@ -1302,6 +1349,9 @@ help:
 	@echo '                     and its System.map (INSTALL_PATH=$(INSTALL_PATH))'
 	@echo '  modules_install  - modules.builtin (the built-in Linux module names) to'
 	@echo '                     $$(DESTDIR)/lib/modules/$(UTS_RELEASE), then depmod'
+	@echo '  module-kit       - what a kernel module is built with, to $(MODULE_KIT)'
+	@echo '                     (module_kit_install: to $$(DESTDIR)/usr/src/ranix-$(KERNELRELEASE))'
+	@echo '  deb              - the kernel as a package for Debian and Ubuntu (docs/PACKAGE.md)'
 	@echo '  headers_install  - Ranix UAPI headers to $$(INSTALL_HDR_PATH)/include/ranix'
 	@echo '                     (INSTALL_HDR_PATH=$(INSTALL_HDR_PATH))'
 	@echo '  kernelrelease    - print the release ($(KERNELRELEASE))'
@@ -1538,6 +1588,10 @@ serialstallboottest:
 scriptinitboottest:
 	@bash tests/scriptinitboot.sh
 
+# Initramfs images as distributions make them, and damaged ones. Short KVM boots.
+initramfsboottest:
+	@bash tests/initramfsboot.sh
+
 # root= without an initramfs /init: an ext4 disk mounted as / by UUID and by
 # name, and an initramfs /init run first (rdinit). Several short KVM boots.
 rootboottest:
@@ -1551,6 +1605,9 @@ e1000boottest:
 # Several disks and network cards of one kind in one machine, all in use at once
 multidevboottest:
 	@bash tests/multidevboot.sh
+
+diskslowboottest:
+	@bash tests/diskslowboot.sh
 
 blockflushboottest:
 	@bash tests/blockflushboot.sh
@@ -1596,7 +1653,9 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_pcisetup.c drivers/pci/setup.c -o $(BUILD_DIR)/host/pcisetup && $(BUILD_DIR)/host/pcisetup
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_virtqueue.c drivers/virtio/queue.c kernel/lib/fwcheck.c -o $(BUILD_DIR)/host/virtqueue && $(BUILD_DIR)/host/virtqueue
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_vnet.c -o $(BUILD_DIR)/host/vnet && $(BUILD_DIR)/host/vnet
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_nvmeq.c -o $(BUILD_DIR)/host/nvmeq && $(BUILD_DIR)/host/nvmeq
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal
+	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_scanout.c drivers/video/scanout.c -o $(BUILD_DIR)/host/scanout && $(BUILD_DIR)/host/scanout
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_lockwait.c kernel/lib/lockwait.c -o $(BUILD_DIR)/host/lockwait && $(BUILD_DIR)/host/lockwait
 	cc -std=gnu11 -Wall -Wextra -Wno-format -DHOST_TEST -I. -Iinclude tests/host_kfmt.c kernel/lib/kfmt.c kernel/lib/kout.c -o $(BUILD_DIR)/host/kfmt && $(BUILD_DIR)/host/kfmt
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_tcpmss.c -o $(BUILD_DIR)/host/tcpmss && $(BUILD_DIR)/host/tcpmss
@@ -1609,6 +1668,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -U__SIZEOF_INT128__ -I. -Iinclude tests/host_crypto.c $(HOST_CRYPTO_SRCS) -o $(BUILD_DIR)/host/crypto32 && $(BUILD_DIR)/host/crypto32
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/crypto_ct.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -Itests/host_mm -Iinclude tests/host_buddy.c kernel/mm/buddy.c -o $(BUILD_DIR)/host/buddy && $(BUILD_DIR)/host/buddy
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -Itests/host_vmap -Itests/host_mm -Iinclude tests/host_vmap.c kernel/mm/vmap.c kernel/lib/avl.c -o $(BUILD_DIR)/host/vmap && $(BUILD_DIR)/host/vmap
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_lz4.c kernel/lib/lz4.c -o $(BUILD_DIR)/host/lz4 && $(BUILD_DIR)/host/lz4
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_ext4csum.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/ext4csum && TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/ext4csum
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/ext4rw_host/run.sh
@@ -1628,6 +1688,11 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -I. -Itests/host_input_dev tests/host_input_dev.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/input_dev && $(BUILD_DIR)/host/input_dev
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/casper_ec_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fbcon_host/run.sh
+
+# Host test of the initramfs readers: whole, in pieces and damaged, with the sanitizers.
+hostunpacktest:
+	@mkdir -p $(BUILD_DIR)/host
+	@TMPDIR=$(abspath $(BUILD_DIR))/host bash tests/host_unpack.sh
 
 # Host test of the NVIDIA probe (drivers/gpu/nvidia): PCI/MMIO model of the Casper's
 # GeForce 940MX and of an RTX 4050 Laptop; QEMU has no NVIDIA GPU.

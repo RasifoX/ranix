@@ -109,6 +109,11 @@ int main(void)
 	/* a file open for reading only makes a read-only device */
 	int ro = open(IMG, O_RDONLY);
 	CHECK(ioctl(d, LOOP_SET_FD, ro) == 0, "LOOP_SET_FD read-only: %s", strerror(errno));
+	/* nobody has named it since it was unbound: every byte of its name is zero */
+	int named = 0;
+	CHECK(ioctl(d, LOOP_GET_STATUS64, &li) == 0, "GET_STATUS64 bound again: %s", strerror(errno));
+	for (unsigned k = 0; k < sizeof li.lo_file_name; k++) named += li.lo_file_name[k] != 0;
+	CHECK(!named, "bound again without a name: %d bytes of one in lo_file_name", named);
 	int rov = 0;
 	CHECK(ioctl(d, BLKROGET, &rov) == 0 && rov == 1, "read-only file: BLKROGET %d", rov);
 	CHECK(pwrite(d, a, 512, 0) < 0, "write to a read-only loop device succeeded");

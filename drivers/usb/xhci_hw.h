@@ -36,6 +36,8 @@
 #define PORTSC_PR       (1u << 4)
 #define PORTSC_PP       (1u << 9)
 #define PORTSC_PRC      (1u << 21)
+#define PORTSC_WRC      (1u << 19)  /* warm reset change */
+#define PORTSC_WPR      (1u << 31)  /* warm port reset, USB 3 */
 #define PORTSC_OCA      (1u << 3)   /* over-current active */
 #define PORTSC_OCC      (1u << 20)  /* over-current change (write 1 to clear) */
 #define PORTSC_CSC      (1u << 17)  /* connect status change */
@@ -66,6 +68,7 @@
 #define TRB_EVALUATE_CTX    13
 #define TRB_STOP_EP         15
 #define TRB_SET_TR_DEQ      16
+#define TRB_RESET_DEVICE    17
 #define TRB_EVT_TRANSFER    32
 #define TRB_EVT_CMD_COMP    33
 #define TRB_EVT_PORT_CHANGE 34
@@ -81,12 +84,22 @@
 #define TRB_GET_CC(s)    (((s) >> 24) & 0xFF)   /* completion code in status */
 #define CC_SUCCESS 1
 #define CC_STALL   6
+#define CC_CTX_STATE 19            /* the endpoint was not in the state the command is for */
 #define CC_SHORT   13
 
 /* Timeouts in milliseconds; a bridge can take seconds on its first command. */
 #define CMD_MS    2000u
-#define XFER_MS   15000u
+#define XFER_FIRST_MS 15000u
+#define XFER_MS   30000u        /* a stick may tidy its flash that long; Linux waits as much */
 #define CTRL_MS   3000u
+
+/* endpoint states, the low bits of an output endpoint context */
+#define EP_RUNNING 1
+#define EP_HALTED  2
+#define EP_STOPPED 3
+#define EP_ERROR   4
+/* and of a slot, its context's */
+#define SLOT_DEFAULT 1
 
 typedef struct {
 	uint32_t lo, hi, status, control;

@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+set -e
+S=/var/lib/ranix-kernel
+if [ "$1" = configure ]; then
+	# what GRUB's environment block was like, for the day the package goes
+	if [ ! -f $S/grubenv-before ]; then
+		mkdir -p $S
+		if [ ! -f /boot/grub/grubenv ]; then echo absent
+		elif grub-editenv /boot/grub/grubenv list | grep -q '^next_entry='; then echo next_entry
+		else echo plain; fi > $S/grubenv-before
+	fi
+	if [ -f /boot/grub/grub.cfg ]; then update-grub; fi
+	# ranix-keep was for the kernel that was here before, if this is another
+	. /usr/lib/ranix-kernel/common.sh
+	if [ -n "$(env_get ranix_default)" ] && ! build_is_good; then
+		env_unset ranix_default
+		echo "Ranix was the default. This is another build of it, so Linux is the default again"
+		echo "until this one has been tried: sudo ranix-try, then sudo ranix-keep"
+	fi
+	if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+	if [ -z "$2" ]; then
+		echo "Ranix is installed beside Linux, and what starts by default has not changed."
+		echo "To start Ranix once: sudo ranix-try"
+	fi
+fi

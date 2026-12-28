@@ -1,0 +1,35 @@
+; SPDX-License-Identifier: EUPL-1.2
+; Numbers Microsoft documents for functions that older programs import by number. The functions are exported in the C files.
+LIBRARY shell32.dll
+EXPORTS
+	SHChangeNotifyRegister @2
+	SHDefExtractIconA @3
+	SHChangeNotifyDeregister @4
+	SHDefExtractIconW @6
+	ILFindLastID @16
+	ILRemoveLastID @17
+	ILClone @18
+	ILCloneFirst @19
+	ILIsEqual @21
+	ILIsParent @23
+	ILCombine @25
+	SHILCreateFromPath @28
+	PathMakeUniqueName @47
+	PathResolve @51
+	RestartDialog @59
+	PickIconDlg @62
+	SHGetSetSettings @68
+	Shell_GetImageLists @71
+	PathYetAnotherMakeUniqueName @75
+	ILGetSize @152
+	ILGetNext @153
+	ILAppendID @154
+	ILFree @155
+	SHSimpleIDListFromPath @162
+	SHCreateDirectory @165
+	PathCleanupSpec @171
+	SHGetNewLinkInfoW @180
+	SHFree @195
+	SHAlloc @196
+	IsUserAnAdmin @680
+	SHGetImageList @727

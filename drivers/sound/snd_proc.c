@@ -14,6 +14,7 @@
  * about by number and looks it up at each use under snd_reg_lock; a file's text
  * is made whole at the first read, so it is one moment's.
  */
+#include <kernel/fs/textsnap.h>
 #include <kernel/hal.h>
 #include <kernel/ksyms.h>
 #include <kernel/lib/kfmt.h>
@@ -23,8 +24,7 @@
 #include <kernel/time.h>
 #include "snd.h"
 
-#define TEXT_FIRST 4096
-#define TEXT_MAX   (256u << 10)
+#define TEXT_ORDER 6   /* 256 KB at most */
 #define NSEC       1000000000ull
 
 enum { P_ROOT, P_CARD, P_PCM, P_SUB,                                    /* directories */
@@ -339,44 +339,36 @@ static void place_text(kout_t *o, const place_t *p)
 
 /* ---- the files ---- */
 
-typedef struct { size_t len; char text[]; } text_t;
-
-static text_t *text_make(const place_t *p)
+static int text_fill(void *arg, char *buf, size_t sz)
 {
-	for (size_t cap = TEXT_FIRST; cap <= TEXT_MAX; cap *= 4) {
-		text_t *t = kmalloc(sizeof *t + cap);
-		if (!t) return NULL;
-		kout_t o;
-		kout_init(&o, t->text, cap);
-		mutex_lock(&snd_reg_lock);
-		place_text(&o, p);
-		mutex_unlock(&snd_reg_lock);
-		t->len = o.len;
-		if (o.len + 1 < cap || cap * 4 > TEXT_MAX) return t;
-		kfree(t);
-	}
-	return NULL;
+	kout_t o;
+	kout_init(&o, buf, sz);
+	mutex_lock(&snd_reg_lock);
+	place_text(&o, arg);
+	mutex_unlock(&snd_reg_lock);
+	return o.len + 1 >= sz ? (int)sz : (int)o.len;   /* full: once more, with more room */
+}
+
+static int text_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	(void)in; (void)flags;
+	textsnap_t *sn = kmalloc(sizeof *sn);
+	if (!sn) return -ENOMEM;
+	textsnap_init(sn);
+	f->priv = sn;
+	return 0;
 }
 
 static ssize_t text_read(vfs_file_t *f, void *buf, size_t len)
 {
-	if (f->pos == 0 || !f->priv) {           /* read again from the start: how it is now */
-		kfree(f->priv);
-		f->priv = text_make(f->inode->priv);
-		if (!f->priv) return -ENOMEM;
-	}
-	text_t *t = f->priv;
-	if (f->pos < 0 || (size_t)f->pos >= t->len) return 0;
-	size_t n = t->len - (size_t)f->pos;
-	if (n > len) n = len;
-	if (fop_copy_to(buf, t->text + f->pos, n) != 0) return -EFAULT;
-	f->pos += (off_t)n;
-	return (ssize_t)n;
+	return textsnap_read(f->priv, f, buf, len, text_fill, f->inode->priv, TEXT_ORDER);
 }
 
 static int text_close(vfs_file_t *f)
 {
+	textsnap_drop(f->priv);
 	kfree(f->priv);
+	f->priv = NULL;
 	return 0;
 }
 
@@ -392,7 +384,7 @@ static vfs_iops_t place_iops = {
 	.lookup = place_lookup, .readdir = place_readdir, .stat = place_stat, .readlink = place_readlink,
 };
 static vfs_fops_t dir_fops;
-static vfs_fops_t text_fops = { .read = text_read, .close = text_close };
+static vfs_fops_t text_fops = { .open = text_open, .read = text_read, .close = text_close };
 
 vfs_inode_t *snd_proc_root(void)
 {

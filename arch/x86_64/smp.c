@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/watchdog.h>
 #include <kernel/kstat.h>
 #include <kernel/hal.h>
 #include <kernel/smp.h>
@@ -166,12 +167,44 @@ static void x2apic_choose(void)
 	x2apic_enter();
 }
 
+/* An interrupt that was on its way when the kernel before this one ended stays
+ * in the APIC (kexec: Linux's timer, vector 0xEC) and would come with the first
+ * sti. In service first, then pending; the 8259 is kept out meanwhile. */
+static int lapic_dropped;
+void lapic_drop(void)
+{
+	lapic_dropped++;
+	lapic_write(LAPIC_EOI, 0);
+}
+__asm__(".text\nlapic_drop_stub:\n"
+	"push %rax\n push %rcx\n push %rdx\n push %rsi\n push %rdi\n push %r8\n push %r9\n push %r10\n push %r11\n"
+	"push %rbp\n mov %rsp, %rbp\n and $-16, %rsp\n cld\n call lapic_drop\n mov %rbp, %rsp\n pop %rbp\n"
+	"pop %r11\n pop %r10\n pop %r9\n pop %r8\n pop %rdi\n pop %rsi\n pop %rdx\n pop %rcx\n pop %rax\n iretq\n");
+
+static void lapic_drain(void)
+{
+	int waits = 0;
+	for (uint32_t r = 0; r < 8; r++) {
+		for (int n = 0; n < 32 && lapic_read(0x100 + r * 0x10); n++) lapic_drop();
+	}
+	for (uint32_t r = 0; r < 8; r++) waits |= lapic_read(0x200 + r * 0x10) != 0;
+	if (waits) {
+		uint64_t f = irq_save();
+		lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
+		lapic_write(LAPIC_LVT_LINT0, LVT_MASKED);
+		idt_take_all(lapic_drop_stub);
+		irq_restore(f);
+	}
+	if (lapic_dropped) kprintf(KERN_INFO "apic: %d interrupts left by the kernel before, dropped\n", lapic_dropped);
+}
+
 static void lapic_init_bsp(void)
 {
 	x2apic_choose();
 	lapic = (volatile uint32_t *)ioremap(LAPIC_PHYS, 0x1000,
 	                                     VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	lapic_write(LAPIC_SPIV, lapic_read(LAPIC_SPIV) | 0x100 | 0xFF);
+	lapic_drain();
 	/* Firmware is free to leave these masked. The 8259 reaches the BSP only
 	 * through LINT0 as ExtINT, so without this no legacy IRQ arrives. */
 	lapic_write(LAPIC_LVT_LINT0, LVT_DM_EXTINT);
@@ -436,6 +469,14 @@ void lapic_timer_mask(void)
 	lt->dl = 0;
 	lt->set_for = 0;
 	if (lapic) lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
+}
+
+/* For another kernel (kexec): no interrupt of this APIC's own any more. */
+void lapic_quiet(void)
+{
+	cpu_unwatch();
+	lapic_timer_mask();
+	if (lapic) lapic_write(LAPIC_LVT_PERF, LVT_MASKED);
 }
 
 /* The BSP's timer while it sleeps in s2idle: one shot after ns (the poll for a

@@ -40,7 +40,7 @@ static int ehci_wait(volatile uint32_t *reg, uint32_t mask, uint32_t want, uint3
 {
 	uint64_t t = usb_now();
 	while ((*reg & mask) != want)
-		if (usb_now() - t > ms * USB_NS_PER_MS) return -1;
+		if (usb_since(t) > ms * USB_NS_PER_MS) return -1;
 		else cpu_relax();
 	return 0;
 }
@@ -55,7 +55,7 @@ static void ehci_bios_handoff(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t hcc
 				pci_write32(bus, dev, fn, eecp, cap | LEGSUP_OS);
 				uint64_t t = usb_now();
 				while ((pci_read32(bus, dev, fn, eecp) & LEGSUP_BIOS) &&
-				       usb_now() - t < 1000 * USB_NS_PER_MS)
+				       usb_since(t) < 1000 * USB_NS_PER_MS)
 					cpu_relax();
 				if (pci_read32(bus, dev, fn, eecp) & LEGSUP_BIOS)
 					kprintf(KERN_WARN "ehci: %02x:%02x.%u: the BIOS kept it, taking it anyway\n",

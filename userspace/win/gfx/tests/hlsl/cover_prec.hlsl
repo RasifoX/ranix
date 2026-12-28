@@ -1,0 +1,1 @@
+cbuffer C { float4 a, b; } float4 main(precise float4 c : C) : SV_Target { precise float4 r = a * b + c; r.xy += c.zw * r.x; min16float4 q = (min16float4)c * (min16float4)a; min16uint u = (min16uint)c.x; return r + q + (u << 2); }

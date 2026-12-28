@@ -165,7 +165,7 @@ int          drm_gem_busy(drm_gem_t *o, int write);
 int          drm_gem_wait(drm_gem_t *o, int write, uint64_t end_ns);   /* without drm_lock, o held by the caller; as drm_fence_wait */
 void      *drm_gem_vaddr(drm_gem_t *o, uint64_t off, uint64_t *avail);
 uint64_t   drm_gem_mmap_offset(drm_gem_t *o);
-struct vfs_file *drm_gem_file(drm_gem_t *o, uint64_t ino);     /* one of its own that holds it, for a mapping; NULL: no memory */
+struct vfs_file *drm_gem_file(drm_gem_t *o, uint64_t ino, int mode);   /* one of its own that holds it, for a mapping; mode: the O_ACCMODE bits it is mapped with; NULL: no memory */
 /* syncobjs, under drm_lock. point 0: the binary payload, else a timeline point. */
 drm_syncobj_t *drm_syncobj_find(drm_filep_t *fp, uint32_t h);
 int          drm_syncobj_attach(drm_syncobj_t *s, uint64_t point, drm_fence_t *f);   /* takes its own reference; -ENOMEM (never for point 0) */

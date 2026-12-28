@@ -52,19 +52,20 @@ int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *u
 	c->rax = ur->rax; c->rcx = ur->rcx; c->rdx = ur->rdx;
 	c->rsi = ur->rsi; c->rdi = ur->rdi;
 	c->rip = ur->rip;
-	/* a tracee runs at ring 3 — sanitize like rt_sigreturn: keep the user
-	 * arithmetic flags, force IF=1 / IOPL=0 so SETREGS can't disable IRQs or
-	 * grant I/O privilege in the tracee. */
-	c->rflags = (ur->eflags & 0x00000CD5UL) | 0x202UL;
+	c->rflags = RFLAGS_FROM_USER(ur->eflags);   /* as rt_sigreturn */
 	c->rsp = ur->rsp;
 	if (t->in_syscall) t->last_syscall = (int)ur->orig_rax;   /* the call about to run; -1: none */
 	return 0;
 }
 
+/* A program may set TF itself, to have a SIGTRAP after each instruction: that one
+ * stays in its frame. Only the tracer's is put in and taken out here. */
 void arch_ptrace_single_step(arch_context_t *c, int on)
 {
-	if (on) c->rflags |= (1UL << 8);     /* RFLAGS.TF */
-	else    c->rflags &= ~(1UL << 8);
+	process_t *p = task_current();
+	const uint64_t tf = 1UL << 8;        /* RFLAGS.TF */
+	if (on && !(c->rflags & tf)) { c->rflags |= tf; p->step_tf = 1; }
+	else if (!on && p->step_tf)  { c->rflags &= ~tf; p->step_tf = 0; }
 }
 
 /* the tracee is stopped, off the CPU: its FPU state is in its task, put

@@ -4,6 +4,7 @@
  */
 #include <kernel/sync.h>
 #include <kernel/net/arp.h>
+#include <kernel/net/neigh_age.h>
 #include <kernel/net/neighq.h>
 #include <kernel/net/eth.h>
 #include <kernel/lib/string.h>
@@ -39,7 +40,8 @@ typedef struct {
 
 typedef struct {
     netdev_t *dev; uint32_t ip; uint8_t mac[6]; uint8_t state;
-    uint32_t age; uint64_t updated;
+    uint8_t perm;     /* root set it for good (SIOCSARP, ATF_PERM): no answer changes it */
+    uint32_t age; neigh_age_t heard;
 } arp_entry_t;
 static arp_entry_t arp_table[ARP_TABLE_SIZE];
 static uint32_t    arp_clock;
@@ -58,9 +60,11 @@ static int tab_slot(void)
 {
     int oldest = 0;
     for (int i = 0; i < ARP_TABLE_SIZE; i++) {
-        if (!arp_table[i].state) return i;
-        if (arp_table[i].age < arp_table[oldest].age) oldest = i;
+        if (!arp_table[i].state) { oldest = i; break; }
+        if (arp_table[i].perm < arp_table[oldest].perm ||
+            (arp_table[i].perm == arp_table[oldest].perm && arp_table[i].age < arp_table[oldest].age)) oldest = i;
     }
+    arp_table[oldest].perm = 0;
     return oldest;
 }
 
@@ -75,13 +79,13 @@ static int arp_learn(netdev_t *dev, uint32_t ip, const uint8_t *mac, int create)
         i = tab_slot();
         arp_table[i].dev = dev; arp_table[i].ip = ip; arp_table[i].state = 0;
     }
-    if (i >= 0) {
+    if (i >= 0 && !arp_table[i].perm) {
         arp_entry_t *e = &arp_table[i];
         int same = e->state == ARP_COMPLETE && !memcmp(e->mac, mac, 6);
-        if (e->state != ARP_COMPLETE || same || kernel_ticks >= e->updated + ARP_LOCKTIME) {
+        if (e->state != ARP_COMPLETE || same || kernel_ticks >= e->heard.seen + ARP_LOCKTIME) {
             memcpy(e->mac, mac, 6);
             e->state = ARP_COMPLETE;
-            e->updated = kernel_ticks;
+            neigh_seen(&e->heard);
             e->age = ++arp_clock;
             ok = 1;
         }
@@ -90,19 +94,24 @@ static int arp_learn(netdev_t *dev, uint32_t ip, const uint8_t *mac, int create)
     return ok;
 }
 
-/* A request goes out for ip: hold an incomplete entry for the answer. */
-static void arp_want(netdev_t *dev, uint32_t ip)
+/* A request goes out for ip: hold an incomplete entry for the answer. 1 when
+ * it is due, one a second however many packets wait. */
+static int arp_want(netdev_t *dev, uint32_t ip)
 {
     uint64_t f = spin_lock_irq(&arp_tab_lock);
-    if (tab_find(dev, ip) < 0) {
-        int i = tab_slot();
+    int i = tab_find(dev, ip), due = 1;
+    if (i >= 0) {
+        due = arp_table[i].state == ARP_INCOMPLETE && neigh_due(&arp_table[i].heard);
+    } else {
+        i = tab_slot();
         arp_table[i].dev = dev; arp_table[i].ip = ip;
         arp_table[i].state = ARP_INCOMPLETE;
         memset(arp_table[i].mac, 0, 6);
-        arp_table[i].updated = 0;
+        arp_table[i].heard = (neigh_age_t){ .asked = kernel_ticks };
         arp_table[i].age = ++arp_clock;
     }
     spin_unlock_irq(&arp_tab_lock, f);
+    return due;
 }
 
 /* No answer came: forget the address we asked about. */
@@ -114,20 +123,44 @@ static void arp_unwant(netdev_t *dev, uint32_t ip)
     spin_unlock_irq(&arp_tab_lock, f);
 }
 
-void arp_forget_dev(netdev_t *dev)
+static spinlock_t arp_hold_lock = SPINLOCK_INIT;   /* the questions still open */
+
+/* ── a neighbour that does not answer ──────────────────────────────
+ * Linux asks three times a second apart (mcast_solicit, retrans_time), then
+ * gives up on the neighbour: what waits on it is dropped and its sender told
+ * "no route to host" (a connect() fails in 3 s). Asked once and then never
+ * again, a connect to a dead address waited out every SYN retry. */
+#define ARP_PROBES       3
+#define ARP_RETRANS_TICK TIMER_HZ
+#define ARP_PEND_SIZE    8
+static struct { netdev_t *dev; uint32_t ip; uint64_t next; int sent; } arp_pend[ARP_PEND_SIZE];
+
+static void forget(netdev_t *dev, int perm)
 {
     neighq_forget_dev(dev);
-    uint64_t f = spin_lock_irq(&arp_tab_lock);
+    uint64_t f = spin_lock_irq(&arp_hold_lock);
+    for (int i = 0; i < ARP_PEND_SIZE; i++)
+        if (arp_pend[i].dev == dev) { arp_pend[i].sent = 0; arp_pend[i].dev = NULL; }
+    spin_unlock_irq(&arp_hold_lock, f);
+    f = spin_lock_irq(&arp_tab_lock);
     for (int i = 0; i < ARP_TABLE_SIZE; i++)
-        if (arp_table[i].dev == dev) arp_table[i].state = 0;
+        if (arp_table[i].dev == dev && (perm || !arp_table[i].perm)) arp_table[i].state = arp_table[i].perm = 0;
     spin_unlock_irq(&arp_tab_lock, f);
 }
 
-int arp_neigh_get(int i, arp_neigh_t *out)
+/* Called when dev leaves its namespace's list and again just before its memory
+ * goes: a frame under way in between may have asked once more. */
+void arp_forget_dev(netdev_t *dev) { forget(dev, 1); }
+
+/* The carrier went: what comes back may be another network, or an access point
+ * with a new address. Only what root set for good stays. */
+void arp_link_lost(netdev_t *dev) { forget(dev, 0); }
+
+int arp_neigh_get(const net_namespace_t *ns, int i, arp_neigh_t *out)
 {
     if (i < 0 || i >= ARP_TABLE_SIZE) return -1;
     uint64_t f = spin_lock_irq(&arp_tab_lock);
-    int st = arp_table[i].state;
+    int st = arp_table[i].state && arp_table[i].dev->net_ns == ns ? arp_table[i].state : 0;
     if (st) {
         out->dev = arp_table[i].dev; out->ip = arp_table[i].ip;
         memcpy(out->mac, arp_table[i].mac, 6);
@@ -140,8 +173,6 @@ int arp_neigh_get(int i, arp_neigh_t *out)
 /* ── packets waiting on a reply ──────────────────────────────────
  * Held in the neighbour queue (neighq.c), every one of them, in order: keeping
  * only the latest sent a fragmented datagram's last fragment alone. */
-static spinlock_t  arp_hold_lock = SPINLOCK_INIT;   /* the probes below */
-
 static void arp_flush(netdev_t *dev, uint32_t ip, const uint8_t *mac) { neighq_flush(dev, &ip, 4, mac, ETH_P_IP); }
 
 /* The answer may come between the caller's lookup and the packet's place in the
@@ -158,17 +189,7 @@ void arp_hold(netdev_t *dev, uint32_t ip, skb_t *skb)
     if (hit) arp_flush(dev, ip, mac);
 }
 
-static void arp_request(netdev_t *dev, uint32_t ip);
-
-/* ── a neighbour that does not answer ──────────────────────────────
- * Linux asks three times a second apart (mcast_solicit, retrans_time), then
- * gives up on the neighbour: what waits on it is dropped and its sender told
- * "no route to host" (a connect() fails in 3 s). Asked once and then never
- * again, a connect to a dead address waited out every SYN retry. */
-#define ARP_PROBES       3
-#define ARP_RETRANS_TICK TIMER_HZ
-#define ARP_PEND_SIZE    8
-static struct { netdev_t *dev; uint32_t ip; uint64_t next; int sent; } arp_pend[ARP_PEND_SIZE];
+static void arp_request(netdev_t *dev, uint32_t ip, const uint8_t *to);
 
 /* under arp_hold_lock */
 static int pend_find(netdev_t *dev, uint32_t ip)
@@ -210,9 +231,12 @@ static void arp_tick(void)
         uint64_t f = spin_lock_irq(&arp_hold_lock);
         netdev_t *dev = arp_pend[i].dev;
         uint32_t ip = arp_pend[i].ip;
+        net_namespace_t *ns = dev ? dev->net_ns : NULL;   /* dev may be in another one later */
         int act = 0;   /* 1: ask again, 2: give up */
         if (arp_pend[i].sent && kernel_ticks >= arp_pend[i].next) {
-            if (arp_pend[i].sent < ARP_PROBES) {
+            /* held until this is done with it: its namespace may end meanwhile */
+            if (!net_ns_tryget(ns)) arp_pend[i].sent = 0;
+            else if (arp_pend[i].sent < ARP_PROBES) {
                 arp_pend[i].sent++;
                 arp_pend[i].next = kernel_ticks + ARP_RETRANS_TICK;
                 act = 1;
@@ -222,14 +246,16 @@ static void arp_tick(void)
             }
         }
         spin_unlock_irq(&arp_hold_lock, f);
-        if (act == 1) { arp_want(dev, ip); arp_request(dev, ip); }   /* the entry may have been evicted */
-        if (act != 2) continue;
+        if (act == 1) { arp_want(dev, ip); arp_request(dev, ip, eth_bcast); }   /* the entry may have been evicted */
+        if (!act) continue;
+        if (act == 1) { net_ns_put(ns); continue; }
         arp_unwant(dev, ip);
         skb_t *held;   /* each sender of what waited is told, as Linux's arp_error_report */
         while ((held = neighq_take(dev, &ip, 4))) {
-            ip_report_unreachable(dev->net_ns, held->data, held->len, 113 /* EHOSTUNREACH */);
+            ip_report_unreachable(ns, held->data, held->len, 113 /* EHOSTUNREACH */);
             skb_free(held);
         }
+        net_ns_put(ns);
     }
 }
 
@@ -242,18 +268,20 @@ int arp_lookup(netdev_t *dev, uint32_t ip, uint8_t *mac_out)
 
     uint64_t f = spin_lock_irq(&arp_tab_lock);
     int i = tab_find(dev, ip), hit = i >= 0 && arp_table[i].state == ARP_COMPLETE;
+    int age = hit && !arp_table[i].perm ? neigh_use(&arp_table[i].heard) : NEIGH_FRESH;
+    if (age == NEIGH_GONE) hit = arp_table[i].state = 0;
     if (hit) {
         memcpy(mac_out, arp_table[i].mac, 6);
         arp_table[i].age = ++arp_clock;
     }
     spin_unlock_irq(&arp_tab_lock, f);
+    if (age == NEIGH_ASK) arp_request(dev, ip, mac_out);
     if (hit) return 0;
-    arp_want(dev, ip);
-    if (pend_start(dev, ip)) arp_request(dev, ip);
+    if (arp_want(dev, ip) && pend_start(dev, ip)) arp_request(dev, ip, eth_bcast);
     return -1;
 }
 
-static void arp_request(netdev_t *dev, uint32_t ip)
+static void arp_request(netdev_t *dev, uint32_t ip, const uint8_t *to)
 {
     skb_t *skb = skb_alloc();
     if (!skb) return;
@@ -270,11 +298,19 @@ static void arp_request(netdev_t *dev, uint32_t ip)
 
     /* prepend ethernet header */
     eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
-    memcpy(eh->dst, eth_bcast, 6);
+    memcpy(eh->dst, to, 6);
     memcpy(eh->src, dev->mac, 6);
     eh->type = htons(ETH_P_ARP);
 
     netdev_tx(dev, skb);
+}
+
+/* A request for one's own address (RFC 5944 4.6): whoever knew it elsewhere, a switch
+ * or a neighbour, learns where it is now. */
+void arp_announce(netdev_t *dev)
+{
+    if (dev->ip && !dev->admin_down && !netdev_is_loopback(dev) && net_conf4(dev, IP4_ARP_NOTIFY))
+        arp_request(dev, dev->ip, eth_bcast);
 }
 
 /* An address no host may use as its own (Linux's martian sources) */
@@ -303,11 +339,12 @@ static void arp_conflict(netdev_t *dev, const uint8_t *sha)
 static void arp_reply(netdev_t *dev, skb_t *skb)
 {
     arp_pkt_t *r = (arp_pkt_t *)skb->data;
+    uint32_t asked = r->tpa;
     r->oper = htons(ARP_OP_REPLY);
     memcpy(r->tha, r->sha, 6);
     r->tpa = r->spa;
     memcpy(r->sha, dev->mac, 6);
-    r->spa = htonl(dev->ip);
+    r->spa = asked;
     skb->len = sizeof(arp_pkt_t);   /* no trailing padding back */
 
     eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
@@ -333,9 +370,10 @@ void arp_rx(netdev_t *dev, skb_t *skb)
 
     uint32_t spa = ntohl(a->spa);
     uint32_t tpa = ntohl(a->tpa);
-    int for_us = dev->ip && tpa == dev->ip;
+    int local = (tpa >> 24) == 127 && net_conf4(dev, IP4_ROUTE_LOCALNET);
+    int for_us = (dev->ip && tpa == dev->ip) || (local && net_local4(dev->net_ns, tpa));
 
-    if ((tpa >> 28) == 0xe || (tpa >> 24) == 127) { skb_free(skb); return; }
+    if ((tpa >> 28) == 0xe || ((tpa >> 24) == 127 && !local)) { skb_free(skb); return; }
     if (spa == 0) {                       /* an address probe (RFC 5227): answer, learn nothing */
         if (op == ARP_OP_REQ && for_us) arp_reply(dev, skb);
         else skb_free(skb);
@@ -354,4 +392,47 @@ void arp_rx(netdev_t *dev, skb_t *skb)
 
     if (op == ARP_OP_REQ && for_us) arp_reply(dev, skb);
     else skb_free(skb);
+}
+
+/* SIOCSARP: root names a neighbour (a DHCP server the client that has no address
+ * yet). What waits for its answer leaves. */
+void arp_set(netdev_t *dev, uint32_t ip, const uint8_t *mac, int perm)
+{
+    uint64_t f = spin_lock_irq(&arp_tab_lock);
+    int i = tab_find(dev, ip);
+    if (i < 0) i = tab_slot();
+    arp_entry_t *e = &arp_table[i];
+    e->dev = dev;
+    e->ip = ip;
+    memcpy(e->mac, mac, 6);
+    e->state = ARP_COMPLETE;
+    e->perm = (uint8_t)perm;
+    neigh_seen(&e->heard);
+    e->age = ++arp_clock;
+    spin_unlock_irq(&arp_tab_lock, f);
+    pend_done(dev, ip);
+    arp_flush(dev, ip, mac);
+}
+
+/* SIOCGARP: 0 and the entry (perm in *perm), -1 when there is none */
+int arp_get(netdev_t *dev, uint32_t ip, uint8_t *mac, int *perm)
+{
+    uint64_t f = spin_lock_irq(&arp_tab_lock);
+    int i = tab_find(dev, ip), hit = i >= 0 && arp_table[i].state == ARP_COMPLETE;
+    if (hit) {
+        memcpy(mac, arp_table[i].mac, 6);
+        *perm = arp_table[i].perm;
+    }
+    spin_unlock_irq(&arp_tab_lock, f);
+    return hit ? 0 : -1;
+}
+
+/* SIOCDARP: 0, or -1 when there is none */
+int arp_del(netdev_t *dev, uint32_t ip)
+{
+    uint64_t f = spin_lock_irq(&arp_tab_lock);
+    int i = tab_find(dev, ip);
+    if (i >= 0) arp_table[i].state = arp_table[i].perm = 0;
+    spin_unlock_irq(&arp_tab_lock, f);
+    return i >= 0 ? 0 : -1;
 }

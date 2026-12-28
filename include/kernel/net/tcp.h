@@ -86,6 +86,11 @@ void tcp_tick(void);
 
 /* Deliver received data into socket's recv queue and wake waiter; bytes taken */
 int sock_tcp_deliver(socket_t *s, const void *data, uint16_t len);
+/* A stream to this machine itself, more than a segment at a time. fit: how much of
+ * len to put into one buffer (skb_ext_alloc) now, 0 when it has to go segment by
+ * segment (tcp_send). send: its return is tcp_send's. */
+uint32_t tcp_burst_fit(const socket_t *s, size_t len);
+int tcp_send_burst(socket_t *s, struct skb_ext *x, uint32_t len);
 
 /* Find a SOCK_STREAM socket by 4-tuple */
 socket_t *tcp_sock_find(struct net_namespace *ns, uint32_t local_ip, uint16_t local_port,
@@ -96,11 +101,12 @@ socket_t *tcp_sock_find(struct net_namespace *ns, uint32_t local_ip, uint16_t lo
  * Addresses and ports in host order. */
 void tcp_unreachable(struct net_namespace *ns, uint32_t local_ip, uint16_t local_port,
                      uint32_t remote_ip, uint16_t remote_port, int err);
-socket_t *tcp_sock_find6(struct net_namespace *ns, uint16_t local_port,
+socket_t *tcp_sock_find6(struct net_namespace *ns, const in6_addr_t *local_ip6, uint16_t local_port,
                          const in6_addr_t *remote_ip6, uint16_t remote_port);
 
-/* Find a LISTEN socket by local port + family */
-socket_t *tcp_listen_find(struct net_namespace *ns, uint16_t local_port, int domain);
+/* Find the LISTEN socket for a SYN to this address (dst6, or dst4 when it is NULL) and port */
+socket_t *tcp_listen_find(struct net_namespace *ns, uint16_t local_port,
+                          const in6_addr_t *dst6, uint32_t dst4);
 
 void     tcp_rx_consumed(socket_t *s, uint32_t n);
 uint16_t alloc_port(void);

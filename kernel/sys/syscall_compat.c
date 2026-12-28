@@ -16,6 +16,8 @@ static long iov_at_upto(vfs_file_t *f, const iovec_t *iov, int cnt, off_t pos, i
 	long want = iov_check(f, iov, cnt);   /* syscall_io.c */
 	if (want <= 0) return want;
 	long total = 0;
+	VFS_TURN(turn);   /* the pieces are one write */
+	if (write && vfs_write_turn(f, pos, (size_t)want, &turn)) return -EINTR;
 	for (int i = 0; i < cnt && (size_t)total < limit; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -14;
@@ -48,13 +50,8 @@ static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
 static long sys_preadv(int fd, const iovec_t *iov, int cnt, off_t pos)  { return iov_at(fd, iov, cnt, pos, 0); }
 static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return iov_at(fd, iov, cnt, pos, 1); }
 
-/* offset -1 means the file position. The RWF_ flags Linux knows (HIPRI..ATOMIC)
- * are hints here, but for NOWAIT and a write's DSYNC and SYNC; any other bit is
- * EOPNOTSUPP, as on Linux. */
-#define RWF_KNOWN  0x7f
-#define RWF_DSYNC  0x02
-#define RWF_SYNC   0x04
-#define RWF_NOWAIT 0x08
+/* offset -1 means the file position. Of the RWF_ flags Linux knows, HIPRI and ATOMIC
+ * are hints here; any other bit is EOPNOTSUPP, as on Linux. */
 
 /* RWF_NOWAIT on a read, as Linux's IOCB_NOWAIT: of want bytes at pos, how many
  * the file has in memory already (its pages cached, holes too), up to the first
@@ -92,7 +89,8 @@ static long rwf_check(const vfs_file_t *f, const iovec_t *iov, int cnt, off_t po
 	if (pos < -1) return -EINVAL;
 	long want = iov_check(f, iov, cnt);
 	if (want <= 0) return want;
-	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
+	int no = vfs_rwf_refused(f, flags);
+	if (no) return no;
 	if ((flags & RWF_NOWAIT) && nowait_unknown(f)) return -EOPNOTSUPP;
 	return want;
 }
@@ -120,9 +118,10 @@ static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int fla
 	vfs_file_t *f = ref.file;
 	long ask = rwf_check(f, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;
-	long r = iov_file(f, iov, cnt, pos, 1);
-	if (r <= 0 || !(flags & (RWF_DSYNC | RWF_SYNC))) return r;
-	return vfs_write_synced(f, r, flags & RWF_SYNC ? VFS_SYNC_ALL : VFS_SYNC_DATA);
+	vfs_file_t c, *w = vfs_rwf_file(f, flags, &c);
+	long r = iov_file(w, iov, cnt, pos, 1);
+	if (w != f && pos == -1) f->pos = w->pos;
+	return vfs_rwf_synced(f, r, flags);
 }
 
 static long utimes_common(int dirfd, const char *path, const ktv_t *utv)
@@ -169,38 +168,60 @@ static int file_page_in(vfs_file_t *f, off_t off)
 	return pagefile_is(in) && pagefile_present(in, i, i + 1);
 }
 
+/* mincore's answers for the n pages at va, as far as the tables and the regions
+ * give them: how many. The next one is a file's page not mapped here, or nothing. */
+static size_t mincore_run(vm_space_t *vm, uint64_t va, size_t n, uint8_t *vec)
+{
+	size_t i = 0;
+	const uint64_t *pte = NULL;
+	vma_t *v = NULL;
+	uint64_t f = spin_lock_irq(&vm->fault_lock);
+	for (; i < n; i++, va += PAGE_SIZE) {
+		if (!i || !(va & (HUGE_PAGE_SIZE - 1))) pte = arch_pte_find(vm, va);   /* a leaf table's start */
+		else if (pte) pte++;
+		if (pte ? *pte && !swp_pte_is(*pte) : arch_vm_get_paddr(vm->root, va) != 0) { vec[i] = 1; continue; }   /* a PROT_NONE page too */
+		if (!v || va < v->vaddr || va >= v->vaddr + v->size) v = vma_find_locked(vm, va);
+		if (v ? v->file && !(v->flags & VMA_ANON) : !(pte && *pte)) break;
+		vec[i] = 0;
+	}
+	spin_unlock_irq(&vm->fault_lock, f);
+	return i;
+}
+
 static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 {
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
 	if (!access_ok((void *)addr, len)) return -ENOMEM;
 	size_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
 	vm_space_t *vm = task_current()->vm;
-	for (size_t i = 0; i < pages; i++) {
+	uint8_t vec[256];
+	for (size_t i = 0; i < pages; ) {
 		uint64_t va = addr + i * PAGE_SIZE;
-		uint8_t in = arch_vm_get_paddr(vm->root, va) ? 1 : 0;   /* a PROT_NONE page too */
-		if (!in) {
-			int known = 0;
+		size_t n = mincore_run(vm, va, pages - i < sizeof(vec) ? pages - i : sizeof(vec), vec);
+		if (!n) {
+			/* a file's page this mapping has not touched may be in memory all
+			 * the same: ask the file (mapped lazily since c1057) */
 			vfs_file_t *file = NULL;
 			off_t foff = 0;
 			uint64_t f = spin_lock_irq(&vm->fault_lock);
-			for (vma_t *v = vm->vmas; v && !known; v = v->next) {
-				known = va >= v->vaddr && va < v->vaddr + v->size;
-				/* a file's page this mapping has not touched may be in memory
-				 * all the same: ask the file (mapped lazily since c1057) */
-				if (known && v->file && !(v->flags & VMA_ANON) && v->file->inode) {
-					file = v->file;
-					__atomic_add_fetch(&file->refcount, 1, __ATOMIC_SEQ_CST);
-					foff = (off_t)(v->pgoff + (va - v->vaddr));
-				}
+			vma_t *v = vma_find_locked(vm, va);
+			if (v && v->file && !(v->flags & VMA_ANON) && v->file->inode) {
+				file = v->file;
+				__atomic_add_fetch(&file->refcount, 1, __ATOMIC_SEQ_CST);
+				foff = (off_t)(v->pgoff + (va - v->vaddr));
 			}
 			spin_unlock_irq(&vm->fault_lock, f);
-			if (!known && !swap_pte_at(vm, va)) return -ENOMEM;   /* nothing mapped there */
+			if (!v && !swap_pte_at(vm, va)) return -ENOMEM;   /* nothing mapped there */
+			vec[0] = 0;
+			n = 1;
 			if (file) {
-				in = (uint8_t)file_page_in(file, foff);
+				vec[0] = (uint8_t)file_page_in(file, foff);
 				fput(file);
 			}
 		}
-		if (copy_to_user(uvec + i, &in, 1) != 0) return -EFAULT;
+		if (copy_to_user(uvec + i, vec, n) != 0) return -EFAULT;
+		i += n;
+		cond_resched();
 	}
 	return 0;
 }
@@ -464,15 +485,19 @@ static long sys_pkey_mprotect(uint64_t addr, size_t len, int prot, int pkey)
 	return pkey == -1 ? sys_mprotect(addr, len, prot) : -22;
 }
 
-/* RESOLVE_ restrictions are not enforced, and silently ignoring one would defeat
- * its caller: such a request fails so it falls back to its own checks. */
+/* openat with limits on the way to the file (vfs_open_resolve) */
 static long sys_openat2(int dirfd, const char *path, const void *uhow, size_t size)
 {
 	struct { uint64_t flags, mode, resolve; } how;
 	if (size < sizeof(how)) return -EINVAL;
 	if (copy_from_user(&how, uhow, sizeof(how)) != 0) return -EFAULT;
-	if (how.resolve) return -ENOSYS;
-	return sys_openat(dirfd, path, (int)how.flags, (mode_t)how.mode);
+	if (!how.resolve) return sys_openat(dirfd, path, (int)how.flags, (mode_t)how.mode);
+	if (how.resolve & ~0x3fULL) return -ENOSYS;
+	if ((how.resolve & RESOLVE_BENEATH) && (how.resolve & RESOLVE_IN_ROOT)) return -EINVAL;
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	int r = copy_path_from_user(kp, path);
+	return r ? r : vfs_open_resolve(kp, dirfd, (int)how.flags, (mode_t)how.mode, (unsigned)how.resolve);
 }
 
 /* fchmodat with flags. A symlink has no mode of its own: with

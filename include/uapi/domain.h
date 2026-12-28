@@ -52,6 +52,21 @@ typedef struct {
 } dom_boot_t;
 #define DOM_ABI          1
 
+/* A driver in a file of its own (insmod): a domain image with an ELF note that
+ * says what it is. Name DOM_NOTE_NAME, type DOM_NOTE_DRIVER, content a
+ * dom_driver_t. DOMAIN_DRIVER in domain/rt.h writes it. */
+#define DOM_NOTE_NAME    "Ranix"
+#define DOM_NOTE_DRIVER  1
+#define DOM_DRIVER_IDS   16
+#define DOM_DRIVER_NET   1       /* a network card: include/drivers/net/nic.h */
+typedef struct {
+	uint32_t abi;            /* DOM_ABI */
+	uint32_t kind;           /* DOM_DRIVER_* */
+	uint32_t bars;           /* bit n: it needs the PCI function's memory region n, granted in this order */
+	char     name[24];
+	struct { uint16_t vendor, device; } id[DOM_DRIVER_IDS];   /* the functions it drives, vendor 0 after the last */
+} dom_driver_t;
+
 /* The self-test image's operations (domain/selftest.c), asked for with
  * PR_RANIX_DOMAIN_TEST. The first ones return; each of the others breaks a
  * rule on purpose, and the domain is stopped for it. */

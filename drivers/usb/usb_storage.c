@@ -53,7 +53,14 @@ static void string_serial(usb_dev_t *d, uint8_t index)
 
 static int xhci_bot_bulk(usb_bot_t *b, int in, uint64_t phys, uint32_t len, uint32_t *got)
 {
-	int rc = bulk_xfer_ms(b->hc, in, phys, len, got, b->wait_ms ? b->wait_ms : XFER_MS);
+	/* the first time a transfer is lost it is given up sooner: more often it is lost
+	 * than the stick busy, and a busy one gets the longer wait on the next try */
+	uint32_t ms = b->wait_ms ? b->wait_ms : b->failed ? XFER_MS : XFER_FIRST_MS;
+	static const uint16_t mbit[] = { 0, 12, 1, 480, 5000, 10000 };
+	usb_dev_t *d = b->hc;
+	int rc = bulk_xfer_ms(d, in, phys, len, got, ms);
+	b->lost_code = d->lost_code;
+	b->mbit = d->speed < sizeof(mbit) / sizeof(mbit[0]) ? mbit[d->speed] : 0;
 	return rc == XFER_OK ? USB_BOT_XFER_OK : rc == XFER_STALL ? USB_BOT_XFER_STALL : USB_BOT_XFER_ERROR;
 }
 
@@ -62,12 +69,22 @@ static void xhci_bot_recover(usb_bot_t *b, int in, int stalled)
 	ep_recover(b->hc, in, stalled);
 }
 
-static void xhci_bot_reset(usb_bot_t *b)
+static int xhci_bot_reset(usb_bot_t *b)
 {
 	usb_dev_t *d = b->hc;
-	ctrl_xfer(d, 0x21, 0xFF, 0, d->iface, 0, 0);
-	ctrl_xfer(d, 0x02, 1, 0, d->addr_in, 0, 0);
-	ctrl_xfer(d, 0x02, 1, 0, d->addr_out, 0, 0);
+	d->x->n_recover++;
+	ep_quiesce(d, (uint32_t)d->dci_in, &d->ep_in);
+	ep_quiesce(d, (uint32_t)d->dci_out, &d->ep_out);
+	if (ctrl_xfer(d, 0x21, 0xFF, 0, d->iface, 0, 0) != 0 ||
+	    ctrl_xfer(d, 0x02, 1, 0, d->addr_in, 0, 0) != 0 ||
+	    ctrl_xfer(d, 0x02, 1, 0, d->addr_out, 0, 0) != 0) return -1;
+	return bulk_restart(d, BULK_BOTH);
+}
+
+/* The port reset and the device where it was: addressed, configured, same disk. */
+static int xhci_bot_restart(usb_bot_t *b)
+{
+	return dev_restart(b->hc);
 }
 
 static void xhci_bot_lock(void)   { mutex_lock(&usb_lock); }
@@ -75,6 +92,7 @@ static void xhci_bot_unlock(void) { mutex_unlock(&usb_lock); }
 
 static const usb_bot_ops_t xhci_bot_ops = {
 	.bulk = xhci_bot_bulk, .recover = xhci_bot_recover, .reset = xhci_bot_reset,
+	.restart = xhci_bot_restart,
 	.lock = xhci_bot_lock, .unlock = xhci_bot_unlock, .name = "xhci",
 };
 
@@ -90,6 +108,7 @@ static int scsi_attach(usb_dev_t *d)
 	b->data_phys = d->data_phys;
 	b->data_max = DATA_BYTES;
 	b->tag = 0;
+	b->failed = b->given_up = b->dead = 0;
 	memcpy(b->serial, d->serial, sizeof(b->serial));
 	return usb_bot_attach(b);
 }

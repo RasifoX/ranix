@@ -136,7 +136,8 @@ static void linux_files(vfs_inode_t *R)
 }
 
 /* mode 0: metadata_csum, 1: no checksums, 2: must come up read-only, 3: as 0 on
- * an image Linux has mounted (no /linux), 4: mount, change one name, unmount */
+ * an image Linux has mounted (no /linux), 4: mount, change one name, unmount,
+ * 8: as 4, asked for read-only first, 9: as 8, e2fsck putting the counts right meanwhile */
 int ext4rw_scenario(uint64_t sectors, int mode)
 {
 	static block_device_t dev;
@@ -145,11 +146,27 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	if (mode == 7) return ext4rw_xattr_stage(sectors); /* extended attributes: xattrs.c */
 	memcpy(dev.name, "image", 6);
 	dev.size_blocks = sectors;
+	int fixed = mode == 9;
+	uint32_t sb[128], was_blocks = 0, was_inodes = 0;   /* sector 2; words 3 and 4 are the free counts */
+	if (fixed) mode = 8;
+	if (mode == 8) mnt.flags = MS_RDONLY;   /* mount -o ro of a disk that takes writes */
 	if (ext2_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
 	vfs_inode_t *R = mnt.root->inode;
 	if (host_crash_after()) kernel_ticks = 1000000;   /* ranix.fscrash is due: see kstubs.c */
 	int ro = !!(mnt.flags & MS_RDONLY);
-	EXPECT(ro == (mode == 2 || mode == 5), "read-only as expected", ro);
+	EXPECT(ro == (mode == 2 || mode == 5 || mode == 8), "read-only as expected", ro);
+	/* a remount may lift what was asked for, never what the filesystem said */
+	EXPECT((mnt.ro_lock == MNT_RO_FS) == (mode == 2 || mode == 5), "read-only for good as expected", mnt.ro_lock);
+	if (mode == 8) {
+		EXPECT(host_writes == 0, "a mount asked for read-only writes nothing", host_writes);
+		ro = 0;   /* and now remount,rw */
+		if (fixed) {
+			EXPECT(block_read(&dev, 2, (void *)sb, 1) == 0, "read the superblock", 0);
+			was_blocks = sb[3]; was_inodes = sb[4];
+			sb[3] += 3; sb[4] += 5;
+			EXPECT(block_write(&dev, 2, (void *)sb, 1) == 0, "write the superblock", 0);
+		}
+	}
 	if (ro) {
 		EXPECT(count_names(R) > 0, "the root lists", 0);
 		mnt.kill_sb(mnt.priv);
@@ -158,7 +175,7 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 		return fails != 0;
 	}
 
-	if (mode == 4) {   /* what the log held is replayed at mount; this commits once more */
+	if (mode == 4 || mode == 8) {   /* what the log held is replayed at mount; this commits once more */
 		/* lost+found: empty and roomy, unlike a root a crashed run filled */
 		vfs_inode_t *LF = look(R, "lost+found");
 		int cr = -2;
@@ -167,6 +184,11 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 			if ((cr = LF->iops->create(LF, nm("after-replay-", (int)((host_writes + k) % 1000)), 0644)) != -EEXIST) break;
 		EXPECT(cr == 0, "create after replay", cr);
 		mnt.kill_sb(mnt.priv);
+		if (fixed) {
+			EXPECT(block_read(&dev, 2, (void *)sb, 1) == 0, "read the superblock", 0);
+			EXPECT(sb[3] == was_blocks + 3, "e2fsck's free blocks kept", (int)(sb[3] - was_blocks));
+			EXPECT(sb[4] == was_inodes + 5 - 1, "e2fsck's free inodes kept, less the new file", (int)(sb[4] - was_inodes));
+		}
 		host_say(fails ? "ext4rw: FAILED\n" : "ext4rw: OK\n");
 		return fails != 0;
 	}

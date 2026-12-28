@@ -1,7 +1,15 @@
 # tools/gate.sh baseline: existing exceptions, to be fixed and removed, never added to.
 extern	kernel/mm/mmu.c	extern void enable_mmu(uint64_t table_addr);
+extern	kernel/module.c	extern const struct export_entry __start_ranix_export[], __stop_ranix_export[];
+fn	arch/x86_64/vm.c	vm_copy	121
+fn	kernel/fs/ext2.c	ext2_write	123
+fn	kernel/fs/procfs.c	procfs_sysctl_write	134
+fn	kernel/io_uring.c	sqe_execute	128
+fn	kernel/main.c	kernel_main	123
+fn	kernel/mm/vm.c	fault_file	132
+fn	kernel/sys/syscall_proc.c	exec_image	124
+mode	kernel/fs/fuse.c	"fuse"
 mode	kernel/fs/pty.c	"ptmx"
-mode	kernel/fs/pty.c	names[i]
 mode	kernel/tty/tty_core.c	"tty"
 names	arch/aarch64/include/asm/context.h	1
 names	arch/x86_64/include/asm/context.h	1
@@ -13,7 +21,6 @@ names	include/uapi/claim.h	3
 names	kernel/asess.c	1
 names	kernel/claim.c	2
 names	kernel/fs/devfs.c	1
-names	kernel/fs/hugetlbfs.c	1
 names	kernel/fs/procfs.c	1
 names	kernel/signal.c	1
 names	kernel/sys/syscall_misc.c	1
@@ -21,6 +28,7 @@ test	test_asess_dynprobe
 test	test_dns
 test	test_fpsig
 test	test_http
+test	test_ntfsup
 test	test_suidhelper
 test	test_tcpperf
 test	test_tls

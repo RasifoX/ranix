@@ -1,0 +1,52 @@
+LIBRARY comctl32.dll
+EXPORTS
+	MenuHelp @2
+	ShowHideMenuCtl @3
+	GetEffectiveClientRect @4
+	DrawStatusTextA @5
+	CreateStatusWindowA @6
+	CreateMappedBitmap @8
+	MakeDragList @13
+	LBItemFromPt @14
+	DrawInsert @15
+	CreateUpDownControl @16
+	InitCommonControls @17
+	Str_SetPtrW @236 NONAME
+	DSA_Create @320
+	DSA_Destroy @321
+	DSA_GetItem @322
+	DSA_GetItemPtr @323
+	DSA_InsertItem @324
+	DSA_SetItem @325
+	DSA_DeleteItem @326
+	DSA_DeleteAllItems @327
+	DPA_Create @328
+	DPA_Destroy @329
+	DPA_Grow @330
+	DPA_Clone @331
+	DPA_GetPtr @332
+	DPA_GetPtrIndex @333
+	DPA_InsertPtr @334
+	DPA_SetPtr @335
+	DPA_DeletePtr @336
+	DPA_DeleteAllPtrs @337
+	DPA_Sort @338
+	DPA_Search @339
+	DPA_CreateEx @340
+	TaskDialog @344
+	TaskDialogIndirect @345
+	LoadIconMetric @380
+	LoadIconWithScaleDown @381
+	DPA_EnumCallback @385
+	DPA_DestroyCallback @386
+	DSA_EnumCallback @387
+	DSA_DestroyCallback @388
+	SetWindowSubclass @410
+	GetWindowSubclass @411
+	RemoveWindowSubclass @412
+	DefSubclassProc @413
+	CreatePropertySheetPageA
+	CreatePropertySheetPageW
+	DestroyPropertySheetPage
+	PropertySheetA
+	PropertySheetW

@@ -15,7 +15,12 @@
  * A selector brings its descriptor's base. With a null one the base is what
  * the kernel wrote to the MSR, and user code loading null again zeroes it on
  * most CPUs, which no register shows (rdmsr does, as slowly as a write). So
- * from one program to the next only a base of zero counts as still there. */
+ * from one program to the next only a base of zero counts as still there.
+ *
+ * Three descriptors are the thread's own, for a base that 32-bit code can reach
+ * (set_thread_area): they go into the CPU's table before any selector is looked
+ * up in it. */
+#include <kernel/lib/string.h>
 #include <kernel/proc.h>
 #include <kernel/hal.h>
 #include <kernel/irq.h>
@@ -23,6 +28,7 @@
 #include <kernel/extable.h>
 #include <asm/cpu.h>
 #include <asm/gdt.h>
+#include <asm/ldt.h>
 
 #define MSR_FS_BASE        0xC0000100U
 #define MSR_KERNEL_GS_BASE 0xC0000102U   /* the user's gs base, while the kernel runs */
@@ -87,6 +93,7 @@ static void gs_set(cpu_context_t *c, uint16_t sel, uint64_t base)
 /* p's, whatever the registers hold. Interrupts off. */
 static void seg_load(cpu_context_t *c, process_t *p)
 {
+	gdt_tls_load(p->tls_desc);
 	if (p->user_ds > 3 || SEG_READ(ds) != p->user_ds) SEG_LOAD(ds, p->user_ds);
 	if (p->user_es > 3 || SEG_READ(es) != p->user_es) SEG_LOAD(es, p->user_es);
 	if (p->tls_base) p->user_fs = 0;   /* a base of its own (CLONE_SETTLS): no selector */
@@ -168,6 +175,17 @@ void seg_fork(process_t *child, process_t *parent)
 	child->user_es = parent->user_es;
 	child->user_fs = parent->user_fs;
 	child->user_gs = parent->user_gs;
+	for (int i = 0; i < GDT_TLS_ENTRIES; i++) child->tls_desc[i] = parent->tls_desc[i];
+}
+
+/* p's selectors and bases were set: into the registers, or when it runs next */
+static void seg_reload(process_t *p)
+{
+	seg_changed(p);
+	if (p != task_current()) return;
+	uint64_t f = irq_save();
+	seg_load(arch_get_cpu_ctx(), p);
+	irq_restore(f);
 }
 
 /* exec: the new image starts with null selectors and no bases */
@@ -175,11 +193,8 @@ void arch_reset_tls(process_t *p)
 {
 	p->user_ds = p->user_es = p->user_fs = p->user_gs = 0;
 	p->tls_base = p->user_gs_base = 0;
-	seg_changed(p);
-	if (p != task_current()) return;
-	uint64_t f = irq_save();
-	seg_load(arch_get_cpu_ctx(), p);
-	irq_restore(f);
+	for (int i = 0; i < GDT_TLS_ENTRIES; i++) p->tls_desc[i] = 0;
+	seg_reload(p);
 }
 
 /* arch_prctl(2): the FS and GS bases a thread's TLS sits on */
@@ -223,4 +238,83 @@ long sys_arch_prctl(int code, uint64_t addr)
 	case ARCH_SET_CPUID: return -ENODEV;
 	default:             return -EINVAL;
 	}
+}
+
+/* ── the thread's own segments ─────────────────────────────────────────── */
+
+/* The descriptor u asks for, 0 for an entry given back; -EINVAL for one that may
+ * not be a thread's: 16-bit, code, or not present. */
+static int tls_desc_make(const struct user_desc *u, uint64_t *desc)
+{
+	int none = !u->base_addr && !u->limit && !u->contents && !u->read_exec_only && !u->seg_32bit &&
+	           !u->limit_in_pages && !u->seg_not_present && !u->useable;
+	*desc = 0;
+	if (none || user_desc_empty(u)) return 0;
+	if (!u->seg_32bit || u->contents > 1 || u->seg_not_present) return -EINVAL;
+	uint64_t type = 1 | (u->read_exec_only ? 0 : 2) | (uint64_t)u->contents << 2;   /* 1: accessed, so a load does not write the table */
+	*desc = (u->limit & 0xffff) | (uint64_t)(u->base_addr & 0xffffff) << 16 |
+	        (type | 0x10 | 3 << 5 | 1 << 7) << 40 |          /* a segment, ring 3, present */
+	        (uint64_t)(u->limit >> 16 & 0xf) << 48 | (uint64_t)u->useable << 52 |
+	        1ULL << 54 | (uint64_t)u->limit_in_pages << 55 | (uint64_t)(u->base_addr >> 24) << 56;
+	return 0;
+}
+
+static void tls_desc_show(uint64_t d, uint32_t entry, struct user_desc *u)
+{
+	memset(u, 0, sizeof *u);   /* its unused bits go to the program too */
+	u->entry_number    = entry;
+	u->base_addr       = (uint32_t)(d >> 16 & 0xffffff) | (uint32_t)(d >> 56) << 24;
+	u->limit           = (uint32_t)(d & 0xffff) | (uint32_t)(d >> 48 & 0xf) << 16;
+	u->seg_32bit       = d >> 54 & 1;
+	u->contents        = d >> 42 & 3;
+	u->read_exec_only  = !(d >> 41 & 1);
+	u->limit_in_pages  = d >> 55 & 1;
+	u->seg_not_present = !(d >> 47 & 1);
+	u->useable         = d >> 52 & 1;
+}
+
+/* p's entry idx, or the one u names for -1; -1 there too takes a free one, if the
+ * caller may, and tells it which. p is the current task or a stopped one. */
+long seg_tls_set(process_t *p, int idx, struct user_desc *u, int allocate)
+{
+	struct user_desc d;
+	uint64_t desc;
+	if (copy_from_user(&d, u, sizeof d)) return -EFAULT;
+	int r = tls_desc_make(&d, &desc);
+	if (r) return r;
+	if (idx == -1) idx = (int)d.entry_number;
+	if (idx == -1 && allocate) {
+		for (idx = 0; idx < GDT_TLS_ENTRIES && p->tls_desc[idx]; idx++) { }
+		if (idx == GDT_TLS_ENTRIES) return -ESRCH;
+		idx += GDT_TLS_MIN;
+		if (put_user((uint32_t)idx, &u->entry_number)) return -EFAULT;
+	}
+	if (idx < GDT_TLS_MIN || idx >= GDT_TLS_MIN + GDT_TLS_ENTRIES) return -EINVAL;
+	/* a register that names the entry holds what it was: reload them all */
+	uint64_t f = irq_save();
+	if (p == task_current()) arch_save_tls(p);
+	p->tls_desc[idx - GDT_TLS_MIN] = desc;
+	irq_restore(f);
+	seg_reload(p);
+	return 0;
+}
+
+long seg_tls_get(process_t *p, int idx, struct user_desc *u)
+{
+	struct user_desc d;
+	if (idx == -1 && get_user(idx, (int *)&u->entry_number)) return -EFAULT;
+	if (idx < GDT_TLS_MIN || idx >= GDT_TLS_MIN + GDT_TLS_ENTRIES) return -EINVAL;
+	tls_desc_show(p->tls_desc[idx - GDT_TLS_MIN], (uint32_t)idx, &d);
+	return copy_to_user(u, &d, sizeof d) ? -EFAULT : 0;
+}
+
+/* set_thread_area(2) and get_thread_area(2), which only the 32-bit ABI has: by int
+ * $0x80 with its numbers, 243 and 244, and the address in ebx (exceptions_asm.S gives
+ * them the numbers that x86_64 leaves unused, and error code 1). A 64-bit program that
+ * runs 32-bit code of its own gets its fs there so: Wine, for 32-bit Windows programs. */
+long sys_thread_area(const arch_context_t *ctx, int set)
+{
+	if (ctx->error_code != 1) return -ENOSYS;   /* the syscall instruction */
+	struct user_desc *u = (struct user_desc *)(uint64_t)(uint32_t)ctx->rbx;
+	return set ? seg_tls_set(task_current(), -1, u, 1) : seg_tls_get(task_current(), -1, u);
 }

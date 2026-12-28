@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: EUPL-1.2
+; the numbers programs link by, from the import library of mingw-w64
+LIBRARY ws2_32.dll
+EXPORTS
+	accept @1
+	bind @2
+	closesocket @3
+	connect @4
+	getpeername @5
+	getsockname @6
+	getsockopt @7
+	htonl @8
+	htons @9
+	ioctlsocket @10
+	inet_addr @11
+	inet_ntoa @12
+	listen @13
+	ntohl @14
+	ntohs @15
+	recv @16
+	recvfrom @17
+	select @18
+	send @19
+	sendto @20
+	setsockopt @21
+	shutdown @22
+	socket @23
+	gethostbyaddr @51
+	gethostbyname @52
+	getprotobyname @53
+	getprotobynumber @54
+	getservbyname @55
+	getservbyport @56
+	gethostname @57
+	WSAAsyncSelect @101
+	WSAGetLastError @111
+	WSASetLastError @112
+	WSAStartup @115
+	WSACleanup @116
+	__WSAFDIsSet @151

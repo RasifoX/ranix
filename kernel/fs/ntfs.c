@@ -17,16 +17,22 @@
  * walker can go by the numbers getdents gives and never build the long string. It is
  * not listed by readdir.
  *
- * Mode bits say root only: nothing on the volume maps to a Ranix user, and a Windows
- * account's files should not become readable by every session on this machine.
+ * Nothing on the volume maps to a Ranix user. Without options everything is root's and
+ * for root only: a Windows account's files should not become readable by every session
+ * on this machine. uid=, gid=, umask=, fmask= and dmask= say otherwise, as for Linux's
+ * ntfs3; a desktop that mounts a disk for its user passes the first two.
  */
 #include <kernel/vfs.h>
+#include <kernel/proc.h>
+#include <kernel/fscred.h>
 #include <kernel/block.h>
 #include <kernel/sync.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
+#include <kernel/lib/fsopts.h>
+#include <kernel/kout.h>
 #include <kernel/fs/ntfs_core.h>
 #include <kernel/errno.h>
 
@@ -48,7 +54,17 @@ typedef struct {
 	vfs_dentry_t   *root;
 	uint8_t        *bounce;     /* drivers may not fault on a user buffer */
 	ntfs_info_t    *info;       /* big, one per mount under lock */
+	uint32_t        uid, gid;
+	uint32_t        fmask, dmask;   /* NO_MASK: not given, FILE_MODE and DIR_MODE hold */
 } ntfs_sb_t;
+#define NO_MASK       0xFFFFFFFFu
+
+static mode_t mode_of(const ntfs_sb_t *sb, int dir)
+{
+	uint32_t mask = dir ? sb->dmask : sb->fmask;
+	if (mask == NO_MASK) return dir ? DIR_MODE : FILE_MODE;
+	return (dir ? S_IFDIR : S_IFREG) | (0777 & ~mask);
+}
 
 vfs_iops_t ntfs_dir_iops, ntfs_file_iops, ntfs_link_iops, ntfs_id_iops;   /* defined below */
 vfs_fops_t ntfs_fops;
@@ -138,6 +154,8 @@ static vfs_inode_t *inode_new(ntfs_sb_t *sb, const ntfs_info_t *o, const char *l
 	memset(in, 0, sizeof(*in));
 	in->ino = o->mft;
 	in->nlink = o->links ? o->links : 1;
+	in->uid = sb->uid;
+	in->gid = sb->gid;
 	in->i_sb = sb;
 	ft_split(o->atime, &in->atime, &in->atime_nsec);
 	ft_split(o->mtime, &in->mtime, &in->mtime_nsec);
@@ -153,13 +171,13 @@ static vfs_inode_t *inode_new(ntfs_sb_t *sb, const ntfs_info_t *o, const char *l
 		in->iops = &ntfs_link_iops;
 		/* no fops: the walk treats a symlink with fops as a magic link */
 	} else if (o->is_dir) {
-		in->mode = DIR_MODE;
+		in->mode = mode_of(sb, 1);
 		in->iops = &ntfs_dir_iops;
 		in->fops = &ntfs_fops;
 		in->no_cache = 1;
 		in->dotdot_lookup = 1;
 	} else {
-		in->mode = FILE_MODE;
+		in->mode = mode_of(sb, 0);
 		in->size = o->size;
 		in->iops = &ntfs_file_iops;
 		in->fops = &ntfs_fops;
@@ -181,7 +199,9 @@ static vfs_inode_t *id_dir_inode(ntfs_sb_t *sb)
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
 	in->ino = NTFS_ID_INO;
-	in->mode = S_IFDIR | 0500;
+	in->mode = mode_of(sb, 1);
+	in->uid = sb->uid;
+	in->gid = sb->gid;
 	in->nlink = 2;
 	in->i_sb = sb;
 	in->iops = &ntfs_id_iops;
@@ -257,6 +277,9 @@ static vfs_inode_t *ntfs_id_lookup(vfs_inode_t *dir, const char *name)
 		if (*p < '0' || *p > '9' || no > MFT_MASK / 10) return NULL;
 		no = no * 10 + (uint64_t)(*p - '0');
 	}
+	/* the volume's own tables, where names and remains of all files are: not for a user
+	 * the mount gave the files to */
+	if (no < 24 && no != 5 && task_fsuid(task_current())) { vfs_walk_refuse(EACCES); return NULL; }
 	mutex_lock(&sb->lock);
 	vfs_inode_t *in = no <= MFT_MASK ? inode_by_ref(sb, no, NULL) : NULL;
 	mutex_unlock(&sb->lock);
@@ -273,8 +296,8 @@ static int ntfs_stat(vfs_inode_t *in, vfs_stat_t *out)
 	out->ino   = in->ino;
 	out->mode  = in->mode;
 	out->nlink = in->nlink;
-	out->uid   = 0;
-	out->gid   = 0;
+	out->uid   = in->uid;
+	out->gid   = in->gid;
 	out->size  = in->size;
 	out->rdev  = 0;
 	out->atime = in->atime; out->atime_nsec = in->atime_nsec;
@@ -370,6 +393,51 @@ static void volume_notes(vfs_inode_t *root, const ntfs_volinfo_t *vi)
 	xattr_str(root, "user.ntfs.label", vi->label);
 }
 
+/* One option, as Linux's ntfs3 has them; -EINVAL: not one of them. Those about
+ * writing are taken and mean nothing on a volume that is only read. */
+static int opt_take(ntfs_sb_t *sb, const fsopt_t *a)
+{
+	static const char *const nothing[] = { "windows_names", "nowindows_names", "hide_dot_files", "nohide_dot_files",
+		"discard", "nodiscard", "sparse", "nosparse", "prealloc", "noprealloc", "force", "noforce", "hidden", "nohidden",
+		"showmeta", "noshowmeta", "sys_immutable", "nosys_immutable", "acl", "noacl", "noacsrules", "acsrules" };
+	if (fsopt_is(a, "uid")) return fsopt_num(a, 0, 0xFFFFFFFEu, &sb->uid);
+	if (fsopt_is(a, "gid")) return fsopt_num(a, 0, 0xFFFFFFFEu, &sb->gid);
+	if (fsopt_is(a, "fmask")) return fsopt_num(a, 8, 07777, &sb->fmask);
+	if (fsopt_is(a, "dmask")) return fsopt_num(a, 8, 07777, &sb->dmask);
+	if (fsopt_is(a, "umask")) {
+		int r = fsopt_num(a, 8, 07777, &sb->fmask);
+		if (!r) sb->dmask = sb->fmask;
+		return r;
+	}
+	if (fsopt_is(a, "iocharset") || fsopt_is(a, "nls")) return a->vlen ? 0 : -EINVAL;   /* names are UTF-8 here, whatever is asked */
+	for (size_t i = 0; i < sizeof nothing / sizeof nothing[0]; i++)
+		if (fsopt_flag(a, nothing[i])) return 0;
+	return -EINVAL;
+}
+
+static void show_mask(kout_t *o, const char *key, uint32_t mask)
+{
+	if (mask == NO_MASK) return;
+	kout_s(o, key);
+	for (int sh = 9; sh >= 0; sh -= 3) kout_c(o, (char)('0' + (mask >> sh & 7)));
+}
+
+static size_t ntfs_show(void *priv, char *buf, size_t sz)
+{
+	const ntfs_sb_t *sb = priv;
+	kout_t o;
+	kout_init(&o, buf, sz);
+	kout_s(&o, ",uid=");
+	kout_u(&o, sb->uid);
+	kout_s(&o, ",gid=");
+	kout_u(&o, sb->gid);
+	show_mask(&o, ",fmask=", sb->fmask);
+	show_mask(&o, ",dmask=", sb->dmask);
+	kout_s(&o, ",iocharset=utf8");
+	return o.len;
+}
+static const vfs_sb_ops_t ntfs_sb_ops = { .show = ntfs_show };
+
 static int ntfs_mount(vfs_mount_t *mnt, void *data)
 {
 	block_device_t *bd = data;
@@ -379,6 +447,10 @@ static int ntfs_mount(vfs_mount_t *mnt, void *data)
 	memset(sb, 0, sizeof(*sb));
 	sb->bd = bd;
 	sb->lock = (mutex_t)MUTEX_INIT;
+	sb->fmask = sb->dmask = NO_MASK;
+	fsopt_t a;
+	for (const char *s = mnt->fs_opts; s && fsopt_next(&s, &a);)
+		if (opt_take(sb, &a)) { kfree(sb); return -EINVAL; }
 	sb->refs = 1;
 	sb->mounts = 1;
 	sb->bounce = kmalloc(NTFS_BOUNCE);
@@ -412,6 +484,7 @@ static int ntfs_mount(vfs_mount_t *mnt, void *data)
 	if (!sb->root) { kfree(root); goto fail_vol; }
 
 	mnt->priv    = sb;
+	mnt->sb_ops  = &ntfs_sb_ops;
 	mnt->kill_sb = ntfs_kill_sb;
 	mnt->get_sb  = sb_get;
 	mnt->root    = sb->root;
@@ -432,6 +505,9 @@ fail:
 
 void ntfs_register(void)
 {
-	static vfs_fstype_t type = { .name = "ntfs", .props = FS_ON_DISK, .fill = ntfs_mount };
-	vfs_register_fstype(&type);
+	static vfs_fstype_t types[] = {
+		{ .name = "ntfs", .props = FS_ON_DISK, .fill = ntfs_mount },
+		{ .name = "ntfs3", .props = FS_ON_DISK, .fill = ntfs_mount },
+	};
+	for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) vfs_register_fstype(&types[i]);
 }

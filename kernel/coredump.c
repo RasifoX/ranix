@@ -197,23 +197,7 @@ static int core_expand(process_t *proc, int sig, char *out, size_t size)
  * relative. 0 if it does not fit. */
 static int core_path(process_t *proc, int sig, char *path, size_t size)
 {
-	char name[256];
-	if (!core_expand(proc, sig, name, sizeof name)) return 0;
-	if (name[0] == '/') {
-		size_t n = strlen(name);
-		if (n >= size) return 0;
-		memcpy(path, name, n + 1);
-		return 1;
-	}
-	fs_path_t *held = fs_cwd_get(proc->fs);
-	const char *cwd = held->s;
-	size_t n = 0;
-	for (const char *s = cwd; *s && n + 1 < size; s++) path[n++] = *s;
-	fs_path_put(held);
-	if (n == 0 || path[n - 1] != '/') path[n++] = '/';
-	for (const char *s = name; *s && n + 1 < size; s++) path[n++] = *s;
-	path[n] = '\0';
-	return 1;
+	return core_expand(proc, sig, path, size < 256 ? size : 256) && vfs_path_given(path) == 0;
 }
 
 /* A core file of the dying task's own, as Linux's do_coredump opens it: the

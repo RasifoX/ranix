@@ -32,7 +32,7 @@
 #include <unistd.h>
 
 #define LO_A 0x7f000001u   /* 127.0.0.1 */
-#define LO_B 0x7f000002u   /* 127.0.0.2: a peer no socket here answers for */
+#define LO_B 0x7f000002u   /* 127.0.0.2: this machine too, so filter() keeps what is for its port from being answered */
 
 static int bad, lo, tx;
 
@@ -192,6 +192,16 @@ static void send_tcp(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack,
 	send_ip(LO_B, LO_A, IPPROTO_TCP, 0x6000, 0, t, 20 + olen);
 }
 
+/* One rule of the packet filter (kernel/net/netfilter.c). The peer of the
+ * handshake is this test, not a socket: without the rule the SYN-ACK would meet
+ * no socket at 127.0.0.2 and a reset, rightly, end the connection. */
+static void filter(int fd, const char *rule)
+{
+	if (setsockopt(fd, 0x52414e58 /* SOL_RANIX_FILTER */, 1 /* NF_RULE */, rule, (socklen_t)strlen(rule))) {
+		printf("FAIL filter \"%s\": errno %d\n", rule, errno); bad++;
+	}
+}
+
 static void wscale(void)
 {
 	const uint16_t port = 12373, cport = 40101;
@@ -240,7 +250,11 @@ int main(void)
 	if (lo <= 0 || tx < 0) { printf("FAIL AF_PACKET on lo: errno %d\n", errno); puts("FAIL"); return 1; }
 	reassembly();
 	udp_rcvbuf();
+	int fw = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+	filter(fw, "in drop tcp dport 40101 lo");
 	wscale();
+	filter(fw, "flush");
+	close(fw);
 	puts(bad ? "FAIL" : "OK");
 	return bad != 0;
 }

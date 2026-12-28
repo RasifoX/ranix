@@ -28,7 +28,7 @@ static const struct { const char *type, *opt; unsigned long magic; int blocks; }
 	{ "mqueue",    "",        0x19800202, NONE },
 	{ "cgroup2",   "",        0x63677270, NONE },
 	{ "hugetlbfs", "",        0x958458f6, NONE },
-	{ "overlay",   "lowerdir=l,upperdir=u,workdir=w", 0x794c7630, ANY },
+	{ "overlay",   "lowerdir=l,upperdir=u,workdir=w", 0x794c7630, SOME },
 };
 
 int main(void)

@@ -25,6 +25,7 @@ typedef struct pagefile pagefile_t;
 
 /* limit may be NULL. inode->priv must be the result. */
 pagefile_t *pagefile_new(const pagefile_limit_t *limit, void *ctx);
+vfs_turn_t *pagefile_turn(pagefile_t *pf);   /* for the inode of the file */
 void pagefile_evict(pagefile_t *pf);
 /* a memfd, shared anonymous memory or SysV segment: /proc/meminfo Shmem counts it */
 void pagefile_set_shmem(pagefile_t *pf);
@@ -39,6 +40,7 @@ off_t    pagefile_seek_data(vfs_inode_t *in, off_t off, int hole);      /* lseek
 uint64_t pagefile_alloc_bytes(vfs_inode_t *in);                         /* st_blocks */
 uint64_t pagefile_present(vfs_inode_t *in, uint64_t first, uint64_t last);   /* mincore, cachestat */
 uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write);   /* the fault path's */
+int      pagefile_mmap_pages(vfs_file_t *f, const off_t *offs, int n, uint64_t *phys);   /* a window of them, those that are there */
 int      pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags);
 int      pagefile_truncate(vfs_inode_t *inode, off_t len);
 

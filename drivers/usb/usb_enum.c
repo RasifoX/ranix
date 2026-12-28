@@ -192,6 +192,7 @@ static int disk_attach(usb_dev_t *d, const usb_bot_desc_t *mp, uint8_t cfgval, u
 	d->data_phys = (uint64_t)dp;
 	d->data = (uint8_t *)PHYS_TO_VIRT(d->data_phys);
 	d->iface = m.iface;
+	d->cfgval = cfgval;
 	d->addr_in = m.ep_in;
 	d->addr_out = m.ep_out;
 	d->mps_in = m.mps_in;

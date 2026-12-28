@@ -167,12 +167,35 @@ void mnt_prop_change(vfs_mount_t *m, unsigned long type)
 	m->unbindable = type == MS_UNBINDABLE;
 }
 
+/* The mount p is on, NULL for a root: a root pivot_root moved is on the mount over_id,
+ * the one it made the root is on none, though its own mountpoint is still in the old
+ * tree. A directory bound onto itself is on what its parent directory is on. */
+static const vfs_mount_t *mount_above(mnt_namespace_t *ns, const vfs_mount_t *p)
+{
+	if (p->over) {
+		const vfs_mount_t *on = ns->mounts;
+		while (on && on->mnt_id != p->over_id) on = on->next;
+		return on;
+	}
+	if (p->topped || !p->mountpoint) return NULL;
+	const vfs_dentry_t *d = p->mountpoint;
+	if (d == p->root && d->parent) d = d->parent;
+	return mnt_prop_holder(ns, d, p->under_id, p);
+}
+
+int mnt_prop_holds(mnt_namespace_t *ns, const vfs_mount_t *m, const vfs_mount_t *o)
+{
+	for (int hop = 0; o && hop < 64; hop++, o = mount_above(ns, o))
+		if (o == m) return 1;
+	return 0;
+}
+
 void mnt_prop_change_tree(mnt_namespace_t *ns, vfs_mount_t *m, unsigned long type, int rec)
 {
 	mnt_prop_change(m, type);
 	if (!rec) return;
 	for (vfs_mount_t *o = ns->mounts; o; o = o->next)
-		if (o != m && mount_below(ns, o, m->root)) mnt_prop_change(o, type);
+		if (o != m && (mnt_prop_holds(ns, m, o) || (!m->over && mount_below(ns, o, m->root)))) mnt_prop_change(o, type);
 }
 
 void mnt_prop_bind_from(vfs_mount_t *b, const vfs_mount_t *src)
@@ -271,7 +294,7 @@ static void cand_add(prop_ctx_t *x, mnt_namespace_t *ns, vfs_mount_t *t, uint32_
 
 /* The mounts that get a copy of a mount on d made under p (whose view, in
  * ns, is skip_key): one per namespace and view, none where the source or a
- * viewless copy shows d already. Ordered so a copy's master is made first. */
+ * viewless copy shows d already (not in a bind made without MS_REC). Ordered so a copy's master is made first. */
 static void cands_find(prop_ctx_t *x, mnt_namespace_t *src_ns, vfs_mount_t *p,
                        const vfs_dentry_t *d, uint32_t skip_key)
 {
@@ -281,12 +304,13 @@ static void cands_find(prop_ctx_t *x, mnt_namespace_t *src_ns, vfs_mount_t *p,
 		if (t == p || in_tree(x, t) || (rel = relation(x, t, &gi)) == REL_NONE) continue;
 		if (!dentry_below(d, t->root)) continue;
 		uint32_t key = mnt_prop_view(t);
-		if (ns == src_ns && (!skip_key || key == skip_key)) continue;
+		if (ns == src_ns && (key == skip_key || (!skip_key && !t->alone))) continue;
 		cand_add(x, ns, t, key, rel, gi);
 	}
 	int n = 0;
 	for (int i = 0; i < x->ncand; i++) {   /* a viewless copy covers its namespace's views */
 		int covered = 0;
+		if (x->cand[i].t->alone) { x->cand[n++] = x->cand[i]; continue; }
 		for (int j = 0; j < x->ncand && !covered; j++)
 			covered = x->cand[i].key && !x->cand[j].key && x->cand[j].ns == x->cand[i].ns;
 		if (!covered) x->cand[n++] = x->cand[i];
@@ -405,7 +429,7 @@ static int has_below(mnt_namespace_t *ns, const vfs_mount_t *e)
 {
 	for (vfs_mount_t *f = ns->mounts; f; f = f->next)
 		if (f != e && f->mountpoint && f->root != e->root && dentry_below(f->mountpoint, e->root) &&
-		    (!f->under_id || f->under_id == e->under_id || f->under_id == mnt_prop_view(e)))
+		    ((!f->under_id && !e->alone) || f->under_id == e->under_id || f->under_id == mnt_prop_view(e)))
 			return 1;
 	return 0;
 }
@@ -416,6 +440,7 @@ static void unlink_from(mnt_namespace_t *ns, vfs_mount_t *e)
 		if (*pp == e) { *pp = e->next; break; }
 	e->next = NULL;
 	if (e->mountpoint) vfs_dentry_unpin_locked(e->mountpoint);
+	if (e->over) vfs_dentry_unpin_locked(e->over);
 	if (e->pin_root && e->root) vfs_dentry_unpin_locked(e->root);
 	vfs_mounts_changed_in(ns);
 }

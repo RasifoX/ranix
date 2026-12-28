@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/mm/vm.h>
 #include <kernel/sync.h>
 #include <kernel/mm/buddy.h>
@@ -10,12 +11,15 @@
 #include <kernel/mm/hugetlb.h>
 #include <kernel/mm/swap.h>
 #include <kernel/cgroup.h>
+#include <kernel/cmdline.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
 #include <kernel/hal.h>
 #include <kernel/bug.h>
+#include <kernel/errno.h>
 #include <asm/mmu.h>
 #include <asm/cpu.h>
+#include <kernel/sched.h>
 
 #define PT_ENTRIES  512
 #define PTE_P   (1UL << 0)
@@ -27,6 +31,7 @@
 #define PTE_D   (1UL << 6)     /* written: nothing here reads it, see vm_map */
 #define PTE_PS  (1UL << 7)
 #define PTE_NOFREE (1UL << 9)   /* software bit: kernel-shared page, skip free on vm_destroy */
+#define PTE_ANON (1UL << 10)    /* software bit: the page was PG_ANON when it went in, it counts in the resident size */
 #define PTE_NX  (1UL << 63)     /* no-execute (EFER.NXE); cleared only when VM_EXEC */
 /* NX only when the CPU has it (boot.S read CPUID): without NX, bit 63 is a
  * reserved bit and every walk through such an entry faults */
@@ -67,6 +72,7 @@ static uint64_t alloc_table(vm_space_t *vs)
 	void *p = buddy_alloc(0);
 	if (!p) return 0;
 	memset((void *)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
+	pmm_page((uint64_t)p)->swap = 0;   /* table_rss, table_used */
 	pt_pages_add(vs, 1);
 	return (uint64_t)p;
 }
@@ -75,6 +81,27 @@ static void free_table(uint64_t phys, vm_space_t *vs)
 {
 	buddy_free(phys, 0);
 	pt_pages_add(vs, -1);
+}
+
+/* Every change of a leaf entry goes through here: the table's page_t knows how many of
+ * its entries are in use and how many count in the resident size, so that fork need not
+ * look at them. fault_lock held, the table this space's own (table_own). */
+static inline uint32_t entry_rss(uint64_t e) { return (e & PTE_ANON) || swp_pte_is(e); }
+static inline void entry_put(vm_space_t *vs, uint64_t *pte, uint64_t e)
+{
+	uint64_t old = *pte;
+	*pte = e;
+	if (vs == kernel_vm_space) return;
+	page_t *t = pmm_page(VIRT_TO_PHYS(pte));
+	t->table_used += (uint32_t)(e != 0) - (uint32_t)(old != 0);
+	t->table_rss += entry_rss(e) - entry_rss(old);
+}
+
+/* PTE_ANON for a page as leaf entries have it, 0 for one that is never counted */
+static inline uint64_t page_anon_bit(uint64_t pa)
+{
+	page_t *pg = pmm_page(pa);
+	return pg && (pg->flags & PG_ANON) ? PTE_ANON : 0;
 }
 
 /* The PML4 the CPU reaches for user VA. In 5-level it lives under pml5[0], so
@@ -101,7 +128,7 @@ vm_space_t *vm_create(void)
 	vm_space_t *vs = (vm_space_t *)PHYS_TO_VIRT(vs_phys);
 	/* every field from zero: one added later and not named below kept the
 	 * page's last contents (MAP_32BIT's cursor gave an odd address) */
-	memset(vs, 0, sizeof(*vs));
+	memset(vs, 0, __builtin_offsetof(vm_space_t, pt_left));   /* that one is read up to pt_left_n */
 	vs->root = NULL;
 	vs->vmas = NULL;
 	vs->vma_tree.node = NULL;
@@ -153,6 +180,196 @@ vm_space_t *vm_get(vm_space_t *vs)
 	if (vs) { KASSERT(vs->magic == VM_SPACE_MAGIC); atomic_fetch_add32(&vs->refcount, 1); }
 	return vs;
 }
+EXPORT(vm_get);
+
+/* ---- leaf tables that several spaces have (fork) ----
+ * The rule: a leaf table with more than one owner is not changed. The count of its
+ * owners is the refcount of the page it is in. In each owner's L2 the entry that
+ * leads to it has PTE_W clear, which refuses every store below it whatever the leaf
+ * entries say; an L2 entry of a user space with PTE_W clear means nothing else
+ * (table_lent). Whoever wants to change an entry goes through table_own first.
+ *
+ * Several spaces, several fault_locks, one table: the count is all they share.
+ *  - It grows only at fork, by an owner, under that owner's fault_lock.
+ *  - An owner that leaves has its copy made, and all its CPUs off the table, before it
+ *    takes itself off the count (release). Whoever then reads 1 (acquire) under its own
+ *    fault_lock is alone with it: only an owner could make it grow again, and it is the
+ *    owner. It sets PTE_W and goes on as if the table had never been lent.
+ *  - Two owners may copy at once. Each entry keeps the table's own reference to its page
+ *    until the last owner is gone, so what one of them reads stays valid. The one store
+ *    they make to the shared table, taking PTE_W off its entries, both make alike, and
+ *    no translation changes by it: the L2 entries refuse the store already.
+ *  - A lent table holds one reference to each page and slot, not one per owner: "is this
+ *    page mine alone" means something only after table_own.
+ *
+ * A CPU may keep the way to a table in its paging-structure caches after the L2 entry
+ * has changed (Intel SDM 3A, 4.10.3). INVLPG drops all of those on this CPU, whatever
+ * address it is given; the other CPUs of the space are asked once fault_lock is dropped
+ * (arch_tables_settle), and until then pt_left keeps this space on the count, so the
+ * table is neither changed nor freed under them. A thread that reads by such an old way
+ * finds what was there before: each change of an entry in the copy that takes a page
+ * away sends its own flush, as without any sharing.
+ *
+ * What a table counts in the resident size is in its page_t (entry_put), so to lend one
+ * costs the same however much it maps. */
+static inline int table_lent(const vm_space_t *vs, uint64_t e2)
+{
+	return (e2 & (PTE_P | PTE_W | PTE_PS)) == PTE_P && vs != kernel_vm_space;
+}
+
+/* Eight entries, a cache line, with nothing in them: most of a small program's tables */
+static inline int line_empty(const uint64_t *t)
+{
+	return !(t[0] | t[1] | t[2] | t[3] | t[4] | t[5] | t[6] | t[7]);
+}
+
+static inline uint32_t table_owners(uint64_t table) { return __atomic_load_n(&pmm_page(table)->refcount, __ATOMIC_ACQUIRE); }
+
+/* One owner less. The last one takes the pages with it: returns how many came free, and
+ * in *slots how many swap slots did. */
+static long leaf_table_put(uint64_t table, long *slots)
+{
+	*slots = 0;
+	if (__atomic_sub_fetch(&pmm_page(table)->refcount, 1, __ATOMIC_ACQ_REL)) return 0;
+	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(table);
+	uint32_t left = pmm_page(table)->table_used;
+	long pages = 0;
+	for (int l = 0; left && l < PT_ENTRIES; l++) {
+		if (!(l & 7) && line_empty(l1 + l)) { l += 7; continue; }
+		uint64_t e1 = l1[l];
+		left -= e1 != 0;
+		if (!(e1 & PTE_P)) {
+			if (swp_pte_is(e1)) *slots += swap_pte_free(e1);
+			if (!pte_closed(e1)) continue;
+			e1 = pte_open(e1);
+		}
+		if ((e1 & PTE_U) && !(e1 & PTE_NOFREE)) {
+			uint64_t pa = e1 & PA_MASK;
+			page_t *pg = pmm_page(pa);
+			pages += pg && (pg->flags & PG_SWAPCACHE) ? anon_page_put(pa) : pmm_page_free(pg, pa);
+		}
+	}
+	buddy_free(table, 0);
+	return pages;
+}
+
+/* The same for a table that vs let go of while it lives: what it held went off the
+ * resident size then, or is in the copy. */
+static void left_table_put(vm_space_t *vs, uint64_t table)
+{
+	long slots, pages = leaf_table_put(table, &slots);
+	for (; slots; slots--)
+		if (!cgroup_uncharge_swap(vs, PAGE_SIZE)) pages++;
+	if (pages) cgroup_uncharge_unmapped(vs, pages * PAGE_SIZE);
+}
+
+static void tables_left_put(vm_space_t *vs)
+{
+	while (vs->pt_left_n) left_table_put(vs, (uint64_t)vs->pt_left[--vs->pt_left_n] << PAGE_SHIFT);
+}
+
+void arch_tables_settle(vm_space_t *vs)
+{
+	uint32_t t[32];
+	int n;
+	do {
+		n = 0;
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		while (n < 32 && vs->pt_left_n) t[n++] = vs->pt_left[--vs->pt_left_n];
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (!n) return;
+		if (vm_tlb_elsewhere(vs)) {
+			/* this CPU too: a sibling may have run here since, or the caller elsewhere */
+			process_t *p = task_current();
+			if (p && p->vm == vs) arch_tlb_flush_local(vs, 0, ARCH_USER_VA_END);
+			arch_vm_tables_flush(vs);
+		}
+		for (int i = 0; i < n; i++) left_table_put(vs, (uint64_t)t[i] << PAGE_SHIFT);
+	} while (n == 32);
+}
+
+/* All of from's entries in to as well: pages others may write to no more, each with a
+ * reference for the new entry. to need not be cleared. */
+static void leaf_table_dup(uint64_t *from, uint64_t *to)
+{
+	for (int l = 0; l < PT_ENTRIES; l++) {
+		if (!(l & 7) && line_empty(from + l)) {
+			memset(to + l, 0, 8 * sizeof(*to));
+			l += 7;
+			continue;
+		}
+		uint64_t entry = from[l], e = pte_open(entry);
+		if (swp_pte_is(entry)) {
+			swap_pte_dup(entry);
+		} else if ((e & (PTE_P | PTE_U | PTE_NOFREE)) == (PTE_P | PTE_U)) {
+			if (entry & PTE_W) from[l] = entry &= ~PTE_W;
+			pmm_page_hold(pmm_page(e & PA_MASK));
+		}
+		to[l] = entry;
+	}
+}
+
+/* The lent table that *e2 of vs leads to, at va, becomes this space's alone. fault_lock
+ * held. 0, -ENOMEM, -EAGAIN (arch_pte_own). */
+static int table_own(vm_space_t *vs, uint64_t va, uint64_t *e2)
+{
+	uint64_t table = *e2 & PA_MASK;
+	if (table_owners(table) == 1) {
+		*e2 |= PTE_W;   /* a CPU that still has it read-only faults once more, and that drops it there */
+		return 0;
+	}
+	if (vs->pt_left_n == PT_LEFT_MAX) return -EAGAIN;
+	uint64_t mine = vs->pt_spare;
+	vs->pt_spare = 0;
+	if (!mine && !(mine = (uint64_t)buddy_alloc(0))) return -ENOMEM;
+	leaf_table_dup((uint64_t *)PHYS_TO_VIRT(table), (uint64_t *)PHYS_TO_VIRT(mine));
+	pmm_page(mine)->swap = pmm_page(table)->swap;   /* table_rss, table_used */
+	__atomic_store_n(e2, mine | PTE_P | PTE_W | PTE_U, __ATOMIC_RELEASE);
+	__asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+	/* asked after the store: a CPU that starts to use the space from here on walks the new way */
+	if (vm_tlb_elsewhere(vs)) vs->pt_left[vs->pt_left_n++] = (uint32_t)(table >> PAGE_SHIFT);
+	else left_table_put(vs, table);
+	return 0;
+}
+
+/* The L2 entry for va, NULL where no L2 table is (nothing there, or a 1 GB page) */
+static uint64_t *l2_entry(vm_space_t *vs, uint64_t va)
+{
+	uint64_t e4 = ((uint64_t *)PHYS_TO_VIRT(user_pml4(vs)))[(va >> 39) & 0x1FF];
+	if (!(e4 & PTE_P)) return NULL;
+	uint64_t e3 = ((uint64_t *)PHYS_TO_VIRT(e4 & PA_MASK))[(va >> 30) & 0x1FF];
+	if (!(e3 & PTE_P) || (e3 & PTE_PS)) return NULL;
+	return &((uint64_t *)PHYS_TO_VIRT(e3 & PA_MASK))[(va >> 21) & 0x1FF];
+}
+
+int arch_pte_own(vm_space_t *vs, uint64_t va, uint64_t **w)
+{
+	uint64_t *e2 = l2_entry(vs, va);
+	if (w) *w = NULL;
+	if (!e2 || !(*e2 & PTE_P) || (*e2 & PTE_PS)) return 0;
+	int r = table_lent(vs, *e2) ? table_own(vs, va, e2) : 0;
+	if (!r && w) *w = &((uint64_t *)PHYS_TO_VIRT(*e2 & PA_MASK))[(va >> 12) & 0x1FF];
+	return r;
+}
+
+int arch_table_shared(vm_space_t *vs, uint64_t va)
+{
+	uint64_t *e2 = l2_entry(vs, va);
+	return e2 && table_lent(vs, *e2) && table_owners(*e2 & PA_MASK) > 1;
+}
+
+long arch_table_leave(vm_space_t *vs, uint64_t va, uint64_t end)
+{
+	if ((va & (HUGE_PAGE_SIZE - 1)) || end - va < HUGE_PAGE_SIZE || vs->pt_left_n == PT_LEFT_MAX) return -1;
+	if (!arch_table_shared(vs, va)) return -1;
+	uint64_t *e2 = l2_entry(vs, va), table = *e2 & PA_MASK;
+	long rss = pmm_page(table)->table_rss;
+	__atomic_store_n(e2, 0, __ATOMIC_RELEASE);
+	vs->pt_left[vs->pt_left_n++] = (uint32_t)(table >> PAGE_SHIFT);
+	pt_pages_add(vs, -1);
+	cgroup_uncharge_tables(vs, 1);
+	return rss;
+}
 
 void vm_destroy(vm_space_t *vs)
 {
@@ -195,25 +412,15 @@ void vm_destroy(vm_space_t *vs)
 						huge2m_account(-1);
 						uint64_t pa = l2[k] & PA_2M_MASK;
 						for (int l = 0; l < 512; l++)
-							freed += PAGE_SIZE * pmm_free((void *)(pa + (uint64_t)l * PAGE_SIZE));
+							freed += PAGE_SIZE * pmm_page_free(pmm_page(pa + (uint64_t)l * PAGE_SIZE), pa + (uint64_t)l * PAGE_SIZE);
 					}
 					continue;
 				}
 
-				uint64_t l1_phys = l2[k] & ~0xFFFUL;
-				uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l1_phys);
-				for (int l = 0; l < 512; l++) {
-					uint64_t e1 = l1[l];
-					if (!(e1 & PTE_P)) {
-						if (swp_pte_is(e1)) freed += PAGE_SIZE * swap_pte_free(e1);
-						if (!pte_closed(e1)) continue;
-						e1 = pte_open(e1);
-					}
-					if ((e1 & PTE_U) && !(e1 & PTE_NOFREE)) {
-						freed += PAGE_SIZE * anon_page_put(e1 & PA_MASK);
-					}
-				}
-				free_table(l1_phys, vs);
+				long slots;
+				freed += PAGE_SIZE * leaf_table_put(l2[k] & PA_MASK, &slots);
+				freed += PAGE_SIZE * slots;
+				pt_pages_add(vs, -1);
 			}
 			free_table(l2_phys, vs);
 		}
@@ -221,6 +428,8 @@ void vm_destroy(vm_space_t *vs)
 	}
 
 	cgroup_uncharge_mem(vs, freed);
+	tables_left_put(vs);   /* no CPU runs vs any more */
+	if (vs->pt_spare) buddy_free(vs->pt_spare, 0);
 	cgroup_vm_release(vs);
 
 	free_table(l4_phys, NULL);                               /* user PML4 */
@@ -228,6 +437,7 @@ void vm_destroy(vm_space_t *vs)
 	vs->magic = 0;                                   /* poison before free: trips a later use-after-free */
 	buddy_free(VIRT_TO_PHYS(vs), 0);
 }
+EXPORT(vm_destroy);
 
 static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, uint64_t eflags)
 {
@@ -241,8 +451,10 @@ static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, 
 			if (!pt_phys) return 0;
 			cgroup_charge_table(vs);
 			uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
-			for (int j = 0; j < PT_ENTRIES; j++)
-				pt_virt[j] = (base + (uint64_t)j * 0x1000) | attr;
+			for (int j = 0; j < PT_ENTRIES; j++) {
+				uint64_t pa = base + (uint64_t)j * PAGE_SIZE;
+				entry_put(vs, &pt_virt[j], pa | attr | (attr & PTE_U ? page_anon_bit(pa) : 0));
+			}
 			if (attr & PTE_U) huge2m_account(-1);   /* 512 small pages from here on */
 			table[idx] = pt_phys | PTE_P | PTE_W | PTE_U;
 			/* flush TLB — whole CR3 reload since we're changing a huge entry */
@@ -261,18 +473,18 @@ static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, 
 	return child_phys;
 }
 
-int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
+/* The leaf table for va under the L2 table pd_phys, made or split off a 2 MB page where
+ * there is none, this space's own where fork shared it. 0: no room. */
+static uint64_t leaf_table(vm_space_t *vs, uint64_t pd_phys, uint64_t va)
 {
-	uint64_t eflags = PTE_P | PTE_W | PTE_U;
+	uint64_t *e2 = &((uint64_t *)PHYS_TO_VIRT(pd_phys))[(va >> 21) & 0x1FF];
+	if (table_lent(vs, *e2) && table_own(vs, va, e2)) return 0;
+	return get_or_alloc(vs, pd_phys, (va >> 21) & 0x1FF, PTE_P | PTE_W | PTE_U);
+}
 
-	uint64_t pdp_phys = get_or_alloc(vs, user_pml4(vs), (vaddr >> 39) & 0x1FF, eflags);
-	if (!pdp_phys) return -1;
-	uint64_t pd_phys  = get_or_alloc(vs, pdp_phys,           (vaddr >> 30) & 0x1FF, eflags);
-	if (!pd_phys)  return -1;
-	uint64_t pt_phys  = get_or_alloc(vs, pd_phys,            (vaddr >> 21) & 0x1FF, eflags);
-	if (!pt_phys)  return -1;
-
-	uint64_t *pt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
+/* The leaf entry that maps paddr with flags where old (opened) stood. */
+static uint64_t leaf_entry(uint64_t paddr, uint32_t flags, uint64_t old)
+{
 	uint64_t entry = (paddr & ~0xFFFUL) | PTE_P;
 	if (flags & VM_WRITE)   entry |= PTE_W;
 	if (flags & VM_USER)    entry |= PTE_U;
@@ -285,13 +497,30 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	 * first access stops while the CPU sets the bit in memory, which takes
 	 * longer than mapping the page did. */
 	entry |= PTE_A | ((flags & VM_WRITE) ? PTE_D : 0);
-	uint64_t old = pte_open(pt[(vaddr >> 12) & 0x1FF]);
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its cache type */
 	if ((old & PTE_P) && (old & PA_MASK) == (paddr & PA_MASK))
-		entry |= old & (PTE_NOFREE | PTE_PWT | PTE_PCD);
-	if (vm_no_access(flags)) entry = pte_close(entry);
-	pt[(vaddr >> 12) & 0x1FF] = entry;
+		entry |= old & (PTE_NOFREE | PTE_PWT | PTE_PCD | PTE_ANON);
+	else if ((entry & (PTE_U | PTE_NOFREE)) == PTE_U)
+		entry |= page_anon_bit(paddr);
+	return vm_no_access(flags) ? pte_close(entry) : entry;
+}
+
+int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
+{
+	flags = vm_fork_waits(vs, flags);
+	uint64_t eflags = PTE_P | PTE_W | PTE_U;
+
+	uint64_t pdp_phys = get_or_alloc(vs, user_pml4(vs), (vaddr >> 39) & 0x1FF, eflags);
+	if (!pdp_phys) return -1;
+	uint64_t pd_phys  = get_or_alloc(vs, pdp_phys,           (vaddr >> 30) & 0x1FF, eflags);
+	if (!pd_phys)  return -1;
+	uint64_t pt_phys  = leaf_table(vs, pd_phys, vaddr);
+	if (!pt_phys)  return -1;
+
+	uint64_t *pt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
+	uint64_t old = pte_open(pt[(vaddr >> 12) & 0x1FF]), entry = leaf_entry(paddr, flags, old);
+	entry_put(vs, &pt[(vaddr >> 12) & 0x1FF], entry);
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 
@@ -314,6 +543,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 
 	uint64_t *pd = (uint64_t *)PHYS_TO_VIRT(pd_phys);
 	uint64_t old = pd[(vaddr >> 21) & 0x1FF];
+	if (table_lent(vs, old)) return -1;   /* not empty, and perhaps not ours to free */
 	uint64_t entry = (paddr & ~0x1FFFFFUL) | PTE_P | PTE_PS;
 	if (flags & VM_WRITE)   entry |= PTE_W;
 	if (flags & VM_USER)    entry |= PTE_U;
@@ -321,12 +551,9 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	if (flags & VM_WC)      entry |= PTE_PWT;   /* PAT 1 is WC, see arch_pat_init */
 	if (!(flags & VM_EXEC)) entry |= PTE_NX_IF_ANY;
 	pd[(vaddr >> 21) & 0x1FF] = entry;
-	/* replacing a 4K leaf table (THP collapse): reclaim the now-orphaned table */
-	if ((old & PTE_P) && !(old & PTE_PS)) {
-		free_table(old & ~0xFFFUL, vs);
-		cgroup_uncharge_mem(vs, PAGE_SIZE);
-		vs->pt_charged -= PAGE_SIZE;
-	}
+	/* it took the place of an (empty) leaf table: another CPU may still walk
+	 * that one, so the caller frees it after the flush (vm_table_gone) */
+	if ((old & PTE_P) && !(old & PTE_PS)) vs->pt_unhooked = old & PA_MASK;
 	if (flags & VM_USER) huge2m_account(1);
 
 	__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
@@ -378,6 +605,11 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	/* Serialize against concurrent faults in a shared address space. */
 	uint64_t lf  = spin_lock_irq(&vs->fault_lock);
 	uint64_t pte = 0;
+	while (arch_pte_own(vs, vaddr, NULL)) {
+		spin_unlock_irq(&vs->fault_lock, lf);
+		vm_table_room(vs);
+		lf = spin_lock_irq(&vs->fault_lock);
+	}
 
 	uint64_t huge_base = 0, huge1g = 0;
 	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
@@ -399,7 +631,7 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 			} else if (pde & PTE_P) {
 				uint64_t *pt = (uint64_t *)PHYS_TO_VIRT(pde & ~0xFFFUL);
 				pte = pte_open(pt[(vaddr >> 12) & 0x1FF]);
-				pt[(vaddr >> 12) & 0x1FF] = 0;
+				entry_put(vs, &pt[(vaddr >> 12) & 0x1FF], 0);
 				__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
 			}
 		}
@@ -413,6 +645,7 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	 * spinning on it (IRQ-off) can still ack the shootdown IPI. */
 	if ((pte || huge_base || huge1g) && vm_tlb_elsewhere(vs))
 		arch_tlb_flush_range(vs, vaddr, vaddr + PAGE_SIZE);
+	vm_tables_settle(vs);
 
 	if (huge1g) {
 		if (huge1g_refcount(huge1g) == 1) cgroup_uncharge_mem(vs, HUGE_1G_SIZE);
@@ -428,6 +661,97 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 		user_page_unmapped(vs, pte & PA_MASK);
 	} else if (swp_pte_is(pte)) {
 		swap_entry_unmapped(vs, pte);
+	}
+}
+
+/* ---- tables that map nothing any more ----
+ * A table is freed in this order, and in no other:
+ *   1. under fault_lock its 512 entries are seen to be zero and the entry that
+ *      leads to it is cleared (trim_unlink). Whoever fills an entry holds
+ *      fault_lock and walks from the top, so none is filled after that.
+ *   2. The lock is dropped. Software walks tables only under fault_lock and
+ *      keeps no pointer into one past it, so none is left in this one.
+ *   3. Every CPU that has the space loaded drops its TLB and its paging-structure
+ *      caches, which may lead a walk to the table although the entry is gone
+ *      (Intel SDM vol. 3A, "Caching Translation Information": invalidation, and
+ *      propagating changes to several processors). A load of CR3 does it; no
+ *      entry here is global and CR4.PCIDE is off. All CPUs are asked, not only
+ *      those tagged with the space: one on its way out of it carries the new tag
+ *      a moment before the new CR3 (arch_vm_switch), and answers after both.
+ *   4. The table goes to the allocator.
+ * Until 3 a CPU may still set accessed bits in or read zeros from the table: it
+ * is neither freed nor written before. A page fault taken from such zeros finds
+ * the space's real tables and runs the access again. */
+#define TRIM_BATCH 64    /* tables per flush */
+#define TRIM_LOOK  512   /* tables looked at under one hold of the lock */
+typedef struct { int n, looked; uint64_t table[TRIM_BATCH]; } trim_t;
+
+static int table_empty(const uint64_t *t)
+{
+	for (int i = 0; i < PT_ENTRIES; i += 8)
+		if (!line_empty(t + i)) return 0;
+	return 1;
+}
+
+static void trim_unlink(uint64_t *entry, trim_t *b)
+{
+	uint64_t table = *entry & PA_MASK;
+	b->looked++;
+	if (!table_empty((uint64_t *)PHYS_TO_VIRT(table))) return;
+	__atomic_store_n(entry, 0, __ATOMIC_RELEASE);
+	b->table[b->n++] = table;
+}
+
+/* Take the empty tables of [va, hi) out, a lower one before the one above it.
+ * Returns where to go on: hi, or less when the batch is full. fault_lock held. */
+static uint64_t trim_step(vm_space_t *vs, uint64_t va, uint64_t hi, trim_t *b)
+{
+	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
+	while (va < hi) {
+		if (b->n > TRIM_BATCH - 3 || b->looked >= TRIM_LOOK) return va;   /* as below */
+		uint64_t *e4 = &l4[(va >> 39) & 0x1FF];
+		if (!(*e4 & PTE_P)) { va = (va | ((1UL << 39) - 1)) + 1; continue; }
+		uint64_t *e3 = &((uint64_t *)PHYS_TO_VIRT(*e4 & PA_MASK))[(va >> 30) & 0x1FF];
+		uint64_t end3 = (va | ((1UL << 30) - 1)) + 1;
+		if ((*e3 & PTE_P) && !(*e3 & PTE_PS)) {
+			uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(*e3 & PA_MASK);
+			for (; va < end3 && va < hi; va = (va | ((1UL << 21) - 1)) + 1) {
+				/* room for this one and the two above it */
+				if (b->n > TRIM_BATCH - 3 || b->looked >= TRIM_LOOK) return va;
+				uint64_t *e2 = &l2[(va >> 21) & 0x1FF];
+				if ((*e2 & PTE_P) && !(*e2 & PTE_PS)) trim_unlink(e2, b);
+			}
+			trim_unlink(e3, b);
+		}
+		va = end3;
+		if (va >= hi || !(va & ((1UL << 39) - 1))) trim_unlink(e4, b);
+	}
+	return hi;
+}
+
+/* step 3, for the other CPUs */
+void arch_vm_tables_flush(vm_space_t *vs)
+{
+	if (vm_tlb_elsewhere(vs)) arch_tlb_shootdown(0, 0, 0);
+}
+
+/* The empty tables of [lo, hi) go. May sleep; no spinlock held. */
+void arch_vm_trim_tables(vm_space_t *vs, uint64_t lo, uint64_t hi)
+{
+	trim_t b;
+	for (uint64_t va = lo & ~((1UL << 21) - 1); va < hi; ) {
+		b.n = b.looked = 0;
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		va = trim_step(vs, va, hi, &b);
+		if (b.n) {
+			cgroup_uncharge_tables(vs, b.n);
+			uint64_t cr3;   /* this CPU's own */
+			__asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (b.n) arch_vm_tables_flush(vs);   /* not under fault_lock: others spin on it and must answer */
+		for (int i = 0; i < b.n; i++) free_table(b.table[i], vs);
+		cond_resched();
 	}
 }
 
@@ -460,13 +784,13 @@ uint64_t arch_vm_get_paddr(uint64_t *pml4_phys, uint64_t vaddr)
 
 int arch_vm_closed(vm_space_t *vs, uint64_t va)
 {
-	uint64_t *pte = arch_pte_find(vs, va);
+	const uint64_t *pte = arch_pte_find(vs, va);
 	if (pte) return pte_closed(*pte);
 	uint64_t e4 = ((uint64_t *)PHYS_TO_VIRT(user_pml4(vs)))[(va >> 39) & 0x1FF];   /* a 1 GB page */
 	return (e4 & PTE_P) && pte_closed(((uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL))[(va >> 30) & 0x1FF]);
 }
 
-void arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte) { (void)vs; (void)va; *pte = 0; }
+void arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte) { (void)va; entry_put(vs, pte, 0); }
 
 /* Past this many pages one CR3 load (user pages are not global) costs less than
  * an invlpg for each: Linux's tlb_single_page_flush_ceiling. */
@@ -498,7 +822,7 @@ uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end)
 	return end;
 }
 
-uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
+const uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 {
 	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
 	for (uint64_t v = *va & PAGE_MASK; v < end; ) {
@@ -543,18 +867,23 @@ void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leave
 	*empty_leaves = e;
 }
 
-uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
+const uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 {
 	uint64_t v = va & PAGE_MASK;
-	uint64_t *pte = arch_pte_next(vs, &v, (va & PAGE_MASK) + PAGE_SIZE);
+	const uint64_t *pte = arch_pte_next(vs, &v, (va & PAGE_MASK) + PAGE_SIZE);
 	return pte && v == (va & PAGE_MASK) ? pte : NULL;
 }
 
 void arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val)
 {
-	(void)vs;
-	*pte = val;
+	entry_put(vs, pte, val);
 	__asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+}
+
+void arch_pte_rights(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t pa, uint32_t fl)
+{
+	(void)va;
+	entry_put(vs, pte, leaf_entry(pa, fl, pte_open(*pte)));
 }
 
 int arch_pte_young(uint64_t *pte)
@@ -569,11 +898,73 @@ uint64_t arch_pte_page(uint64_t e)
 	return 0;
 }
 
+uint64_t *arch_pte_make(vm_space_t *vs, uint64_t va)
+{
+	const uint64_t eflags = PTE_P | PTE_W | PTE_U;
+	uint64_t t = user_pml4(vs);
+	for (int shift = 39; t && shift > 21; shift -= 9) t = get_or_alloc(vs, t, (va >> shift) & 0x1FF, eflags);
+	if (t) t = leaf_table(vs, t, va);
+	return t ? &((uint64_t *)PHYS_TO_VIRT(t))[(va >> 12) & 0x1FF] : NULL;
+}
+
+/* In one step: a CPU may set the accessed and dirty bits at any time. The count of the
+ * table it leaves follows, entry_put does the other. */
+void arch_pte_move(vm_space_t *vs, uint64_t from, uint64_t *src, uint64_t to, uint64_t *dst)
+{
+	(void)from; (void)to;
+	uint64_t e = __atomic_exchange_n(src, 0, __ATOMIC_ACQ_REL);
+	if (vs != kernel_vm_space) {
+		page_t *t = pmm_page(VIRT_TO_PHYS(src));
+		t->table_used -= e != 0;
+		t->table_rss -= entry_rss(e);
+	}
+	entry_put(vs, dst, e);
+}
+
+static inline void entries_swap(uint64_t *a, uint64_t *b) { uint64_t e = *a; *a = *b; *b = e; }
+
+/* The entry above a 2 MB or 1 GB unit goes with all that is under it. Tables that
+ * are left at the new place, holding nothing, take the old one. */
+long arch_move_whole(vm_space_t *vs, uint64_t from, uint64_t to, uint64_t len, int go)
+{
+	const uint64_t eflags = PTE_P | PTE_W | PTE_U, gb = 1UL << 30, mb2 = 1UL << 21;
+	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
+	uint64_t e4 = l4[(from >> 39) & 0x1FF], left;
+	if (!(e4 & PTE_P)) { left = (from | ((1UL << 39) - 1)) + 1 - from; return (long)(left < len ? left : len); }
+	uint64_t *e3 = &((uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL))[(from >> 30) & 0x1FF];
+	if (!*e3) { left = (from | (gb - 1)) + 1 - from; return (long)(left < len ? left : len); }
+	int whole = !((from | to) & (gb - 1)) && len >= gb;
+	if (!whole && (!(*e3 & PTE_P) || (*e3 & PTE_PS))) return -1;   /* a 1 GB page is never split: the caller sees to it */
+	uint64_t t = get_or_alloc(vs, user_pml4(vs), (to >> 39) & 0x1FF, eflags);
+	if (!t) return -1;
+	if (whole) {
+		if (go) entries_swap(e3, &((uint64_t *)PHYS_TO_VIRT(t))[(to >> 30) & 0x1FF]);
+		return (long)gb;
+	}
+	uint64_t l2 = *e3 & ~0xFFFUL, *e2 = &((uint64_t *)PHYS_TO_VIRT(l2))[(from >> 21) & 0x1FF];
+	if (!(*e2 & PTE_P)) { left = (from | (mb2 - 1)) + 1 - from; return (long)(left < len ? left : len); }
+	if (!((from | to) & (mb2 - 1)) && len >= mb2) {
+		t = get_or_alloc(vs, t, (to >> 30) & 0x1FF, eflags);
+		if (!t) return -1;
+		if (go) entries_swap(e2, &((uint64_t *)PHYS_TO_VIRT(t))[(to >> 21) & 0x1FF]);
+		return (long)mb2;
+	}
+	if ((*e2 & PTE_PS) && !get_or_alloc(vs, l2, (from >> 21) & 0x1FF, eflags)) return -1;   /* split */
+	return 0;
+}
+
 /* The other CPUs that run vs drop [start, end) (all of it when empty) after a
- * PTE downgrade; this one has flushed its own TLB already. */
+ * PTE downgrade; this one has flushed its own TLB already. While pages that moved
+ * may still be reached by their old addresses, all of it goes, here as well. */
 void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end)
 {
-	if (vm_tlb_elsewhere(vs)) arch_tlb_shootdown(vs->asid, start, end);
+	if (!vm_tlb_elsewhere(vs)) return;
+	if (__atomic_load_n(&vs->tlb_moved, __ATOMIC_ACQUIRE)) {
+		uint64_t cr3;
+		__asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
+		start = end = 0;
+	}
+	arch_tlb_shootdown(vs->asid, start, end);
 }
 
 void arch_vm_switch(uint64_t root_phys, uint32_t asid)
@@ -607,7 +998,7 @@ static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, ui
 		if (!entry) continue;
 		if (any && vm_fork_policy(vs, va, fc) != FORK_SHARE) continue;
 		if (!(entry & PTE_P)) {
-			if (swp_pte_is(entry)) { swap_pte_dup(entry); l1_new[l] = entry; nvs->fork_shared++; }
+			if (swp_pte_is(entry)) { swap_pte_dup(entry); entry_put(nvs, &l1_new[l], entry); nvs->fork_shared++; }
 			if (!pte_closed(entry)) continue;
 			e = pte_open(entry);   /* shared as any page, closed in both */
 		}
@@ -616,29 +1007,70 @@ static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, ui
 			if (vm_fork_must_copy(vs, pa)) {
 				uint64_t n = vm_fork_copy_page(pa);
 				if (!n) return -1;
-				e = (e & ~PA_MASK) | n;
-				l1_new[l] = pte_closed(entry) ? pte_close(e) : e;
+				e = (e & ~PA_MASK) | n | PTE_ANON;
+				entry_put(nvs, &l1_new[l], pte_closed(entry) ? pte_close(e) : e);
 				nvs->fork_copied++;
 				continue;
 			}
-			entry &= ~PTE_W;
-			l1_old[l] = entry;
-			pmm_hold((void *)pa);
-			page_t *pg = paddr_to_page(pa);
-			if (pg && (pg->flags & PG_ANON)) nvs->fork_shared++;   /* the page cache was never charged */
+			if (entry & PTE_W) l1_old[l] = entry &= ~PTE_W;
+			page_t *pg = pmm_page(pa);
+			pmm_page_hold(pg);
+			if (pg && (pg->flags & PG_ANON)) {   /* the page cache was never charged */
+				nvs->fork_shared++;
+				entry |= PTE_ANON;
+			}
 		}
-		l1_new[l] = entry;
+		entry_put(nvs, &l1_new[l], entry);
 	}
 	return 0;
 }
 
+/* Test kernels only (ranix.test_hooks): a table's two numbers against its entries. */
+static void table_check(uint64_t table)
+{
+	static int on = -1;
+	if (on < 0) on = cmdline_has("ranix.test_hooks") ? 1 : 0;
+	if (!on) return;
+	const uint64_t *l1 = (const uint64_t *)PHYS_TO_VIRT(table);
+	uint32_t used = 0, rss = 0;
+	for (int l = 0; l < PT_ENTRIES; l++) {
+		uint64_t e = pte_open(l1[l]);
+		used += e != 0;
+		if ((e & (PTE_P | PTE_U | PTE_NOFREE)) == (PTE_P | PTE_U)) rss += page_anon_bit(e & PA_MASK) != 0;
+		else rss += swp_pte_is(e);
+	}
+	page_t *t = pmm_page(table);
+	if (used == t->table_used && rss == t->table_rss) return;
+	kprintf(KERN_ERR "mm: page table %lx has %u entries, %u resident, and counts %u, %u\n",
+	        (unsigned long)table, used, rss, t->table_used, t->table_rss);
+	kpanic("mm: a page table's count is wrong");
+}
+
+/* fork, one leaf table: the child has it as well (see "leaf tables that several spaces
+ * have"). Returns 0 for one that maps nothing: the child makes its own when it needs one.
+ * The parent's CPUs may store through it until vm_copy's flush. */
+static int lend_table(vm_space_t *nvs, uint64_t *e2_old, uint64_t *e2_new)
+{
+	uint64_t table = *e2_old & PA_MASK;
+	page_t *t = pmm_page(table);
+	table_check(table);
+	if (!t->table_used) return 0;
+	*e2_old &= ~PTE_W;
+	__atomic_add_fetch(&t->refcount, 1, __ATOMIC_RELAXED);
+	*e2_new = *e2_old;
+	nvs->fork_shared += t->table_rss;
+	return 1;
+}
+
 /* fork, one 1 GB slot at va: its 2 MB blocks COW (write-protected in both, one
- * reference per page) and its leaf tables through copy_leaf_table. -1: no
- * memory for a table or a copy. */
+ * reference per page) and its leaf tables lent, or through copy_leaf_table where the
+ * child is not to have all that is in them: a range it gets nothing of (any), a page a
+ * device holds. -1: no memory for a table or a copy. */
 static int copy_l2_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l2_old, uint64_t *l2_new,
                          uint64_t va, int any, fork_cache_t *fc)
 {
 	const uint64_t eflags = PTE_P | PTE_W | PTE_U;
+	long tables = 0;   /* each space counts the tables it has, shared or not, as it does its pages */
 	for (int k = 0; k < 512; k++) {
 		if (!(l2_old[k] & PTE_P)) continue;
 		uint64_t va2 = va | ((uint64_t)k << 21);
@@ -650,31 +1082,40 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l2_old, uint
 				l2_old[k] = entry;
 				uint64_t pa = entry & PA_2M_MASK;
 				for (int l = 0; l < 512; l++)
-					pmm_hold((void *)(pa + (uint64_t)l * PAGE_SIZE));
+					pmm_page_hold(pmm_page(pa + (uint64_t)l * PAGE_SIZE));
 				nvs->fork_shared += 512;
 			}
 			l2_new[k] = entry;
 			continue;
 		}
+		if (!any && !vs->has_pinned) {
+			int lent = lend_table(nvs, &l2_old[k], &l2_new[k]);
+			nvs->fork_tables += lent;
+			tables += lent;
+			continue;
+		}
 		uint64_t *l1_old = (uint64_t *)PHYS_TO_VIRT(l2_old[k] & ~0xFFFUL);
+		if (table_empty(l1_old)) continue;   /* the child makes its own when it needs one */
 		uint64_t l1_new_phys = alloc_table(nvs);
 		if (!l1_new_phys) return -1;
+		nvs->fork_tables++;
 		l2_new[k] = l1_new_phys | eflags;
 		if (copy_leaf_table(vs, nvs, l1_old, (uint64_t *)PHYS_TO_VIRT(l1_new_phys), va2, any, fc)) return -1;
 	}
+	if (tables) pt_pages_add(nvs, tables);
 	return 0;
 }
 
 vm_space_t *vm_copy(vm_space_t *vs)
 {
+	vm_tables_keep();
 	void *new_vs_phys = buddy_alloc(0);
 	if (!new_vs_phys) return NULL;
 	vm_space_t *new_vs = (vm_space_t *)PHYS_TO_VIRT(new_vs_phys);
 	/* every field from zero, as vm_create: one added later and not named
 	 * below kept the page's last contents (vm.max_map_count's count came out
 	 * as noise and refused every mmap after a fork) */
-	memset(new_vs, 0, sizeof(*new_vs));
-	new_vs->root = NULL;
+	memset(new_vs, 0, __builtin_offsetof(vm_space_t, pt_left));
 	new_vs->vmas = NULL;
 	new_vs->vma_tree.node = NULL;
 	new_vs->vma_gone = NULL;
@@ -719,6 +1160,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	/* Lock the parent across the walk: sibling threads may fault concurrently,
 	 * and vm_copy both reads and write-protects the parent's leaf PTEs. */
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	uint32_t made = ++vs->ro_made;
 	int any = vm_fork_any(vs);   /* a DONTFORK or WIPEONFORK range to look out for */
 	fork_cache_t fc = { 0, 0, FORK_SHARE };
 
@@ -734,6 +1176,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 		if (!l3_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 		uint64_t *l3_new = (uint64_t *)PHYS_TO_VIRT(l3_new_phys);
 		l4_new[i] = l3_new_phys | eflags;
+		new_vs->fork_tables++;
 
 		for (int j = 0; j < 512; j++) {
 			uint64_t e3 = pte_open(l3_old[j]);
@@ -758,6 +1201,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 			if (!l2_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 			uint64_t *l2_new = (uint64_t *)PHYS_TO_VIRT(l2_new_phys);
 			l3_new[j] = l2_new_phys | eflags;
+			new_vs->fork_tables++;
 
 			if (copy_l2_table(vs, new_vs, l2_old, l2_new, va3, any, &fc)) {
 				spin_unlock_irq(&vs->fault_lock, lf);
@@ -776,6 +1220,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	 * straight through, breaking copy-on-write. Shoot them down (outside
 	 * fault_lock). */
 	arch_tlb_flush_range(vs, 0, 0);
+	vm_ro_known(vs, made);
 
 	return new_vs;
 

@@ -24,6 +24,9 @@
 #define S_ISUID  04000
 #define S_ISGID  02000
 #define S_ISVTX  01000
+#define S_IWGRP  00020
+#define S_IXGRP  00010
+#define S_IWOTH  00002
 
 #define S_ISREG(m)  (((m) & 0xF000) == S_IFREG)
 #define S_ISDIR(m)  (((m) & 0xF000) == S_IFDIR)
@@ -253,7 +256,14 @@ typedef struct {
     int               (*create_open)(struct vfs_inode *dir, const char *name, mode_t mode, struct vfs_inode **out);
     void              (*create_release)(struct vfs_inode *inode);
     int               (*statfs)(struct vfs_inode *inode, vfs_statfs_t *out);
+    /* May the caller do mask (FS_MAY_*) here, where the filesystem decides and not the mode:
+     * 0, -errno, or 1 for "as the mode says". Asked under vfs_lock: does not sleep. */
+    int               (*permission)(struct vfs_inode *in, int mask);
+    /* The lock its renames take turns by, where an answer may be long in coming or never
+     * come (FUSE): the one of all others is not to wait for it. NULL: that one. */
+    struct rename_turn *(*rename_turn)(struct vfs_inode *dir);
     int               (*fsync)(struct vfs_inode *in, int how);   /* what was written to in, a file or directory, on stable storage: VFS_SYNC_* */
+    int               (*revalidate)(struct vfs_inode *inode); /* may_go: 1 while its name still names it. No sleep, vfs_lock held */
     void              (*evict)(struct vfs_inode *inode); /* free a deferred-unlink inode at last close */
     int               (*setattr)(struct vfs_inode *in, const struct vfs_iattr *a);  /* NULL: in-core edit only */
     /* Extended attributes a filesystem keeps itself: one's value, all names (each with
@@ -273,7 +283,11 @@ typedef struct {
     int               (*may_delete)(struct vfs_inode *dir, const char *name);
     void              (*release)(struct vfs_inode *in); /* this in-core copy is being freed; may run under vfs_lock */
     struct vfs_file  *(*link_file)(struct vfs_inode *link); /* a link to an open file (procfs fd/N):
-                                                              * that file, pinned (fput), or NULL */
+                                    * that file, pinned (fput), NULL: by its text, or VFS_LINK_NOWHERE:
+                                    * the caller has no way there (ENOENT) */
+#define VFS_LINK_NOWHERE ((struct vfs_file *)1)
+    int               (*same)(struct vfs_inode *a, struct vfs_inode *b); /* two lookups' directories: 1 if
+                                    * they are one. No sleep, vfs_lock held. NULL: by their numbers */
     int               spellings;   /* a file goes by several names here (any case; FAT's short
                                     * ones): a change of one is waited for by all in the directory */
 } vfs_iops_t;
@@ -371,12 +385,15 @@ typedef struct {
     int      (*mmap_pa)(struct vfs_file *file, off_t off, uint64_t *pa);
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */
-    int write_record; /* one write is one record (/dev/kmsg): writev hands it all
+    int mmap_uncached; /* with mmap_page and mmap_keep_pages: device registers */
+    int write_record; /* not 0: the most bytes of one; one write is one record (/dev/kmsg): writev hands it all
                        * the pieces at once, as Linux's write_iter, not one each */
     int no_poll;      /* no poll method on Linux either: epoll_ctl ADD is EPERM (file_can_poll false) */
     int takes_async;  /* O_ASYNC can be set on it: a pipe, socket, terminal, input device
                        * (on Linux: has a fasync method). Elsewhere FIOASYNC is ENOTTY and
                        * F_SETFL ignores the flag */
+    int      mmap_mode;      /* a file without a path whose open mode still says what a shared
+                              * mapping may do (a card's buffer, a dma-buf) */
     int      mmap_cacheable; /* 1: mmap() backing is normal write-back RAM owned by the inode
                               *    (ramfs/tmpfs/hugetlbfs) — map cacheable + NOFREE so a per-mapping
                               *    unmap never frees the file's buffer. 0: device memory, map NOCACHE.
@@ -406,6 +423,12 @@ typedef struct {
      * private maps alike; a private one is mapped read-only and copied on write.
      * shared_write: stores through the mapping must reach the file. */
     uint64_t (*mmap_page)(struct vfs_file *file, off_t off, int shared_write);
+    /* A file that several vfs_inodes stand for (hard links, a name looked up anew): map_gen
+     * goes up on each. Is any of them mapped? Those with the same fops and priv are one file. */
+    int (*maps_changed)(struct vfs_inode *in);
+    int mmap_ask_write; /* with mmap_page: a page given without shared_write takes no store
+                         * through a shared mapping, which asks for it again (a hole's
+                         * zeros; a page the file does not look to for stores) */
     /* Optional, for a read-only window (fault-around): the pages at offs[0..n)
      * that are in memory now, a reference each in phys[i] as mmap_page gives,
      * 0 where the caller must ask mmap_page. Never reads. Returns how many it
@@ -436,9 +459,20 @@ typedef struct {
     /* A file with no path (eventfd, epoll...): what /proc/<pid>/fd/<n> names it,
      * after "anon_inode:", as Linux does ("[eventfd]", "inotify"). */
     const char *anon_name;
+    int               no_shared_write;   /* a shared mapping only reads (else ENODEV): its pages cannot go back at any time */
 } vfs_fops_t;
 
 /* ── inode ───────────────────────────────────────────────── */
+/* The turn of the calls that move a file's end: what appends or writes past it, truncates
+ * or allocates, one call at a time with all its pieces (Linux: i_rwsem), so the end an
+ * append goes to is the end until it is done. It is in the filesystem's own record of the
+ * file, which all its vfs_inodes share. Taken after a descriptor's position and before
+ * any lock of the filesystem or of a mapping; a page fault never takes it. */
+typedef struct {
+    uint8_t         held;
+    struct process *by;
+} vfs_turn_t;
+
 typedef struct vfs_inode {
     uint64_t     ino;
     mode_t       mode;
@@ -453,6 +487,7 @@ typedef struct vfs_inode {
                              * the subvolumes of btrfs; 0: its mount's */
     vfs_iops_t  *iops;
     vfs_fops_t  *fops;
+    vfs_turn_t  *turn;      /* NULL: a file whose writes move no end (a device, /proc) */
     void        *priv;      /* filesystem-private data */
     void        *i_sb;      /* per-mount superblock (tmpfs/overlay); NULL otherwise */
     uint32_t     refcount;
@@ -465,6 +500,8 @@ typedef struct vfs_inode {
     uint32_t     no_cache;  /* 1: VFS must not cache children of this dir */
     uint8_t      static_inode; /* not from the heap (a filesystem's fixed directory, shared by
                                 * its mounts): never freed, cached stays set */
+    uint8_t      may_go;    /* its name may leave without an unlink (a device's node): a
+                             * cached one is asked iops->revalidate first */
     uint8_t      dcache_ok; /* a no_cache dir's child that is the same for every reader
                              * (procfs's fixed names): cached all the same, so it has
                              * one dentry and a mount can sit on it */
@@ -478,6 +515,9 @@ typedef struct vfs_inode {
     uint32_t     vma_maps;  /* VMAs mapping this inode, in every space (vma_file_attach /
                              * vma_put_file): truncate skips the walk of every
                              * address space when none does (Linux mapping_mapped) */
+    uint32_t     map_gen;   /* times mapped pages of it stopped being the file's
+                             * (vm_file_pages_changed): a fault that got its page before
+                             * one and comes to map it after asks the file again */
     uint8_t      sysv_shm;  /* a SysV shared memory segment's file: shmdt detaches its mappings;
                              * 3 once IPC_RMID marked it SHM_DEST while attached (it goes
                              * with its last mapping: shm_mapping_gone), 2 once removed
@@ -496,7 +536,8 @@ typedef struct vfs_inode {
     void        *flock_ex;   /* vfs_file holding an exclusive flock, or NULL */
     int          flock_sh;   /* count of shared flock holders */
     struct vfs_file *leases; /* open files holding an F_SETLEASE lease on it (lease_lock) */
-    uint32_t     write_refs; /* open files opened for writing, for a read lease (vfs_open) */
+    uint32_t     write_refs; /* open files opened for writing: a read lease, an exec (vfs_deny_write) */
+    uint8_t      born_open;  /* memfd, shmem: its first open file writes and is not in write_refs */
     int          in_grave;   /* queued for iops->evict */
     void        *retired_by; /* who queued it: a debugging aid */
     int          dotdot_lookup; /* no_cache dir: lookup("..") names its parent, NULL at the mount root */
@@ -519,6 +560,7 @@ typedef struct vfs_file {
     uint8_t      ll_notrunc;    /* Landlock: opened without TRUNCATE, so ftruncate is refused */
     uint8_t      path_held;     /* O_PATH, counted by its filesystem's path_hold */
     uint8_t      mnt_writer;    /* counted in its mount's writers */
+    uint8_t      looked;        /* was in a table several threads share: one may look at it still (file_hold_seen) */
     uint8_t      pos_held;      /* fdget_pos: 1 one call has the position, 2 and others may wait for it */
     uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
     struct vfs_file *lease_next; /* the inode's next leased file */
@@ -535,7 +577,9 @@ typedef struct vfs_file {
     const void  *owner_asess;           /* and their asess, compared only */
     int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
     struct vfs_mount *mnt;   /* the mount entry it was opened through, counted in its files */
-    uint32_t     hup_gen;    /* a serial terminal: its hangup count when this was opened, 0 not counted */
+    uint32_t     hup_gen;    /* a serial terminal: its hangup count when this was opened, 0 not counted.
+                              * A FIFO opened to read, without a wait and with no writer: how many
+                              * had opened it by then, plus one */
     struct ep_item *watches; /* what epolls watch of it: its last fput takes them out (epoll_file_release) */
 } vfs_file_t;
 
@@ -577,11 +621,22 @@ typedef struct vfs_sb_ops {
     /* its options as /proc/mounts shows them, each with a comma before it, in
      * buf (sz bytes): the length. Under vfs_lock. */
     size_t (*show)(void *priv, char *buf, size_t sz);
+    /* remounted read-only: everything on the disk, which then reads as cleanly
+     * unmounted until something is written again. May sleep. */
+    void   (*rest)(void *priv);
 } vfs_sb_ops_t;
 
 typedef struct vfs_mount {
+    /* what a walk of the table looks at in every entry, in one cache line */
     vfs_dentry_t      *mountpoint;
     vfs_dentry_t      *root;
+    struct vfs_mount  *next;
+    uint32_t           mnt_id;        /* mountinfo's mount ID, fixed for the entry's life */
+    uint32_t           under_id;      /* made through a bind of a tree into another place: that
+                                       * bind's mnt_id, and only walks that came in through it see
+                                       * this mount (Linux keys mounts by parent mount and dentry;
+                                       * here the dentries are the tree's own). 0: every walk */
+    int                pin_root;      /* root belongs to another mount's tree (session views) */
     const char        *fstype;        /* points at fstype_name (self-owned copy) */
     char               fstype_name[32];
     void              *priv;
@@ -596,7 +651,6 @@ typedef struct vfs_mount {
     const vfs_sb_ops_t *sb_ops;                /* may be NULL */
     vfs_inode_t       *orig_inode;
     unsigned long      flags;         /* per-mount MS_RDONLY/NOSUID/NODEV/NOEXEC */
-    int                pin_root;      /* root belongs to another mount's tree (session views) */
     int                ro_lock;       /* read-only for good: no remount may lift it. MNT_RO_FS: its
                                        * filesystem is only ever read, and one that asks is told */
     const char        *fs_opts;       /* the filesystem's own options, comma separated, while its
@@ -611,11 +665,14 @@ typedef struct vfs_mount {
     struct vfs_mount  *sb_next, **sb_pprev;   /* the mounts by filesystem (sb_mounts) */
     uint32_t           sdev;          /* st_dev of everything on it, SDEV_MKDEV form: its disk's number,
                                        * else major 0; a bind shares its source's */
-    uint32_t           mnt_id;        /* mountinfo's mount ID, fixed for the entry's life */
-    uint32_t           under_id;      /* made through a bind of a tree into another place: that
-                                       * bind's mnt_id, and only walks that came in through it see
-                                       * this mount (Linux keys mounts by parent mount and dentry;
-                                       * here the dentries are the tree's own). 0: every walk */
+    struct vfs_dentry *over;          /* the old root pivot_root put here (pinned), a directory of the
+                                       * mount over_id: what asks for the mount there gets this one. A walk does not
+                                       * go into it: the new root's tree is all there is to see */
+    uint32_t           over_id;
+    uint8_t            topped;        /* pivot_root made it the root: its mountpoint is in the tree it left, and
+                                       * nothing is above it */
+    int                alone;         /* bound without MS_REC: what is mounted in the tree it shows
+                                       * does not show through it, only what is mounted through it */
     char               source[128];   /* what mount(2) was given (Linux mnt_devname): "/dev/sda3",
                                        * "tmpfs", "none"; a bind keeps its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
@@ -623,8 +680,9 @@ typedef struct vfs_mount {
                                        * the entry readable but, as on Linux, do not keep it mounted */
     uint32_t           writers;       /* of those, open for writing: a read-only remount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
-    int                left;          /* taken out of its table (vfs_lock): root and priv are not its
-                                       * own any more, though who holds it may still look at the rest */
+    int                sb_put;        /* and lets go of its filesystem (kill_sb) */
+    int                left;          /* taken out of its table (vfs_lock): a bind's root is not pinned
+                                       * any more, though who holds the entry may still look at the rest */
     int                detached;      /* made by fsmount/open_tree, in no table yet: the files
                                        * that name it keep it, the last one takes the filesystem
                                        * with it unless move_mount attached it meanwhile */
@@ -635,21 +693,28 @@ typedef struct vfs_mount {
     uint32_t           prop_group;
     uint32_t           prop_master;
     int                unbindable;
-    struct vfs_mount  *next;
 } vfs_mount_t;
 
 /* ── file descriptor table ───────────────────────────────── */
 #define FD_MAX      CONFIG_FD_MAX   /* soft default for RLIMIT_NOFILE; table grows beyond this */
 #define FD_INIT_CAP CONFIG_FD_INIT_CAP
 
+/* What a table has room for now: one block, so that a reader without the lock has the
+ * size and the array that belong together. A larger one takes its place whole. */
 typedef struct {
-    vfs_file_t **files;
-    int          cap;
-    uint64_t    *open_bm;
+    void        *later;     /* kfree_after_looks' own */
+    int          cap;       /* a multiple of 64 */
+    uint64_t    *open_bm;   /* both behind files[] */
     uint64_t    *cloexec;
-    spinlock_t   lock;      /* guards files[]/open_bm/cloexec and the per-fd refcount bumps */
+    vfs_file_t  *files[];
+} fd_slots_t;
+
+typedef struct {
+    fd_slots_t  *s;         /* replaced and changed under lock; the threads that share the table
+                             * read it without (fget_raw) */
     int          refcount;  /* number of threads sharing this table */
     int          rlim_nofile; /* RLIMIT_NOFILE soft cap: fd_alloc refuses fd >= this (EMFILE) */
+    spinlock_t   lock __attribute__((aligned(64)));   /* whoever changes s; away from what every call reads */
 } fd_table_t;
 
 /* ── VMA (virtual memory area) ───────────────────────────── */
@@ -752,12 +817,14 @@ int              vfs_move_mount(const char *src, const char *target);   /* MS_MO
 /* The new mount API's detached mounts (kernel/sys/syscall_mountapi.c) */
 vfs_mount_t     *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
                                          const char *source, const char *opts, int *err);   /* fsconfig CMD_CREATE: data as mount(2)'s fill; *err why not, -EBUSY: the disk is another's */
-vfs_mount_t     *vfs_mount_clone_detached(const char *path, unsigned long flags);   /* open_tree CLONE */
-vfs_mount_t     *vfs_mount_clone_detached_of(vfs_mount_t *m, int *err);   /* the same of a held mount */
+vfs_mount_t     *vfs_mount_clone_detached(const char *path, unsigned long flags, int rec);   /* open_tree CLONE */
+vfs_mount_t     *vfs_mount_clone_detached_of(vfs_mount_t *m, int rec, int *err);   /* the same of a held mount */
 int              vfs_mount_fd(vfs_mount_t *m, int cloexec);   /* an O_PATH fd on its root */
 int              vfs_mount_attach(vfs_mount_t *m, const char *target);   /* move_mount of a detached one */
 vfs_mount_t     *vfs_mount_rooted(const char *path);   /* the mount path is the root of, held; NULL none */
 vfs_mount_t     *vfs_file_mount_hold(struct vfs_file *f);   /* the mount f is the root of, held; NULL none */
+#define VFS_MNT_NONE 0xffffffffu   /* no mnt_id: in the boot tree, below no mount */
+uint32_t         vfs_file_walked_mnt(const vfs_file_t *f);
 void             vfs_mount_hold(vfs_mount_t *m);
 void             vfs_mount_put(vfs_mount_t *m);        /* a detached one goes with its last holder */
 void             vfs_mount_ctx_hold(vfs_mount_t *m);   /* a hold already taken becomes a context's */
@@ -766,13 +833,12 @@ int              vfs_move_mount_of(vfs_mount_t *m, const char *target);   /* vfs
 int              vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr);   /* -EBUSY */
 int              vfs_mount_remount_opts(vfs_mount_t *m, const char *opts);   /* its filesystem's options (remount_sb) */
 int              vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long clr);   /* and its submounts */
-/* pivot_root moved the caller's root from old_root to new_root (at knew; put_old
- * at kold, both from old_root; NULL old_root: the boot root): the mount paths
- * shown from there follow */
-void             vfs_pivot_paths(const void *old_root, const void *new_root,
-                                 const char *knew, const char *kold);
+/* pivot_root's part in the mounts, with the directories new_root and put_old: its
+ * conditions, and the mount paths shown from the root follow. 0: the caller's root
+ * is to become new_root; else -errno, nothing changed */
+int              vfs_pivot(vfs_file_t *new_root, vfs_file_t *put_old);
 int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir,
-                          const char *path, unsigned long flags);
+                          const char *name, unsigned long flags, uint32_t under, int rec);
 vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
 /* mount(2) MS_SHARED, MS_SLAVE, MS_PRIVATE or MS_UNBINDABLE (type) on the
  * mount whose root path is, with rec the mounts below it too: -EINVAL when
@@ -823,10 +889,45 @@ int        vfs_may_enter(vfs_inode_t *dir);  /* 0, or -13: search permission on 
 int        vfs_may_search(vfs_inode_t *dir); /* 1, or 0 and the syscall reports EACCES */
 void       vfs_walk_refuse(int err);         /* a lookup/readlink refusing a name it has: the syscall says err, not ENOENT */
 int        vfs_path_searchable(const char *path); /* 0 unless a directory on the way refuses */
-struct process;
-void       vfs_walk_anchor(struct process *p, const char *path);
-int        vfs_walk_from(struct process *p, vfs_dentry_t *top);
-int        vfs_file_dirpath(vfs_file_t *f, char *out, vfs_dentry_t **top);
+/* ── where a path starts ──
+ * A kernel path starts at the caller's root ("/a/b"), or at a directory the system
+ * call holds: a descriptor's, or the working directory. Such a directory is itself,
+ * whatever its name leads to by now, so the path begins with "//", a byte that says
+ * which one, and its name, which is there to be read and is never walked; the names
+ * from it on follow ("//\1/a/b/x": x in the directory /a/b was). Whoever needs
+ * a name for people (events, /proc, a log) takes vfs_path_text. */
+#define VFS_FROM_LEN 3
+#define VFS_FROM_MAX 4
+static inline int vfs_path_held(const char *path)
+{
+	return path[0] == '/' && path[1] == '/' && path[2] > 0 && path[2] <= VFS_FROM_MAX;
+}
+static inline const char *vfs_path_text(const char *path)
+{
+	if (vfs_path_held(path)) path += VFS_FROM_LEN;
+	return *path ? path : "/";
+}
+/* path (PATH_MAX bytes): the names from the open directory dir on, "" for dir itself,
+ * become a path. name: what dir is called, NULL to have it found. 0 or -errno */
+int        vfs_path_from(char *path, vfs_file_t *dir, const char *name);
+int        vfs_path_from_cwd(char *path);     /* the same from the working directory */
+int        vfs_path_given(char *path);        /* a name as a program wrote it, from its root or its cwd, does */
+const char *vfs_path_names(const char *path); /* the names from where path starts on: what vfs_path_from was given */
+/* a path to a directory, links followed, becomes one from that directory */
+int        vfs_path_settle(char *path);
+int        vfs_open_dir(const char *path, vfs_file_t **fp);   /* O_PATH, held in *fp */
+/* another O_PATH file on the same place, in ns's mount table where it has that mount; NULL: no memory */
+vfs_file_t *vfs_dir_reopen(vfs_file_t *dir, const mnt_namespace_t *ns);
+vfs_dentry_t *vfs_dir_dentry(const vfs_file_t *dir);   /* NULL: a generated directory has none */
+static inline vfs_file_t *vfs_file_hold(vfs_file_t *f)
+{
+	if (f) __atomic_add_fetch(&f->refcount, 1, __ATOMIC_RELAXED);
+	return f;
+}
+/* f's place as a path from root (NULL: the caller's): 0, *top NULL when it is below
+ * root, else the top of the tree it is in. 1: f has no place. -2: removed. -36 */
+int        vfs_file_dirpath(vfs_file_t *f, vfs_file_t *root, char *out, vfs_dentry_t **top);
+const char *vfs_file_name(const vfs_file_t *f);   /* the path it was opened by, "/" if none is known */
 void       vfs_dentry_pin(vfs_dentry_t *d);
 int        vfs_root_get(vfs_dentry_t *d);   /* d becomes a task's root: held until vfs_root_put; 0 if gone */
 void       vfs_root_dup(vfs_dentry_t *d);   /* one more holder of a root already held */
@@ -863,6 +964,8 @@ typedef struct vfs_mount_stat {
 } vfs_mount_stat_t;
 /* The mount of the caller's namespace with mountinfo ID id: 0, or -ENOENT. */
 int        vfs_mount_stat(uint32_t id, vfs_mount_stat_t *out);
+/* The filesystem of m, which the caller holds, was made read-only (vfs_sb_ops_t.rest) */
+void       vfs_mount_rest(vfs_mount_t *m);
 /* The mountinfo IDs, in no order, of the mounts below the one with ID top
  * (top itself left out), or with top 0 of every mount the caller's root
  * reaches; at most cap of them in ids. The number found (it may be more than
@@ -884,6 +987,9 @@ int        vfs_real_path(const char *path, char *out);   /* links resolved; PATH
  * not in, without CAP_FSETID). dmode 0: no directory (a filesystem's root). */
 gid_t      vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode);
 /* File leases (fcntl F_SETLEASE): types are F_RDLCK 0, F_WRLCK 1, F_UNLCK 2. */
+/* /proc/sys/fs/protected_*, in this order; proc_sys_fs(5) has the rules */
+enum { VFS_PROTECTED_SYMLINKS, VFS_PROTECTED_HARDLINKS, VFS_PROTECTED_FIFOS, VFS_PROTECTED_REGULAR, VFS_PROTECTED_N };
+extern const struct vfs_protected { int *v, max; } vfs_protected[VFS_PROTECTED_N];
 extern int vfs_lease_break_time;                 /* /proc/sys/fs/lease-break-time, seconds */
 long       vfs_lease_set(vfs_file_t *f, int type);
 int        vfs_lease_get(vfs_file_t *f);
@@ -914,6 +1020,7 @@ off_t      vfs_file_seek(vfs_file_t *f, off_t off, int whence);
 ssize_t    vfs_kread(vfs_file_t *f, void *kbuf, size_t len);
 ssize_t    vfs_kwrite(vfs_file_t *f, const void *kbuf, size_t len);
 ssize_t    vfs_file_kread(vfs_file_t *f, void *kbuf, size_t len);
+ssize_t    vfs_file_kpread(vfs_file_t *f, void *kbuf, size_t len, off_t off);
 ssize_t    vfs_file_kwrite(vfs_file_t *f, const void *kbuf, size_t len);
 ssize_t    vfs_kread_fd(int fd, void *kbuf, size_t len);
 ssize_t    vfs_kwrite_fd(int fd, const void *kbuf, size_t len);
@@ -928,14 +1035,24 @@ ssize_t    pipe_hold(vfs_file_t *end, int write, size_t len, int nonblock, int w
 void       pipe_release(vfs_file_t *end, int write, uint8_t *run, size_t n);
 int        vfs_unlink(const char *path);
 int        vfs_remove(const char *path, int want_dir);   /* unlink (0) / rmdir (1), the kind checked by the fs where it can */
-int        vfs_kernel_install(const char *path, const void *data, size_t len);
-/* the same, written step bytes at a time; passed (NULL: none) is told after each
- * up to where data has been read, and may give what lies before it away */
-int        vfs_kernel_install_step(const char *path, const void *data, size_t len, size_t step,
-                                   void (*passed)(const void *upto));
+int        vfs_kernel_install(const char *path, const void *data, size_t len);   /* a new file with this in it */
+/* A file the kernel itself writes, piece by piece and without a descriptor: open
+ * makes it, or empties the regular file that has the name. 0 or a negative errno;
+ * after a failed write the file has a part of the data. */
+typedef struct vfs_kfile { vfs_file_t f; vfs_inode_t *held; } vfs_kfile_t;
+int        vfs_kfile_open(vfs_kfile_t *k, const char *path);
+int        vfs_kfile_write(vfs_kfile_t *k, const void *data, size_t len);
+void       vfs_kfile_close(vfs_kfile_t *k);
 int        vfs_symlink(const char *target, const char *linkpath);
 
 int        vfs_stat(const char *path, vfs_stat_t *out);
+#define RESOLVE_NO_XDEV       0x01   /* openat2(2) */
+#define RESOLVE_NO_MAGICLINKS 0x02
+#define RESOLVE_NO_SYMLINKS   0x04
+#define RESOLVE_BENEATH       0x08
+#define RESOLVE_IN_ROOT       0x10
+#define RESOLVE_CACHED        0x20
+int        vfs_open_resolve(char *path, int dirfd, int flags, mode_t mode, unsigned resolve);   /* path as given; it is overwritten */
 int        vfs_link_file(vfs_file_t *f, const char *newpath);   /* AT_EMPTY_PATH of an O_TMPFILE file */
 void       vfs_inode_unorphan(vfs_inode_t *in);                  /* an O_TMPFILE file named */
 /* How much of a file goes to the disk */
@@ -978,7 +1095,7 @@ uint64_t   ext2_shrink(uint64_t want);          /* drop clean blocks; never slee
 int        vfs_dcache_shrink(int want);         /* drop up to want unheld dentries; how many went */
 uint64_t   ext2_try_shrink(uint64_t want);      /* the same, taking no lock that is not free */
 uint64_t   ext2_shrink_cg(void *cg, uint64_t want, int try);   /* clean blocks charged in cg's subtree */
-int        procfs_dir_pid(const vfs_inode_t *in); /* a /proc/<pid> directory's pid, else 0 */
+int        procfs_dir_task(const vfs_inode_t *in, struct process **t); /* 1: a /proc/<pid> directory, *t its task held or NULL */
 void       ext2_cache_stats(uint64_t *pages, uint64_t *dirty);   /* block cache, for /proc/meminfo */
 uint64_t   tmpfs_used_total(void);              /* bytes in every tmpfs: Shmem */
 uint64_t   pagefile_data_total(void);
@@ -998,10 +1115,9 @@ void       fd_table_keep_only(fd_table_t *t, const int *keep, int n);
 fd_table_t *fd_table_get(fd_table_t *t);   /* increment refcount, return t */
 void        fd_table_put(fd_table_t *t);    /* decrement refcount; destroy when 0 */
 int         fd_alloc(fd_table_t *t, vfs_file_t *f);
-int         fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd);
+int         fd_put_at(fd_table_t *t, vfs_file_t *f, int fd, int cloexec);   /* dup2: what fd was is closed */
 int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start, int cloexec);   /* the first free number from start on */
 int         fd_alloc_own(vfs_file_t *f, vfs_inode_t *in, int cloexec);   /* the caller's new fd for f on an inode of its own */
-void        fd_free(fd_table_t *t, int fd);
 /* The file of a descriptor. There is no way to it without a hold: a call may
  * sleep, and another thread may close the descriptor or give its number to
  * another file meanwhile.
@@ -1026,6 +1142,31 @@ vfs_file_t *fget(fd_table_t *t, int fd);
 vfs_file_t *fget_raw(fd_table_t *t, int fd);
 int         fd_is_open(fd_table_t *t, int fd);   /* whether fd names a file, an O_PATH one too: now, not a moment later */
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */
+vfs_file_t *vfs_file_on(vfs_file_t *of, vfs_inode_t *in, int flags);
+
+/* in's turn. *t is for vfs_turn_end: NULL when there is none, or the caller is in it
+ * already (a piece of a longer call). -EINTR when the caller is to die. */
+int         vfs_turn_take(vfs_inode_t *in, vfs_turn_t **t);
+void        vfs_turn_wait(vfs_inode_t *in, vfs_turn_t **t);   /* also for a caller that is to die */
+int         vfs_write_turn(vfs_file_t *f, off_t pos, size_t len, vfs_turn_t **t);   /* only if the write can move the end */
+void        vfs_turn_end(vfs_turn_t **t);
+#define VFS_TURN(name) vfs_turn_t *name __attribute__((cleanup(vfs_turn_end))) = NULL
+int         vfs_set_length(vfs_inode_t *in, off_t len);   /* of a regular file the caller may write, in its turn */
+
+/* preadv2 and pwritev2, and io_uring's rw_flags */
+#define RWF_HIPRI    0x01
+#define RWF_DSYNC    0x02
+#define RWF_SYNC     0x04
+#define RWF_NOWAIT   0x08
+#define RWF_APPEND   0x10
+#define RWF_NOAPPEND 0x20
+#define RWF_ATOMIC   0x40
+#define RWF_KNOWN    0x7f
+int         vfs_rwf_refused(const vfs_file_t *f, int rwf);              /* 0 or -errno, before a write with them */
+ssize_t     vfs_rwf_synced(vfs_file_t *f, ssize_t r, int rwf);           /* after one that gave r */
+/* The file an RWF_APPEND or RWF_NOAPPEND write goes through: f, or f with the other
+ * O_APPEND in *c, whose position is then the caller's to give back. */
+vfs_file_t *vfs_rwf_file(vfs_file_t *f, int rwf, vfs_file_t *c);
 void        fput(vfs_file_t *f);           /* drop a fget reference (frees the file at refcount 0) */
 static inline void fdput(fdref_t *r) { if (r->counted) fput(r->file); }
 /* The same for a call that reads or moves the file's position (read, write, lseek,
@@ -1038,8 +1179,9 @@ void        fdput_pos(fdref_t *r);
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */
 vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *f); /* the same, only while fd still holds f */
 
-static inline int fd_is_cloexec(fd_table_t *t, int fd)
-{ return fd >= 0 && fd < t->cap && !!(t->cloexec[fd/64] & (1ULL << (fd%64))); }
+int         fd_is_cloexec(fd_table_t *t, int fd);
+void        fd_set_cloexec(fd_table_t *t, int fd, int v);
+int         fd_table_cap(fd_table_t *t);   /* no open fd is this or more, now */
 
 /* inotify VFS hook — set by inotify subsystem at first init */
 typedef void (*vfs_inotify_fn_t)(const char *path, uint32_t mask, const char *name);
@@ -1051,20 +1193,13 @@ extern const mq_sysctl_t mq_sysctl[5];
 extern volatile int vfs_inotify_users;   /* live inotify instances: 0 skips every event */
 extern uint32_t vfs_inotify_cookie;      /* the rename the next MOVED_FROM/MOVED_TO pair belongs to */
 
-static inline void fd_set_cloexec(fd_table_t *t, int fd, int v)
-{
-    if (fd < 0 || fd >= t->cap) return;
-    if (v) t->cloexec[fd/64] |=  (1ULL << (fd%64));
-    else   t->cloexec[fd/64] &= ~(1ULL << (fd%64));
-}
-
 /* pipe IPC */
 int vfs_pipe(int pipefd[2], int flags);   /* pipe2's flags */
 long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg);   /* F_GETPIPE_SZ/F_SETPIPE_SZ */
 /* A program's image, read from f as its pages are touched: from here no one may
  * open the file for writing or truncate it (ETXTBSY) until f is let go. 1 when
- * that holds now, that is, when every open of the file is such an image; 0
- * when some other open might write, and the image must be read in at once. */
+ * that holds now, that is, when nobody has the file open for writing; 0 when
+ * somebody has, and the image must be read in at once. */
 int vfs_deny_write(vfs_file_t *f);
 /* a write or truncation of in refused: swap's area, or a running image */
 static inline int vfs_inode_write_busy(const vfs_inode_t *in)
@@ -1084,6 +1219,10 @@ extern unsigned long pipe_user_pages_soft, pipe_user_pages_hard;     /* /proc/sy
  * inode means anything, and a dentry kept past that must not be one. */
 vfs_dentry_t *vfs_dentry_resolve(const char *path);
 vfs_dentry_t *vfs_dentry_resolve_kept(const char *path);   /* pinned: vfs_dentry_unpin; for binds */
+/* The same for what a mount goes on: in what is mounted there already, also where the
+ * path is "."; path (PATH_MAX) becomes its name, *under the view it is seen in
+ * (vfs_mount_t.under_id) */
+vfs_dentry_t *vfs_mountpoint_kept(char *path, uint32_t *under);
 /* names below top come and go by another way too (an overlay's upper layer): what
  * the cache shows there keeps its inodes, as in a filesystem mounted twice */
 void          vfs_dentry_share(vfs_dentry_t *top);
@@ -1148,6 +1287,18 @@ long net_recvmsg_file(vfs_file_t *f, void *umsg, int flags);         /* recvmsg(
 void fat_register(void);
 void exfat_register(void);
 void ntfs_register(void);
+/* One rename at a time in a filesystem that has its own order of them */
+typedef struct rename_turn {
+    spinlock_t   lock;
+    int          taken;
+    wait_queue_t wait;
+} rename_turn_t;
+/* While a call that walked a path goes on, nothing removed anywhere is freed: until
+ * this instant it may wait for a program, no matter how often it asks. 0: no walk. */
+uint64_t vfs_walk_limit(void);
+void fuse_register(void);
+extern uint32_t vfs_rename_turns;   /* how many mounts have iops->rename_turn */
+int  vfs_renaming(void);            /* the caller holds the lock of all renames: ask nobody outside the kernel */
 void iso9660_register(void);
 void sysfs_register(void);
 void mqueue_fs_register(void);   /* kernel/sys/syscall_ipc.c */
@@ -1173,6 +1324,7 @@ int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out);
 int sysfs_pci_devpath(int bdf, char *o, int cap);
 struct netdev;
 void sysfs_net_moved(struct netdev *d, const char *old);   /* the "move" event of a renamed interface */
+void sysfs_net_event(struct netdev *d, const char *action);   /* "add", "remove": it came or went after boot */
 /* drivers/input/input_sysfs.c: "class/input" or "devices/virtual"; and the
  * 13:M entries of /sys/dev/char, listed after DRM's */
 vfs_inode_t *input_sysfs_root(const char *which);

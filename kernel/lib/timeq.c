@@ -29,8 +29,22 @@ void timeq_del(struct timeq *q, struct timeq_node *t)
 	t->queued = 0;
 }
 
+/* Is `at` still between t's neighbours. A timer set again before it runs mostly is
+ * (a timeout pushed on, the earliest made earlier), and then nothing moves,
+ * however many others wait. */
+static int stays(const struct timeq *q, const struct timeq_node *t, uint64_t at)
+{
+	struct avl_node *next = avl_next(&t->n), *prev = q->first == t ? NULL : avl_prev(&t->n);
+	return (!next || at < node_of(next)->at) && (!prev || at >= node_of(prev)->at);
+}
+
 void timeq_set(struct timeq *q, struct timeq_node *t, uint64_t at)
 {
+	if (t->queued && stays(q, t, at)) {
+		t->at = at;
+		if (q->first == t) set_first(q, t);
+		return;
+	}
 	timeq_del(q, t);
 	struct avl_node *parent = NULL, *c = q->root.node;
 	int right = 0;

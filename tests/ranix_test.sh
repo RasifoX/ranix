@@ -38,8 +38,13 @@ check "c-smpbringup"  "OK" "$(timeout 60 /bin/test_smpbringup 2>&1 | last)"
 
 # ── code the kernel runs outside itself, stopped in every way it knows (docs/DOMAINS.md)
 check "c-domain"      "OK" "$(timeout 90 /bin/test_domain 2>&1 | last)"
+check "c-ntfsowner"   "OK" "$(timeout 60 /bin/test_ntfsowner 2>&1 | last)"
+check "c-fuse"        "OK" "$(timeout 90 /bin/test_fuse 2>&1 | last)"
 # eth0's driver out of the kernel and back, and ended in every way on both sides, under four TCP connections
 check "c-nicmove"     "OK" "$(timeout 120 /bin/test_nicmove 2>&1 | last)"
+# the same for the driver of the disk /root is on, while files are written and fsynced
+check "c-diskmove"    "OK" "$(timeout 120 /bin/test_diskmove /root 2>&1 | last)"
+check "c-extdriver"   "OK" "$(timeout 60 /bin/test_extdriver 2>&1 | last)"
 
 # ── 1. echo / printf ──────────────────────────────────────────
 check "c-rthdrsplice"      "OK"                 "$(timeout 60 /bin/test_rthdrsplice 2>&1 | last)"
@@ -74,6 +79,14 @@ check "c-abiwidth"          "OK"                 "$(timeout 60 /bin/test_abiwidt
 check "c-subreaper"         "OK"                 "$(timeout 30 /bin/test_subreaper 2>&1 | last)"
 check "c-orphans"           "OK"                 "$(timeout 60 /bin/test_orphans 2>&1 | last)"
 check "c-nsinit"            "OK"                 "$(timeout 90 /bin/test_nsinit 2>&1 | last)"
+check "c-nsbind"            "OK test_nsbind" "$(timeout 60 /bin/test_nsbind 2>&1 | last)"
+check "c-vlink"             "OK test_vlink" "$(timeout 120 /bin/test_vlink 2>&1 | last)"
+check "c-routemany"         "OK test_routemany" "$(timeout 30 /bin/test_routemany 2>&1 | last)"
+check "c-routegone"         "OK test_routegone" "$(timeout 60 /bin/test_routegone 2>&1 | last)"
+check "c-vlinkends"         "OK test_vlinkends" "$(timeout 120 /bin/test_vlinkends 2>&1 | last)"
+check "c-netconf"           "OK test_netconf" "$(timeout 60 /bin/test_netconf 2>&1 | last)"
+check "c-brcard"            "OK test_brcard" "$(timeout 60 /bin/test_brcard 2>&1 | last)"
+check "c-pinggroup"         "OK test_pinggroup" "$(timeout 60 /bin/test_pinggroup 2>&1 | last)"
 check "c-firstgone"         "OK"                 "$(timeout 60 /bin/test_firstgone 2>&1 | last)"
 check "c-ltpsmall"          "OK"                 "$(timeout 60 /bin/test_ltpsmall 2>&1 | last)"
 check "c-ltpsmall2"         "OK"                 "$(timeout 60 /bin/test_ltpsmall2 2>&1 | last)"
@@ -340,11 +353,13 @@ check "null-guard-quiet" "ok"     "$(dmesg 2>/dev/null | grep -q "fault with no 
 check "status-sigblk"    "1"       "$(grep -c '^SigBlk:' /proc/self/status)"
 check "status-vmsize"    "1"       "$(grep -c '^VmSize:' /proc/self/status)"
 check "c-proccmdline" "OK" "$(timeout 10 /bin/test_proccmdline 2>/dev/null)"
+check "c-cmdlineexec" "OK" "$(timeout 30 /bin/test_cmdlineexec 2>&1 | last)"
 check "c-procvm"      "OK" "$(timeout 8 /bin/test_procvm 2>/dev/null)"
 check "c-procstat"    "OK" "$(timeout 8 /bin/test_procstat 2>/dev/null)"
 check "c-procstatdir" "OK" "$(timeout 8 /bin/test_procstatdir 2>/dev/null)"
 check "c-vmdata"      "OK" "$(timeout 10 /bin/test_vmdata 2>&1 | last)"
 check "c-kstat"       "OK" "$(timeout 30 /bin/test_kstat 2>&1 | last)"
+check "c-statsplit"   "OK" "$(timeout 30 /bin/test_statsplit 2>&1 | last)"
 check "c-procidle"    "OK" "$(timeout 8 /bin/test_procidle 2>&1 | last)"
 check "c-devshm"      "OK" "$(timeout 10 /bin/test_devshm 2>/dev/null)"
 check "proc-net-unix" "1"  "$(cat /proc/net/unix | head -1 | grep -c RefCount)"
@@ -392,12 +407,14 @@ check "c-coredontdump" "OK"            "$(timeout 20 /bin/test_coredontdump 2>&1
 check "c-coredumpfollow" "OK" "$(timeout 30 /bin/test_coredumpfollow 2>&1 | last)"
 check "c-ipcwait"         "OK"       "$(timeout 60 /bin/test_ipcwait 2>&1 | last)"
 check "c-semundo"       "OK"            "$(timeout 30 /bin/test_semundo 2>&1 | last)"
+check "c-semgetall"     "OK"            "$(timeout 30 /bin/test_semgetall 2>&1 | last)"
 check "c-semtimedop"    "OK"            "$(timeout 30 /bin/test_semtimedop 2>&1 | last)"
 check "core-pattern"  "core"          "$(cat /proc/sys/kernel/core_pattern 2>/dev/null | tr -d "\n")"
 check "c-pivot-root"  "OK"            "$(timeout 10 /bin/test_pivot 2>/dev/null)"
 check "c-pcicaps"     "OK"            "$(timeout 8 /bin/test_pcicaps 2>/dev/null)"
 check "c-execargs"    "OK"            "$(timeout 15 /bin/test_execargs 2>/dev/null)"
 check "c-shebang"     "OK"            "$(timeout 12 /bin/test_shebang 2>/dev/null)"
+check "c-binfmt"      "OK"            "$(timeout 40 /bin/test_binfmt 2>/dev/null)"
 
 # ── 25. statfs / df ───────────────────────────────────────────
 check "df-has-rows"  "2"    "$(df / 2>/dev/null | wc -l | tr -d ' ')"
@@ -481,7 +498,7 @@ check "proc-filesystems"  "1"  "$(grep -c ext2 /proc/filesystems)"
 # /proc/mounts reflects the real mount table (was a hardcoded 3-line stub):
 # /sys sysfs only shows up if it's iterating the live mount list.
 check "proc-mounts-sys"   "1"  "$(grep -c ' /sys sysfs ' /proc/mounts)"
-check "proc-mounts-dev"   "1"  "$(grep -c ' /dev devfs ' /proc/mounts)"
+check "proc-mounts-dev"   "1"  "$(grep -c ' /dev devtmpfs ' /proc/mounts)"
 # init ran `mount -a` from /etc/fstab → the tmpfs entry is mounted at boot
 check "fstab-mount"       "1"  "$(grep -c ' /fstabtmp tmpfs ' /proc/mounts)"
 check "proc-meminfo"      "1"  "$([ -f /proc/meminfo ] && echo 1)"
@@ -619,7 +636,6 @@ check "c-recvzero"    "OK"            "$(timeout 40 /bin/test_recvzero 2>&1 | la
 check "c-splicerule"  "OK"            "$(timeout 40 /bin/test_splicerule 2>&1 | last)"
 check "c-rmdirrace"   "OK"            "$(timeout 40 /bin/test_rmdirrace 2>&1 | last)"
 check "c-rmdirrace-shm" "OK"           "$(timeout 40 /bin/test_rmdirrace /dev/shm 2>&1 | last)"
-check "c-rmdirrace-ext2" "OK"          "$(timeout 40 /bin/test_rmdirrace /mnt2 2>&1 | last)"
 check "c-deaddir"     "OK"            "$(timeout 40 /bin/test_deaddir 2>&1 | last)"
 check "c-brkbig"      "OK"            "$(timeout 60 /bin/test_brkbig 2>&1 | last)"
 timeout 60 /bin/test_renameloop > /tmp/c-renameloop.out 2>&1
@@ -629,6 +645,7 @@ rm -f /tmp/c-renameloop.out
 check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | last)"
 # the same race made certain: a rename paused between the filesystem and the cache
 check "c-renamehook"      "OK"                 "$(timeout 30 /bin/test_renamehook 2>&1 | last)"
+check "c-renameends"      "OK"                 "$(timeout 60 /bin/test_renameends 2>&1 | last)"
 check "c-createhook-shm"  "OK"                 "$(timeout 30 /bin/test_createhook /dev/shm 2>&1 | last)"
 check "c-createhook-ext2" "OK"                 "$(timeout 30 /bin/test_createhook /mnt 2>&1 | last)"
 check "c-sharedpos"       "OK"                 "$(timeout 110 /bin/test_sharedpos 2>&1 | last)"
@@ -643,6 +660,9 @@ check "c-swapfile"        "OK"                 "$(timeout 60 /bin/test_swapfile 
 check "c-swapmapwb"       "OK"                 "$(timeout 60 /bin/test_swapmapwb /mnt 2>&1 | last)"
 check "c-itimerreal"      "OK"                 "$(timeout 30 /bin/test_itimerreal 2>&1 | last)"
 check "c-execbusy"        "OK"                 "$(timeout 30 /bin/test_execbusy 2>&1 | last)"
+check "c-execread"        "OK"                 "$(timeout 60 /bin/test_execread 2>&1 | last)"
+check "c-manytasks"       "OK"                 "$(timeout 60 /bin/test_manytasks 2>&1 | last)"
+check "c-tracedwait"      "OK"                 "$(timeout 60 /bin/test_tracedwait 2>&1 | last)"
 check "c-domainname"      "OK"                 "$(timeout 30 /bin/test_domainname 2>&1 | last)"
 check "c-modifyldt"       "OK"                 "$(timeout 30 /bin/test_modifyldt 2>&1 | last)"
 check "c-seg32"           "OK"                 "$(timeout 60 /bin/test_seg32 2>&1 | last)"
@@ -664,6 +684,17 @@ check "c-umountexp"       "OK"                 "$(timeout 30 /bin/test_umountexp
 check "c-fsuidfork"       "OK"                 "$(timeout 30 /bin/test_fsuidfork /tmp 2>&1 | last)"
 check "c-mremapfile-ext"   "OK"                 "$(timeout 30 /bin/test_mremapfile /mnt 2>&1 | last)"
 check "c-mremapfile-shm"   "OK"                 "$(timeout 30 /bin/test_mremapfile /dev/shm 2>&1 | last)"
+check "c-mremapmove-ext"   "OK"                 "$(timeout 60 /bin/test_mremapmove /mnt 2>&1 | last)"
+check "c-mremapmove-shm"   "OK"                 "$(timeout 60 /bin/test_mremapmove /dev/shm 2>&1 | last)"
+check "c-mremaprace"       "OK"                 "$(timeout 90 /bin/test_mremaprace /tmp 9 2>&1 | last)"
+check "c-mremaptables"    "OK"                 "$(timeout 60 /bin/test_mremaptables 5 2>&1 | last)"
+check "c-faultcrowd"      "OK"                 "$(timeout 60 /bin/test_faultcrowd /tmp 20 2>&1 | last)"
+check "c-filecow"         "OK"                 "$(timeout 60 /bin/test_filecow 2>&1 | last)"
+check "c-protrange"       "OK"                 "$(timeout 60 /bin/test_protrange 2>&1 | last)"
+check "c-pciconf"         "OK"                 "$(timeout 60 /bin/test_pciconf 2>&1 | last)"
+check "c-shmcrowd"        "OK"                 "$(timeout 60 /bin/test_shmcrowd 2>&1 | last | cut -d" " -f1)"
+check "c-replacemap"       "OK"                 "$(timeout 60 /bin/test_replacemap 2>&1 | last | cut -d" " -f1)"
+check "c-forkorder"        "OK"                 "$(timeout 60 /bin/test_forkorder 2>&1 | last)"
 check "c-inotifyumount"   "OK"                 "$(timeout 30 /bin/test_inotifyumount 2>&1 | last)"
 check "c-unmwatch"        "OK"                 "$(timeout 30 /bin/test_unmwatch 2>&1 | last)"
 check "c-membarreg"       "OK"                 "$(timeout 30 /bin/test_membarreg 2>&1 | last)"
@@ -676,6 +707,8 @@ check "c-stopresume"      "OK"                 "$(timeout 60 /bin/test_stopresum
 check "c-procexitrace"    "OK"                 "$(timeout 60 /bin/test_procexitrace 5 2>&1 | last)"
 check "c-memstatrace"     "OK"                 "$(timeout 60 /bin/test_memstatrace 5 2>&1 | last)"
 check "c-remountro"       "OK"                 "$(timeout 30 /bin/test_remountro 2>&1 | last)"
+check "c-remountclean"    "OK"                 "$(timeout 30 /bin/test_remountclean 2>&1 | last)"
+check "c-noparent"        "OK"                 "$(timeout 30 /bin/test_noparent 2>&1 | last)"
 check "c-blkuevent"       "OK"                 "$(timeout 30 /bin/test_blkuevent 2>&1 | last)"
 check "c-uevent"          "OK"                 "$(timeout 60 /bin/test_uevent 2>&1 | last)"
 check "c-splicedir"       "OK"                 "$(timeout 30 /bin/test_splicedir 2>&1 | last)"
@@ -687,6 +720,8 @@ check "c-ovlrel"          "OK"                 "$(timeout 30 /bin/test_ovlrel 2>
 check "c-ovlhold" "OK" "$(timeout 40 /bin/test_ovlhold 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-ovlstatleak"     "OK"                 "$(timeout 120 /bin/test_ovlstatleak 2>&1 | last)"
 check "c-ovlcopyattr"     "OK"                 "$(timeout 30 /bin/test_ovlcopyattr 2>&1 | last)"
+check "c-ovlwrite"        "OK"                 "$(timeout 60 /bin/test_ovlwrite 2>&1 | last)"
+check "c-ovllayers"       "OK"                 "$(timeout 60 /bin/test_ovllayers 2>&1 | last)"
 check "c-bindumount-ext"  "OK"                 "$(timeout 30 /bin/test_bindumount /mnt 2>&1 | last)"
 check "c-bindumount-tmp"  "OK"                 "$(timeout 30 /bin/test_bindumount /tmp 2>&1 | last)"
 check "c-mmapthreads-ext" "OK"                 "$(timeout 120 /bin/test_mmapthreads /mnt 10 2>&1 | last)"
@@ -729,6 +764,7 @@ check "c-klogname"      "OK"            "$(timeout 30 /bin/test_klogname 2>&1 | 
 check "c-sgio"         "OK"            "$(timeout 30 /bin/test_sgio 2>&1 | last)"
 # the claims tool by its English name, and its old name still answering
 check "ranix-agent-name" "ok"         "$(ranix-agent list >/dev/null 2>&1 && ranix-ajan list >/dev/null 2>&1 && echo ok)"
+check "c-kvmrunpage" "" "$(timeout 60 /bin/test_kvmrunpage 2>&1 | grep FAIL)"
 # KVM (arch/x86_64/kvm.c, vmx.c): a real-mode guest through /dev/kvm. It needs VMX
 # in the test VM's CPU (make test with -cpu host on a VT-x host); without it SKIP.
 kvm_out="$(timeout 30 /bin/test_kvm 2>&1)"
@@ -770,6 +806,9 @@ check "c-cpuinfoflags" "OK"            "$(timeout 20 /bin/test_cpuinfoflags 2>&1
 check "c-procbig" "OK"                 "$(timeout 30 /bin/test_procbig 2>&1 | last)"
 check "c-pivotmounts"     "OK"                 "$(timeout 30 /bin/test_pivotmounts 2>&1 | last)"
 check "c-forkrss"         "OK"                 "$(timeout 60 /bin/test_forkrss 2>&1 | last)"
+check "c-forkshare"       "OK"                 "$(timeout 120 /bin/test_forkshare 2>&1 | last)"
+check "c-forksnap"        "OK"                 "$(timeout 60 /bin/test_forksnap 2>&1 | last)"
+check "c-filerace"        "OK"                 "$(timeout 60 /bin/test_filerace 2>&1 | last)"
 check "c-profsample" "OK"              "$(timeout 60 /bin/test_profsample 2>&1 | last)"
 check "c-procfdpipe" "OK"              "$(timeout 20 /bin/test_procfdpipe 2>&1 | last)"
 check "c-kexec" "OK"                   "$(timeout 20 /bin/test_kexec 2>&1 | last)"
@@ -785,6 +824,8 @@ check "c-ipcmux"          "OK"                 "$(timeout 20 /bin/test_ipcmux 2>
 AF=$(timeout 30 /bin/test_arpfail 2>&1); echo "$AF" | grep -v "^OK$" | sed 's/^/  arpfail: /'
 check "c-arpfail"         "OK"                 "$(echo "$AF" | last)"
 check "c-arpcheck"        "OK"                 "$(timeout 60 /bin/test_arpcheck 2>&1 | last)"
+# a neighbour whose link address changed is found again (two NICs on one segment, else a skip)
+check "c-neighstale"      "OK"                 "$(timeout 90 /bin/test_neighstale 2>&1 | last)"
 check "c-neighqueue"      "OK"                 "$(timeout 60 /bin/test_neighqueue 2>&1 | last)"
 check "c-neighrace"       "OK"                 "$(timeout 60 /bin/test_neighrace 2>&1 | last)"
 check "c-netqueue"        "OK"                 "$(timeout 120 /bin/test_netqueue 2>&1 | last)"
@@ -840,10 +881,12 @@ check "c-fdinfo"      "OK"            "$(timeout 15 /bin/test_fdinfo 2>&1 | last
 check "c-usernschroot" "OK"           "$(timeout 15 /bin/test_usernschroot 2>&1 | last)"
 check "c-clonefs"     "OK"            "$(timeout 120 /bin/test_clonefs 2>&1 | last)"
 check "c-nspid"       "OK"            "$(timeout 10 /bin/test_nspid 2>&1 | last)"
+check "c-nsstat"      "OK"            "$(timeout 10 /bin/test_nsstat 2>&1 | last)"
 check "c-dirfd"       "OK"            "$(timeout 20 /bin/test_dirfd 2>&1 | grep -a -m1 "^FAIL \|^OK")"
 check "c-ofdlock"     "OK"            "$(timeout 8 /bin/test_ofdlock 2>&1 | last)"
 check "c-ps2aux"      "OK"            "$(timeout 10 /bin/test_ps2aux 2>&1 | last)"
 check "c-atflags"     "OK"            "$(timeout 8 /bin/test_atflags 2>/dev/null)"
+check "c-randomwrite" "OK"          "$(timeout 10 /bin/test_randomwrite 2>&1 | tail -1)"
 check "c-getrandom"   "OK"            "$(timeout 10 /bin/test_getrandom 2>/dev/null)"
 check "c-fifo"        "OK"            "$(timeout 10 /bin/test_fifo 2>/dev/null)"
 check "c-fcntllock"   "OK"            "$(timeout 10 /bin/test_fcntllock 2>/dev/null)"
@@ -904,6 +947,7 @@ check "c-ipcidseq"     "OK"  "$(timeout 60 /bin/test_ipcidseq 2>&1 | last)"
 check "c-fcntlmisc"   "OK"  "$(timeout 30 /bin/test_fcntlmisc 2>&1 | last)"
 check "c-validate"     "OK"  "$(timeout 20 /bin/test_validate 2>&1 | last)"
 check "c-corestatus"   "OK"  "$(timeout 20 /bin/test_corestatus 2>&1 | last)"
+check "c-clockahead"    "OK"  "$(timeout 30 /bin/test_clockahead 2>&1 | last)"
 check "c-corestorm"    "OK"  "$(timeout 30 /bin/test_corestorm 2>&1 | last)"
 check "c-cwdrename"    "OK"  "$(timeout 10 /bin/test_cwdrename 2>&1 | last)"
 check "c-inotifyev"    "OK"  "$(timeout 10 /bin/test_inotifyev 2>&1 | last)"
@@ -919,6 +963,8 @@ check "c-rdhup"        "OK"  "$(timeout 20 /bin/test_rdhup 2>&1 | last)"
 check "c-fioasync"     "OK"  "$(timeout 10 /bin/test_fioasync 2>&1 | last)"
 check "c-tcpcork"      "OK"  "$(timeout 20 /bin/test_tcpcork 2>&1 | last)"
 check "c-pollmany"     "OK"  "$(timeout 20 /bin/test_pollmany 2>&1 | last)"
+check "c-lostream"     "OK"  "$(timeout 60 /bin/test_lostream 2>&1 | last)"
+check "c-udpfirst"     "OK"  "$(timeout 30 /bin/test_udpfirst 2>&1 | last)"
 check "c-tcpheld"      "OK"  "$(timeout 30 /bin/test_tcpheld 2>&1 | last)"
 check "c-tcpmany"      "OK"  "$(timeout 60 /bin/test_tcpmany 2>&1 | last)"
 check "c-echoflow"     "OK"  "$(timeout 40 /bin/test_echoflow 2>&1 | last)"
@@ -931,9 +977,33 @@ check "c-epollthreads" "OK"  "$(timeout 90 /bin/test_epollthreads 2>&1 | last)"
 check "c-epollexact"   "OK"  "$(timeout 30 /bin/test_epollthreads 2000 exact 2>&1 | last)"
 check "c-pollprompt"   "OK"  "$(timeout 60 /bin/test_pollprompt 2>&1 | last)"
 check "c-signalfdq"    "OK"  "$(timeout 10 /bin/test_signalfdq 2>&1 | last)"
+check "c-farmap"       "OK"                 "$(timeout 60 /bin/test_farmap 2>&1 | last)"
+check "c-mapreuse"        "OK"                 "$(timeout 60 /bin/test_mapreuse 2>&1 | tail -1)"
+check "c-textshare"        "OK"                 "$(timeout 60 /bin/test_textshare 2>&1 | tail -1)"
+check "c-recvgone"       "OK"                 "$(timeout 60 /bin/test_recvgone 2>&1 | tail -1)"
+check "c-ovlsync"          "OK"                 "$(timeout 30 /bin/test_ovlsync 2>&1 | tail -1)"
+check "c-ovlopen"          "OK"                 "$(timeout 60 /bin/test_ovlopen 2>&1 | tail -1)"
+check "c-openat2"     "OK"             "$(timeout 60 /bin/test_openat2 2>&1 | tail -1)"
+check "c-pivotold"    "OK"             "$(timeout 30 /bin/test_pivotold 2>&1 | tail -1)"
+check "c-pivotrules"  "OK"             "$(timeout 30 /bin/test_pivotrules 2>&1 | tail -1)"
+check "c-ext4key"     "OK"             "$(timeout 30 /bin/test_ext4key 2>&1 | tail -1)"
+check "c-addrnotify"  "OK" "$(timeout 30 /bin/test_addrnotify 2>&1 | tail -1)"
+check "c-uringturns" "OK" "$(timeout 60 /bin/test_uringturns 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-bindaddr"    "OK" "$(timeout 30 /bin/test_bindaddr 2>&1 | tail -1)"
+check "c-ip4info"     "OK" "$(timeout 30 /bin/test_ip4info 2>&1 | tail -1)"
+check "c-protected"   "OK"             "$(timeout 30 /bin/test_protected 2>&1 | last)"
+check "c-srcaddr"      "OK"  "$(timeout 20 /bin/test_srcaddr 2>&1 | last)"
+check "c-ptgive"          "OK"                 "$(timeout 60 /bin/test_ptgive 2>&1 | last)"
+check "c-ptstress"        "OK"                 "$(timeout 60 /bin/test_ptstress /tmp 10 2>&1 | last)"
+check "c-procdevices" "OK" "$(timeout 30 /bin/test_procdevices 2>&1 | last)"
+check "c-heldplace" "OK" "$(timeout 60 /bin/test_heldplace 2>&1 | last | cut -d" " -f1)"
+check "c-heldways" "OK" "$(timeout 60 /bin/test_heldways 2>&1 | last | cut -d" " -f1)"
+check "c-blkzeroout" "OK" "$(timeout 30 /bin/test_blkzeroout 2>&1 | tail -1)"
+check "c-mapdisk" "OK" "$(timeout 60 /bin/test_mapdisk 2>&1 | last)"
 check "c-epollfair"    "OK"  "$(timeout 10 /bin/test_epollfair 2>&1 | last)"
 check "c-pipepollout"  "OK"  "$(timeout 10 /bin/test_pipepollout 2>&1 | last)"
 check "c-cloneflags"   "OK"  "$(timeout 10 /bin/test_cloneflags 2>&1 | last)"
+check "c-getppid"      "OK"  "$(timeout 60 /bin/test_getppid 2>&1 | last)"
 check "c-nscapdrop"    "OK"  "$(timeout 10 /bin/test_nscapdrop 2>&1 | last)"
 check "c-waitexitsig"  "OK"  "$(timeout 20 /bin/test_waitexitsig 2>&1 | last)"
 check "c-execexitsig"  "OK"  "$(timeout 20 /bin/test_execexitsig 2>&1 | last)"
@@ -976,6 +1046,8 @@ FS=$(timeout 60 /bin/test_finesleep 2>&1); echo "$FS" | grep -v "^OK$" | sed 's/
 check "c-finesleep"    "OK"  "$(echo "$FS" | last)"
 check "c-fifoopen"     "OK"  "$(timeout 60 /bin/test_fifoopen 2>&1 | last)"
 check "c-unixrebind"   "OK"  "$(timeout 20 /bin/test_unixrebind 2>&1 | last)"
+check "c-unixfullname" "OK" "$(timeout 20 /bin/test_unixfullname 2>&1 | last)"
+check "c-fromaddr"     "OK" "$(timeout 60 /bin/test_fromaddr 2>&1 | last)"
 check "c-msghdr"       "OK"  "$(timeout 20 /bin/test_msghdr 2>&1 | last)"
 check "c-ifaddr"       "OK"  "$(timeout 20 /bin/test_ifaddr 2>&1 | last)"
 check "c-opath"        "OK"  "$(timeout 20 /bin/test_opath 2>&1 | last)"
@@ -1014,6 +1086,7 @@ check "c-thp"        "OK"  "$(timeout 15 /bin/test_thp 2>/dev/null)"
 check "c-pagemove"   "OK"  "$(timeout 40 /bin/test_pagemove 2>&1 | last)"
 check "c-madvise"    "OK"  "$(timeout 15 /bin/test_madvise 2>/dev/null | last)"
 check "c-hugetlbfs"  "OK"  "$(timeout 20 /bin/test_hugetlbfs 2>/dev/null | last)"
+case "$(timeout 60 /bin/test_hugetlbread 2>&1 | last)" in OK|SKIP*) check "c-hugetlbread" "OK" "OK" ;; *) check "c-hugetlbread" "OK" "FAIL" ;; esac
 check "c-hugepunch"  "OK"  "$(timeout 20 /bin/test_hugepunch 2>&1 | last)"
 check "c-pty"        "OK"  "$(timeout 8 /bin/test_pty 2>/dev/null)"
 check "c-jobctl"     "OK"  "$(timeout 25 /bin/test_jobctl 2>/dev/null | last)"
@@ -1038,10 +1111,12 @@ rm -rf /mnt/sl
 # statfs reports the real on-disk geometry (block size, total/free counts);
 # proves iops->statfs reads the live superblock instead of nominal counts.
 check "ext4-statfs"  "OK"           "$(timeout 10 /bin/test_ext4fs 2>/dev/null)"
+check "ext4-resize"  "OK"           "$(timeout 10 /bin/test_ext4resize 2>/dev/null)"
 # create/write/fsync/rename/unlink/mkdir on the metadata_csum ext4 at /mnt
 check "c-ext4rw"     "OK"           "$(timeout 120 /bin/test_ext4rw /mnt 2>&1 | last)"
 check "c-ext4sysblk"  "OK"           "$(timeout 120 /bin/test_ext4sysblk 2>&1 | last)"
 check "c-fsgeometry"  "OK"           "$(timeout 180 /bin/test_fsgeometry 2>&1 | last)"
+check "c-ext2longlink" "OK"         "$(timeout 120 /bin/test_ext2longlink 2>&1 | last)"
 check "c-iso9660" "OK" "$(timeout 30 /bin/test_iso9660 2>&1 | last)"
 check "c-extdepth"   "OK"           "$(timeout 300 /bin/test_extdepth /mnt 2>&1 | last)"
 # sequential reads coalesce into multi-block device transfers via readahead:
@@ -1110,6 +1185,7 @@ check "c-ip6many"         "OK"                 "$(timeout 60 /bin/test_ip6many 2
 check "usb-second-hc" "keyboard"    "$(grep '^usb hc1port' /proc/hwdiag | grep -o 'hid=keyboard' | head -1 | cut -d= -f2)"
 # the same port as a terminal: canonical editing, echo, ^C to its session, break
 check "c-serialtty"  "OK"           "$(timeout 40 /bin/test_serialtty 2>&1 | last)"
+check "c-serialirq"  "OK"           "$(timeout 20 /bin/test_serialirq 2>/dev/null | last)"
 fi
 # NVMe: namespace 1 enumerates and its sectors read/write over the NVM
 # READ/WRITE command path (x86_64 test target, qemu -device nvme).
@@ -1124,6 +1200,8 @@ check "nvme-write"   "RANIXNVMEWRITE" "$(dd if=/dev/nvme0n1 bs=512 skip=13000 co
 mkdir -p /mnt2 2>/dev/null
 mount -t ext2 /dev/nvme0n1 /mnt2 2>/dev/null
 check "ext2-multi-mnt2"   "ranix-nvme-ext2-ok" "$(cat /mnt2/marker.txt 2>/dev/null)"
+check "c-rmdirrace-ext2" "OK"          "$(timeout 40 /bin/test_rmdirrace /mnt2 2>&1 | last)"
+check "c-longname"        "OK"                 "$(timeout 60 /bin/test_longname /tmp /dev/shm /mnt2 2>&1 | tail -1)"
 check "ext2-multi-mnt"    "ranix-gpt-ok"       "$(cat /mnt/hello.txt 2>/dev/null)"
 # write into /mnt2 and confirm /mnt's marker file is untouched (separate caches)
 echo -n ranix-mnt2-w > /mnt2/w2.txt 2>/dev/null
@@ -1150,6 +1228,8 @@ check "c-preadrace-ext2" "OK"                 "$(timeout 60 /bin/test_preadrace 
 check "c-sharedwb" "OK"                       "$(timeout 60 /bin/test_sharedwb /mnt2 2>&1 | last)"
 check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt 2>&1 | last)"
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | last)"
+# what several tasks append at once is all there: in memory, on ext4 of 1 KB and 4 KB blocks, on FAT
+check "c-append"          "OK"                 "$(timeout 120 /bin/test_append /tmp /mnt /mnt2 fat overlay 2>&1 | last)"
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | last)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | last)"
 check "c-fsynccost"       "OK"                 "$(timeout 60 /bin/test_fsynccost /mnt 2>&1 | last)"
@@ -1336,9 +1416,14 @@ check "c-umountwalk" "OK" "$(timeout 40 /bin/test_umountwalk 2>&1 | grep -E '^(F
 check "c-umountns"         "OK"                 "$(timeout 20 /bin/test_umountns 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-mntbusy"          "OK"                 "$(timeout 30 /bin/test_mntbusy 2>&1 | last)"
 check "c-bindroot"          "OK"                 "$(timeout 30 /bin/test_bindroot 2>&1 | last)"
+check "c-bindway"           "bindway OK"         "$(timeout 60 /bin/test_bindway 2>&1 | last)"
+check "c-bindmoved"         "bindmoved OK"       "$(timeout 60 /bin/test_bindmoved 2>&1 | last)"
+check "c-dirident"          "dirident OK"        "$(timeout 60 /bin/test_dirident 2>&1 | last)"
+check "c-upstay"            "upstay OK"          "$(timeout 60 /bin/test_upstay 2>&1 | last)"
 # devtmpfs is one filesystem in every mount of it: what one shows stays when another goes, what goes through one is gone from both
 check "c-devtwice"          "OK"                 "$(timeout 30 /bin/test_devtwice 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-ovlself"          "OK"                 "$(timeout 30 /bin/test_ovlself 2>&1 | last)"
+check "c-pivotowner"      "OK"                 "$(timeout 20 /bin/test_pivotowner 2>&1 | last)"
 check "c-taskwalk"         "OK"                 "$(timeout 60 /bin/test_taskwalk 2>&1 | last)"
 check "c-stopcont"         "OK"                 "$(timeout 60 /bin/test_stopcont 2>&1 | last)"
 check "c-kcmprace"         "OK"                 "$(timeout 60 /bin/test_kcmprace 2>&1 | last)"
@@ -1357,12 +1442,15 @@ check "c-nsioctl"          "OK"                 "$(timeout 10 /bin/test_nsioctl 
 check "c-idmap"            "OK"                 "$(timeout 30 /bin/test_idmap 2>&1 | last)"
 # a mount made inside a recursive bind covers the copy only (systemd service sandbox)
 check "c-bindctx"          "OK"                 "$(timeout 20 /bin/test_bindctx 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-bindalone"       "OK"                 "$(timeout 30 /bin/test_bindalone 2>&1 | last)"
 # a name below a directory descriptor inside a bind of "/" finds that bind's mounts (systemd's sandbox; polkit)
 check "c-binddirfd"        "OK"                 "$(timeout 20 /bin/test_binddirfd 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # generic netlink controller (nlctrl, ENOENT for absent families) and IFA_FLAGS on every address
 check "c-genl"             "OK"                 "$(timeout 10 /bin/test_genl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # nl80211: Wi-Fi radios and interfaces as NetworkManager/wpa_supplicant find them (none: "no radio")
 check "c-nl80211"          "OK"                 "$(timeout 10 /bin/test_nl80211 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# joining a Wi-Fi network, open and WPA2 keys, among broken frames (two virtual radios, else "no radio")
+check "c-wifijoin"         "OK"                 "$(timeout 100 /bin/test_wifijoin 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # kernel.overflowuid/overflowgid (bubblewrap) and kernel.cap_last_cap (systemd)
 check "c-sysctlids"        "OK"                 "$(timeout 10 /bin/test_sysctlids 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # several processes blocked in accept() on one listener: every connection is taken (userdbd workers)
@@ -1378,6 +1466,7 @@ check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 
 check "c-wximage-dynamic"  "OK"                 "$(timeout 30 /bin/test_wximagedyn dynamic 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-landlock"         "OK"                 "$(timeout 120 /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"
 check "c-landlock-user"    "OK"                 "$(timeout 120 su test -s /bin/sh -c /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"
+check "c-landlockmany"     "OK"                 "$(timeout 100 /bin/test_landlockmany 2>&1 | last)"
 check "c-keyring"          "OK"                 "$(timeout 30 /bin/test_keyring 2>&1 | last)"
 check "c-ext2bigdir"        "OK"                 "$(timeout 120 /bin/test_ext2bigdir /mnt2 2>&1 | last)"
 check "c-tmpbigdir"         "OK"                 "$(timeout 120 /bin/test_ext2bigdir /tmp 2>&1 | last)"
@@ -1401,6 +1490,7 @@ check "c-tmpfile"          "OK"                 "$(timeout 30 /bin/test_tmpfile 
 check "c-tmpfile-dev"      "OK"                 "$(timeout 30 /bin/test_tmpfile /dev 2>&1 | last)"
 check "c-appendpos"        "OK"                 "$(timeout 30 /bin/test_appendpos 2>&1 | last)"
 check "c-pipefd"           "OK"                 "$(timeout 60 /bin/test_pipefd 2>&1 | last)"
+check "c-pidfdsame"        "pidfdsame OK"       "$(timeout 60 /bin/test_pidfdsame 2>&1 | last)"
 check "c-pidfdinfo"        "OK"                 "$(timeout 30 /bin/test_pidfdinfo 2>&1 | last)"
 check "c-sigwaitrace"      "OK"                 "$(timeout 300 /bin/test_sigwaitrace 2>&1 | last)"
 check "c-pidfdopen"        "OK"                 "$(timeout 30 /bin/test_pidfdopen 2>&1 | last)"
@@ -1416,6 +1506,7 @@ check "c-smaps"            "OK"                 "$(timeout 30 /bin/test_smaps 2>
 check "c-vmamerge"         "OK"                 "$(timeout 30 /bin/test_vmamerge 2>&1 | last)"
 check "c-maxmapcount"      "OK"                 "$(timeout 30 /bin/test_maxmapcount 2>&1 | last)"
 check "c-growsdown"        "OK"                 "$(timeout 30 /bin/test_growsdown 2>&1 | last)"
+check "c-touchrun"         "OK"                 "$(timeout 30 /bin/test_touchrun 2>&1 | last)"
 check "c-nropenfork"       "OK"                 "$(timeout 30 /bin/test_nropenfork 2>&1 | last)"
 check "c-pipepkt"          "OK"                 "$(timeout 30 /bin/test_pipepkt 2>&1 | last)"
 check "c-pipeuser"         "OK"                 "$(timeout 30 /bin/test_pipeuser 2>&1 | last)"
@@ -1476,6 +1567,8 @@ check "c-statmount"         "OK"                 "$(timeout 60 /bin/test_statmou
 check "c-lsmcalls"          "OK"                 "$(timeout 60 /bin/test_lsmcalls 2>&1 | last)"
 check "c-modcalls"          "OK"                 "$(timeout 60 /bin/test_modcalls 2>&1 | last)"
 check "c-sysmodule"         "OK"                 "$(timeout 30 /bin/test_sysmodule 2>&1 | last)"
+# with modules in the image this ends with kernel.modules_disabled set
+check "c-modload"           "OK"                 "$(timeout 120 /bin/test_modload 2>&1 | last)"
 check "c-getdentsold"       "OK"                 "$(timeout 30 /bin/test_getdentsold 2>&1 | last)"
 check "c-sigbus"           "OK"                 "$(timeout 30 /bin/test_sigbus /mnt2 2>&1 | last)"
 check "c-futexkey"         "OK"                 "$(timeout 30 /bin/test_futexkey 2>&1 | last)"
@@ -1559,6 +1652,7 @@ _g=$(grep -E "^OK|FAIL" /tmp/c-ext2hard.out | head -4 | tr "\n" " " | sed "s/ $/
 check "c-ext2hard-4k"     "OK"                 "$_g"
 [ "$_g" = OK ] || fail_dump c-ext2hard-4k /tmp/c-ext2hard.out
 rm -f /tmp/c-ext2hard.out
+check "c-mapcoherent" "OK"            "$(mkdir -p /root/mapc; timeout 120 /bin/test_mapcoherent /root/mapc /tmp 2>&1 | tail -1)"
 check "c-mmaplazy"        "OK"                 "$(timeout 60 /bin/test_mmaplazy /mnt2 2>&1 | last)"
 check "c-mmaplazycopy"    "OK"                 "$(timeout 60 /bin/test_mmaplazycopy /tmp 2>&1 | last)"
 # umount while a file, a directory or a mapped page is in use: EBUSY, and the
@@ -1663,10 +1757,10 @@ check "c-ifindex"     "OK"  "$(echo "$IX" | last)"
 MX=$(timeout 60 /bin/test_munmapmix 2>&1); echo "$MX" | grep -v "^OK$" | sed 's/^/  munmapmix: /'
 check "c-munmapmix"   "OK"  "$(echo "$MX" | last)"
 txp() { sed -n "s/^ *$1://p" /proc/net/dev | awk '{print $10}'; }
-A0=$(txp eth0); A1=$(txp eth1); PI=$(ping -c 3 -W 1 -I eth1 10.0.2.2 2>&1); B0=$(txp eth0); B1=$(txp eth1)
+A0=$(txp eth0); A1=$(txp eth1); PI=$(timeout 20 ping -c 3 -W 1 -I eth1 10.0.2.2 2>&1); B0=$(txp eth0); B1=$(txp eth1)
 check "ping-I-eth1"   "yes" "$([ $((B1-A1)) -ge 3 ] && [ $((B0-A0)) -eq 0 ] && echo yes || echo "eth0 +$((B0-A0)) eth1 +$((B1-A1))")"
 [ $((B1-A1)) -ge 3 ] || echo "$PI" | sed 's/^/  ping-I: /'
-check "ping-I-reply"  "0"   "$(ping -c 2 -W 2 -I eth1 10.0.3.2 >/dev/null 2>&1; echo $?)"
+check "ping-I-reply"  "0"   "$(timeout 20 ping -c 2 -W 2 -I eth1 10.0.3.2 >/dev/null 2>&1; echo $?)"
 SN=$(timeout 120 /bin/test_samenet 2>&1); echo "$SN" | grep -v "^OK$" | sed 's/^/  samenet: /'
 check "c-samenet"     "OK"  "$(echo "$SN" | last)"
 check "ip-route-samenet" "2" "$(ip route | grep -c '^10.0.2.0/24 dev')"
@@ -1682,6 +1776,8 @@ check "c-procsweep"  "OK"  "$(timeout 15 /bin/test_procsweep 2>/dev/null | last)
 check "c-fssweep"    "OK"  "$(timeout 10 /bin/test_fssweep 2>/dev/null | last)"
 check "c-fdsweep"    "OK"  "$(timeout 10 /bin/test_fdsweep 2>/dev/null | last)"
 check "c-closerange" "OK"  "$(timeout 10 /bin/test_closerange 2>/dev/null | last)"
+check "c-yieldturn"  "OK"  "$(timeout 30 /bin/test_yieldturn 2>&1 | last)"
+check "c-dup2step"   "OK"  "$(timeout 30 /bin/test_dup2step 2>&1 | last)"
 check "c-pathsweep"  "OK"  "$(timeout 12 /bin/test_pathsweep 2>/dev/null | last)"
 check "c-spairsweep" "OK"  "$(timeout 10 /bin/test_spairsweep 2>/dev/null | last)"
 check "c-bigdir"     "OK"  "$(timeout 15 /bin/test_bigdir 2>/dev/null | last)"
@@ -1779,6 +1875,14 @@ check "cgroup-memcache" "OK" "$(timeout 60 /bin/test_memcgcache /mnt 2>&1 | last
 check "cgroup-freeze" "freeze-ok" "$(timeout 60 /bin/test_freeze 2>/dev/null)"
 check "cgroup-cpu"   "cpuw-ok" "$(timeout 15 /bin/test_cpuweight 2>/dev/null)"
 check "mount-ns"     "mountns-ok" "$(timeout 10 /bin/test_mountns 2>/dev/null)"
+check "c-excsig" "OK" "$(timeout 60 /bin/test_excsig 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | sed 's/ .*//' | tr '\n' ' ' | sed 's/ *$//')"
+check "c-lockcrowd" "OK" "$(timeout 120 /bin/test_lockcrowd 2>&1 | last)"
+check "c-sysret" "OK" "$(timeout 90 /bin/test_sysret 2>&1 | last)"
+# with a disk named it writes over the whole of it; not here
+check "c-usbfault" "OK" "$(timeout 20 /bin/test_usbfault 2>&1 | last)"
+check "c-stepsig" "OK" "$(timeout 60 /bin/test_stepsig 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | sed 's/ .*//' | tr '\n' ' ' | sed 's/ *$//')"
+check "c-cs32" "OK" "$(timeout 60 /bin/test_cs32 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | sed 's/ .*//' | tr '\n' ' ' | sed 's/ *$//')"
+check "c-vdsoraw" "OK" "$(timeout 60 /bin/test_vdsoraw 2>&1 | cut -c1-2)"
 check "pid-ns"       "pidns-ok" "$(timeout 10 /bin/test_pidns 2>/dev/null)"
 check "pid-ns-proc"  "OK"       "$(timeout 10 /bin/test_pidnsproc 2>/dev/null)"
 check "user-ns"      "userns-ok" "$(timeout 10 /bin/test_userns 2>/dev/null)"
@@ -1836,6 +1940,7 @@ check "c-epollet"     "OK" "$(timeout 40 /bin/test_epollet 2>&1 | last)"
 check "c-scmfds"      "OK" "$(timeout 15 /bin/test_scmfds 2>&1 | last)"
 check "c-avx"         "OK" "$(timeout 30 /bin/test_avx 2>&1 | tail -1 | cut -c1-2)"
 check "c-dsp"         "OK" "$(timeout 15 /bin/test_dsp 2>&1 | last)"
+case "$(timeout 60 /bin/test_dspwriters 2>&1 | last)" in OK|SKIP*) check "c-dspwriters" "OK" "OK" ;; *) check "c-dspwriters" "OK" "FAIL" ;; esac
 check "c-dspptr"      "OK" "$(timeout 20 /bin/test_dspptr 2>&1 | last)"
 # /dev/snd: the controls, the streams and their clocks, as alsa-lib and the sound servers use them
 check "c-sndctl"      "OK" "$(timeout 15 /bin/test_sndctl 2>&1 | last)"
@@ -1879,10 +1984,12 @@ check "c-firewall"     "OK"      "$(timeout 40 /bin/test_firewall 2>/dev/null | 
 check "c-tcpspoof"     "OK"      "$(timeout 30 /bin/test_tcpspoof 2>/dev/null | last)"
 check "c-connport"     "OK"      "$(timeout 60 /bin/test_connport 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "setns-perm"   "OK"        "$(timeout 10 /bin/test_setns_perm 2>/dev/null | last)"
+check "setns-own"    "OK test_setnsown" "$(timeout 10 /bin/test_setnsown 2>/dev/null | last)"
 check "unshare-perm" "OK"        "$(timeout 10 /bin/test_unshare_perm 2>/dev/null | last)"
 check "net-ns"      "netns-ok" "$(timeout 10 /bin/test_netns 2>/dev/null)"
 check "c-netnslo"    "OK"        "$(timeout 15 /bin/test_netnslo 2>&1 | last)"
 check "c-netnsend"   "OK"        "$(timeout 60 /bin/test_netnsend 6 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-neighgone"       "OK"                 "$(timeout 60 /bin/test_neighgone 2>&1 | last)"
 check "c-socketns"   "OK"        "$(timeout 60 /bin/test_socketns 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "netns-unix"  "OK"        "$(timeout 15 /bin/test_netns_unix 2>/dev/null | last)"
 check "cgroup-ns"   "cgroupns-ok" "$(timeout 10 /bin/test_cgroupns 2>/dev/null)"
@@ -2041,6 +2148,7 @@ check "shadow-no-read" "1" \
 check "c-login"          "OK"  "$(timeout 20 /bin/test_login 2>/dev/null)"
 
 # ── 45b. ptrace_may_access + no_new_privs (run as uid-1000 'test') ──
+check "c-tracerights" "OK" "$(timeout 30 /bin/test_tracerights 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-ptraceperm" "OK" "$(timeout 12 su test -c /bin/test_ptraceperm 2>/dev/null)"
 check "c-nnp"        "OK" "$(timeout 10 su test -c /bin/test_nnp 2>/dev/null)"
 
@@ -2061,13 +2169,19 @@ check "smp-cow-race" "OK" \
     "$(timeout 90 /bin/test_cowrace 2>/dev/null | tail -1)"
 check "smp-fd-close-race" "OK" \
     "$(timeout 60 /bin/test_fdcloserace 2>/dev/null | tail -1)"
+check "c-tcporder" "OK tcporder" "$(timeout 60 /bin/test_tcporder 2>&1 | last)"
+check "c-tcprack" "OK tcprack" "$(timeout 60 /bin/test_tcprack 2>&1 | last)"
+check "c-tcprace" "OK tcprace" "$(timeout 60 /bin/test_tcprace 2>&1 | last)"
+check "c-fdlook" "OK fdlook" "$(timeout 60 /bin/test_fdlook 2>&1 | last)"
 check "c-tlbshoot" "OK" \
     "$(timeout 60 /bin/test_tlbshoot 2>/dev/null | tail -1)"
 check "c-truncrun" "OK" "$(timeout 60 /bin/test_truncrun 2>&1 | last)"
 check "c-ptereplace" "OK" "$(timeout 60 /bin/test_ptereplace 2>&1 | last)"
 check "c-tlbquiet" "OK" "$(timeout 60 /bin/test_tlbquiet 2>&1 | last)"
+check "c-exectrunc"   "OK"            "$(timeout 30 /bin/test_exectrunc 2>&1 | last)"
 check "c-tlbspaces" "OK" "$(timeout 120 /bin/test_tlbspaces 2>&1 | last)"
 check "c-protnone" "OK" "$(timeout 60 /bin/test_protnone 2>&1 | last)"
+check "c-mprotkeep" "OK" "$(timeout 30 /bin/test_mprotkeep 2>&1 | last)"
 
 # ── interactive shell over a pts (line discipline + job control) ──────────────
 check "c-ptyshell" "OK" "$(timeout 20 /bin/test_ptyshell 2>/dev/null | last)"

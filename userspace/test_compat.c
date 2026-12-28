@@ -71,8 +71,10 @@ int main(void)
 	int o2 = syscall(SYS_openat2, AT_FDCWD, p, &how, sizeof how);
 	WANT(o2 >= 0);
 	close(o2);
-	how.resolve = 2;
-	WANT(syscall(SYS_openat2, AT_FDCWD, p, &how, sizeof how) == -1 && errno == ENOSYS);
+	how.resolve = 2;   /* RESOLVE_NO_MAGICLINKS: there is none on the way */
+	o2 = syscall(SYS_openat2, AT_FDCWD, p, &how, sizeof how);
+	WANT(o2 >= 0);
+	close(o2);
 	WANT(syscall(SYS_fchmodat2, AT_FDCWD, p, 0600, 0) == 0 && stat(p, &st) == 0 && (st.st_mode & 0777) == 0600);
 
 	WANT(syscall(SYS_pkey_alloc, 0, 0) == -1 && errno == ENOSPC);

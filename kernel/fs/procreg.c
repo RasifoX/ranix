@@ -119,13 +119,18 @@ static int reg_fill(void *arg, char *buf, size_t sz)
 	return r;
 }
 
+static int reg_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	(void)in; (void)flags;
+	textsnap_t *sn = kmalloc(sizeof *sn);
+	if (!sn) return -ENOMEM;
+	textsnap_init(sn);
+	f->priv = sn;
+	return 0;
+}
+
 static ssize_t reg_read(vfs_file_t *f, void *buf, size_t len)
 {
-	if (!f->priv) {
-		f->priv = kmalloc(sizeof(textsnap_t));
-		if (!f->priv) return -ENOMEM;
-		memset(f->priv, 0, sizeof(textsnap_t));
-	}
 	return textsnap_read(f->priv, f, buf, len, reg_fill, f->inode->priv, PROCREG_MAX_ORDER);
 }
 
@@ -149,7 +154,7 @@ static ssize_t reg_write(vfs_file_t *f, const void *buf, size_t len)
 
 static int reg_close(vfs_file_t *f)
 {
-	if (f->priv) textsnap_drop(f->priv);
+	textsnap_drop(f->priv);
 	kfree(f->priv);
 	f->priv = NULL;
 	return 0;
@@ -162,7 +167,7 @@ static int reg_stat(vfs_inode_t *in, vfs_stat_t *out)
 }
 
 static vfs_iops_t reg_file_iops = { .stat = reg_stat };
-static vfs_fops_t reg_file_fops = { .read = reg_read, .write = reg_write, .close = reg_close };
+static vfs_fops_t reg_file_fops = { .open = reg_open, .read = reg_read, .write = reg_write, .close = reg_close };
 
 /* ---- directories ---- */
 

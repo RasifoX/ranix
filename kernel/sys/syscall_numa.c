@@ -40,9 +40,9 @@ static vm_space_t *numa_target_vm(pid_t pid, long *err)
 	if (!pid) return vm_get(task_current()->vm);
 	process_t *t = proc_get_user(pid);
 	if (!t) { *err = -ESRCH; return NULL; }
-	vm_space_t *vm = NULL;
-	if (!ptrace_may_access(t)) *err = -EPERM;
-	else if (!(vm = proc_get_vm((pid_t)t->pid))) *err = -ESRCH;
+	int e = 0;
+	vm_space_t *vm = task_access_vm(t, &e);
+	if (!vm) *err = e;
 	proc_put(t);
 	return vm;
 }
@@ -58,7 +58,7 @@ static int numa_page_status(vm_space_t *vs, uint64_t va)
 	uint64_t cf = spin_lock_irq(&vs->fault_lock);
 	if (arch_vm_get_paddr(vs->root, va)) r = 0;
 	else {
-		uint64_t *pte = arch_pte_find(vs, va);
+		const uint64_t *pte = arch_pte_find(vs, va);
 		if (pte && swp_pte_is(*pte)) r = -ENOENT;
 		for (vma_t *v = vs->vmas; v && r == -EFAULT; v = v->next)
 			if (va >= v->vaddr && va < v->vaddr + v->size && v->file && !(v->flags & VMA_ANON))

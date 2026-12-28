@@ -20,6 +20,7 @@
 
 #define SLEEP_S2IDLE 1
 #define SLEEP_DEEP   3
+#define SLEEP_KEXEC  4   /* parked for good: another kernel takes the CPUs */
 
 /* ---- pure (kernel/lib/sleep_math.c, checked by tests/host_sleep.c) ---- */
 

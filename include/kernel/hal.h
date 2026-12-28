@@ -81,7 +81,7 @@ typedef struct cpu_context {
 	/* watchdog (C-only) — wd_ticks frozen ⇒ this CPU is wedged with IRQs off */
 	volatile uint64_t   wd_ticks;       /* bumped every local timer tick */
 	volatile const char *wd_where;      /* breadcrumb: last kernel region entered */
-	volatile uint64_t   busy_ticks, idle_ticks;  /* for /proc/stat */
+	volatile uint64_t   user_ticks, sys_ticks, idle_ticks;  /* for /proc/stat */
 	volatile int        tick_slow;      /* idle a while: the local timer runs slower */
 	uint32_t            idle_run;       /* idle ticks in a row */
 	int                 rq_n;           /* tasks on rq: counted, not walked, under sched_lock */

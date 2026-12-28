@@ -8,37 +8,38 @@
  * Wi-Fi core's radios and interfaces (kernel/net/wifi.c). Every radio is
  * described the same way from its wiphy_t: nothing here knows a driver.
  *
- * Commands answered so far (docs/WIFI.md, steps 1 and 2):
+ * Commands answered here (joining, keys, peers and frames: nl80211_mlme.c):
  *   GET_PROTOCOL_FEATURES   none: a radio's description is one message
  *   GET_WIPHY               one radio (IFINDEX, WDEV or WIPHY) or a dump
  *   GET_INTERFACE           one interface or a dump
- *   SET_INTERFACE           station only (the one type the core runs)
+ *   SET_INTERFACE           station or access point, what the radio offers
+ *   SET_WIPHY               the channel, of an interface that is on none yet
+ *   SET_WIPHY_NETNS         the radio to another network namespace
  *   SET/GET_POWER_SAVE      kept per interface
  *   GET_REG                 the world domain ("00"): Ranix keeps no country
- *   REGISTER_FRAME          accepted; the frames come with the station step
  *   TRIGGER_SCAN, ABORT_SCAN a scan by the core; TRIGGER_SCAN, NEW_SCAN_RESULTS
  *                           and SCAN_ABORTED go to the "scan" group
  *   GET_SCAN                the radio's BSS table, one message per network
- *   START_AP, STOP_AP       beaconing from the template hostapd (or iw) gives
+ *   START_AP, SET_BEACON, STOP_AP
+ *                           beaconing from the template hostapd (or iw) gives
  * Every other command is EOPNOTSUPP, as Linux answers one a driver lacks.
  * Attribute numbers: include/uapi/nl80211.h.
  * ───────────────────────────────────────────────────────────────────────── */
 
-#include <kernel/net/wifi.h>
-#include <kernel/net/net.h>
-#include <kernel/net/socket.h>
-#include <kernel/net/genetlink.h>
+#include "nl80211_core.h"
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
-#include <uapi/nl80211.h>
+#include <kernel/proc.h>
+#include <kernel/vfs.h>
+#include <kernel/capabilities.h>
 
 static int nl80211_handle(genl_req_t *r);
 
 #define DO    GENL_CMD_CAP_DO
 #define DUMP  GENL_CMD_CAP_DUMP
-#define ADMIN GENL_ADMIN_PERM
+#define ADMIN GENL_UNS_ADMIN_PERM   /* CAP_NET_ADMIN over the socket's network namespace */
 static const genl_op_t nl80211_ops[] = {
     { NL80211_CMD_GET_WIPHY,             DO | DUMP },
     { NL80211_CMD_GET_INTERFACE,         DO | DUMP },
@@ -47,7 +48,27 @@ static const genl_op_t nl80211_ops[] = {
     { NL80211_CMD_SET_POWER_SAVE,        DO | ADMIN },
     { NL80211_CMD_GET_POWER_SAVE,        DO },
     { NL80211_CMD_GET_REG,               DO | DUMP },
+    { NL80211_CMD_SET_WIPHY,             DO | ADMIN },
+    { NL80211_CMD_SET_WIPHY_NETNS,       DO | ADMIN },
     { NL80211_CMD_REGISTER_FRAME,        DO | ADMIN },
+    { NL80211_CMD_UNEXPECTED_FRAME,      DO | ADMIN },
+    { NL80211_CMD_REGISTER_BEACONS,      DO | ADMIN },
+    { NL80211_CMD_FRAME,                 DO | ADMIN },
+    { NL80211_CMD_PROBE_CLIENT,          DO | ADMIN },
+    { NL80211_CMD_AUTHENTICATE,          DO | ADMIN },
+    { NL80211_CMD_ASSOCIATE,             DO | ADMIN },
+    { NL80211_CMD_DEAUTHENTICATE,        DO | ADMIN },
+    { NL80211_CMD_DISASSOCIATE,          DO | ADMIN },
+    { NL80211_CMD_GET_KEY,               DO | ADMIN },
+    { NL80211_CMD_SET_KEY,               DO | ADMIN },
+    { NL80211_CMD_NEW_KEY,               DO | ADMIN },
+    { NL80211_CMD_DEL_KEY,               DO | ADMIN },
+    { NL80211_CMD_GET_STATION,           DO | DUMP },
+    { NL80211_CMD_SET_STATION,           DO | ADMIN },
+    { NL80211_CMD_NEW_STATION,           DO | ADMIN },
+    { NL80211_CMD_DEL_STATION,           DO | ADMIN },
+    { NL80211_CMD_SET_BSS,               DO | ADMIN },
+    { NL80211_CMD_SET_BEACON,            DO | ADMIN },
     { NL80211_CMD_TRIGGER_SCAN,          DO | ADMIN },
     { NL80211_CMD_ABORT_SCAN,            DO | ADMIN },
     { NL80211_CMD_GET_SCAN,              DUMP },
@@ -56,20 +77,22 @@ static const genl_op_t nl80211_ops[] = {
 };
 /* Linux's groups, in its order */
 static const char *const nl80211_groups[] = { "config", "scan", "regulatory", "mlme", "vendor", "nan" };
-static genl_family_t nl80211_family = {
+genl_family_t nl80211_family = {
     .name = "nl80211", .version = 1, .maxattr = 330,
     .ops = nl80211_ops, .nops = sizeof nl80211_ops / sizeof nl80211_ops[0],
     .mcgrps = nl80211_groups, .nmcgrps = 6, .handle = nl80211_handle,
+    .gone = nl80211_port_gone,
 };
 
 /* What a radio of the core offers, the same for every driver: the commands
- * of the station model docs/WIFI.md plans (authentication and association by
- * the supplicant, keys, scans) and the ciphers the core will run in software. */
+ * of the station model (authentication and association by the supplicant, keys,
+ * scans), an access point's, and the ciphers. No CONNECT: the core has no
+ * supplicant of its own. */
 static const uint8_t wiphy_cmds[] = {
     NL80211_CMD_SET_INTERFACE, NL80211_CMD_NEW_KEY, NL80211_CMD_AUTHENTICATE,
     NL80211_CMD_ASSOCIATE, NL80211_CMD_DEAUTHENTICATE, NL80211_CMD_DISASSOCIATE,
-    NL80211_CMD_TRIGGER_SCAN, NL80211_CMD_FRAME, NL80211_CMD_CONNECT, NL80211_CMD_DISCONNECT,
-    NL80211_CMD_START_AP,
+    NL80211_CMD_TRIGGER_SCAN, NL80211_CMD_FRAME, NL80211_CMD_SET_WIPHY, NL80211_CMD_SET_WIPHY_NETNS,
+    NL80211_CMD_START_AP, NL80211_CMD_PROBE_CLIENT,
 };
 static const uint32_t wiphy_ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
 /* the legacy rates of each band, in 100 kb/s (802.11-2020 15.4 and 17.3): the
@@ -84,7 +107,7 @@ static const uint16_t rates_5g[] = { 60, 90, 120, 180, 240, 360, 480, 540 };
 
 /* the radio and interface a request names by IFINDEX, WDEV or WIPHY, in the
  * asker's namespace; -ENODEV if it names one that is not there, -EINVAL if none */
-static int nl80211_target(const genl_req_t *r, wiphy_t **pw, wifi_if_t **pwif)
+int nl80211_target(const genl_req_t *r, wiphy_t **pw, wifi_if_t **pwif)
 {
     uint32_t v32;
     uint64_t v64;
@@ -172,7 +195,8 @@ static int put_wiphy(genl_req_t *r, const wiphy_t *w)
     genl_nest(&m, NL80211_ATTR_SUPPORTED_COMMANDS);
     for (unsigned i = 0; i < sizeof wiphy_cmds; i++) genl_put_u32(&m, (uint16_t)(i + 1), wiphy_cmds[i]);
     genl_nest_end(&m);
-    genl_put_u32(&m, NL80211_ATTR_FEATURE_FLAGS, 0);
+    /* hostapd gets its frames' outcome (FRAME_TX_STATUS), so it needs no monitor interface */
+    genl_put_u32(&m, NL80211_ATTR_FEATURE_FLAGS, NL80211_FEATURE_SK_TX_STATUS | NL80211_FEATURE_SCAN_FLUSH);
     int err = genl_reply(r, &m);
     genl_msg_free(&m);
     return err;
@@ -207,6 +231,15 @@ static int put_interface(genl_req_t *r, wifi_if_t *wif)
     genl_put(&m, NL80211_ATTR_MAC, d->mac, 6);
     genl_put_u32(&m, NL80211_ATTR_GENERATION, wif->phy->generation);
     genl_put_u8(&m, NL80211_ATTR_4ADDR, 0);
+    if (wif->ap_on || wif->conf.assoc) {
+        uint16_t freq = wif->ap_on ? wif->ap.freq : wif->conf.freq;
+        uint8_t sl = wif->ap_on ? wif->ap.ssid_len : wif->conf.ssid_len;
+        genl_put_u32(&m, NL80211_ATTR_WIPHY_FREQ, freq);
+        genl_put_u32(&m, NL80211_ATTR_CHANNEL_WIDTH, NL80211_CHAN_WIDTH_20_NOHT);
+        genl_put_u32(&m, NL80211_ATTR_WIPHY_CHANNEL_TYPE, NL80211_CHAN_NO_HT);
+        genl_put_u32(&m, NL80211_ATTR_CENTER_FREQ1, freq);
+        if (sl <= WIFI_SSID_MAX) genl_put(&m, NL80211_ATTR_SSID, wif->ap_on ? wif->ap.ssid : wif->conf.ssid, sl);
+    }
     int err = genl_reply(r, &m);
     genl_msg_free(&m);
     return err;
@@ -236,7 +269,17 @@ static int set_interface(genl_req_t *r)
     return wifi_set_iftype(wif, type);
 }
 
-/* ── power save, regulatory, frames ───────────────────────────────────── */
+/* The channel of an access point to be; the rest of SET_WIPHY (RTS threshold,
+ * queue parameters) is not there, and hostapd goes on without */
+static int set_wiphy(genl_req_t *r, wifi_if_t *wif)
+{
+    uint32_t freq, width;
+    if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_WIPHY_FREQ, &freq) != 0) return -EOPNOTSUPP;
+    if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_CHANNEL_WIDTH, &width) == 0 && width > NL80211_CHAN_WIDTH_20) return -EINVAL;
+    return freq > 0xffff ? -EINVAL : wifi_set_freq(wif, (uint16_t)freq);
+}
+
+/* ── power save, regulatory ───────────────────────────────────── */
 
 static int power_save(genl_req_t *r)
 {
@@ -293,16 +336,6 @@ static int get_reg(genl_req_t *r)
     int err = genl_reply(r, &m);
     genl_msg_free(&m);
     return err;
-}
-
-/* A request for management frames of a type to come to the asking socket.
- * Accepted for any Wi-Fi interface; nothing is delivered before the station
- * step, which keeps the registrations per socket. */
-static int register_frame(genl_req_t *r)
-{
-    wiphy_t *w;
-    if (!genl_attr(r->attrs, r->alen, NL80211_ATTR_FRAME_MATCH, NULL)) return -EINVAL;
-    return nl80211_target(r, &w, NULL);
 }
 
 /* ── scanning ─────────────────────────────────────────────────────────── */
@@ -397,6 +430,10 @@ static int put_bss(genl_req_t *r, wifi_if_t *wif, const wifi_bss_t *b, uint32_t 
     genl_put_u32(&m, NL80211_BSS_SEEN_MS_AGO, (uint32_t)((now - b->seen_ns) / 1000000));
     genl_put_u64(&m, NL80211_BSS_LAST_SEEN_BOOTTIME, b->seen_ns);
     genl_put_u32(&m, NL80211_BSS_CHAN_WIDTH, 0);   /* 20 MHz */
+    /* the network this radio is in: a supplicant compares it with its own state */
+    if (wif->mlme >= WIFI_AUTHED && mac_eq(b->bssid, wif->conf.bssid) && b->freq == wif->conf.freq)
+        genl_put_u32(&m, NL80211_BSS_STATUS, wif->mlme == WIFI_JOINED ? NL80211_BSS_STATUS_ASSOCIATED
+                                                                     : NL80211_BSS_STATUS_AUTHENTICATED);
     genl_nest_end(&m);
     int err = genl_reply(r, &m);
     genl_msg_free(&m);
@@ -432,9 +469,13 @@ static int start_ap(genl_req_t *r)
     const uint8_t *head = genl_attr(r->attrs, r->alen, NL80211_ATTR_BEACON_HEAD, &hl);
     const uint8_t *tail = genl_attr(r->attrs, r->alen, NL80211_ATTR_BEACON_TAIL, &tl);
     const uint8_t *ssid = genl_attr(r->attrs, r->alen, NL80211_ATTR_SSID, &sl);
-    uint32_t interval = 0, freq = w->freq;
+    uint32_t interval = 0, freq = w->freq, dtim = 0;
+    int set = r->cmd == NL80211_CMD_SET_BEACON;
     if (!head) return -EINVAL;
-    if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_BEACON_INTERVAL, &interval) != 0) return -EINVAL;
+    if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_BEACON_INTERVAL, &interval) != 0 && !set) return -EINVAL;
+    if (set) { interval = wif->ap.interval; freq = wif->ap.freq; }
+    genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_DTIM_PERIOD, &dtim);
+    if (dtim > 255) return -EINVAL;
     genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_WIPHY_FREQ, &freq);
     if ((uint32_t)hl + tl > WIFI_BEACON_MAX || sl > WIFI_SSID_MAX || !interval || interval > 0xffff) return -EINVAL;
     wifi_ap_conf_t *c = kmalloc(sizeof(*c));   /* a kilobyte: not on the stack */
@@ -444,10 +485,38 @@ static int start_ap(genl_req_t *r)
     c->len = (uint16_t)(hl + tl);
     c->interval = (uint16_t)interval;
     c->freq = (uint16_t)freq;
+    c->dtim = (uint8_t)dtim;
+    c->head_len = dtim || (set && wif->ap.dtim) ? hl : 0;   /* the TIM goes between the two */
+    c->privacy = (uint8_t)nl80211_flag(r, NL80211_ATTR_PRIVACY);
     c->ssid_len = (uint8_t)sl;
     if (ssid) memcpy(c->ssid, ssid, sl);
-    err = wifi_ap_start(wif, c);
+    err = set ? wifi_ap_update(wif, c) : wifi_ap_start(wif, c);
     kfree(c);
+    return err;
+}
+
+/* the radio with its interface to the namespace of a process (PID) or a file (NETNS_FD) */
+static int set_wiphy_netns(genl_req_t *r, wifi_if_t *wif)
+{
+    uint32_t v;
+    net_namespace_t *ns = NULL;
+    if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_PID, &v) == 0) {
+        ns = proc_get_ns((pid_t)v, PROC_NS_NET);
+    } else if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_NETNS_FD, &v) == 0) {
+        vfs_file_t *f = fget(task_current()->fds, (int)v);
+        net_namespace_t *n = f ? nsfile_to_net(f) : NULL;
+        if (n) ns = net_ns_get(n);
+        if (f) fput(f);
+    } else {
+        return -EINVAL;
+    }
+    if (!ns) return -EINVAL;   /* as Linux for either */
+    int err = net_capable(ns, CAP_NET_ADMIN) ? 0 : -EPERM;
+    if (!err && ns != wif->dev->net_ns) {
+        wifi_radio(wif, 0);
+        if (net_move(wif->dev, ns, NULL)) err = net_move(wif->dev, ns, "wlan%d");   /* its name is taken there */
+    }
+    net_ns_put(ns);
     return err;
 }
 
@@ -462,7 +531,7 @@ static int protocol_features(genl_req_t *r)
     return err;
 }
 
-static int nl80211_handle(genl_req_t *r)
+static int one_cmd(genl_req_t *r, wifi_if_t *wif)
 {
     switch (r->cmd) {
     case NL80211_CMD_GET_WIPHY:             return get_wiphy(r);
@@ -472,14 +541,36 @@ static int nl80211_handle(genl_req_t *r)
     case NL80211_CMD_SET_POWER_SAVE:
     case NL80211_CMD_GET_POWER_SAVE:        return power_save(r);
     case NL80211_CMD_GET_REG:               return get_reg(r);
-    case NL80211_CMD_REGISTER_FRAME:        return register_frame(r);
+    case NL80211_CMD_SET_WIPHY:             return set_wiphy(r, wif);
+    case NL80211_CMD_SET_WIPHY_NETNS:       return set_wiphy_netns(r, wif);
     case NL80211_CMD_TRIGGER_SCAN:
     case NL80211_CMD_ABORT_SCAN:            return trigger_scan(r);
     case NL80211_CMD_GET_SCAN:              return get_scan(r);
     case NL80211_CMD_START_AP:
+    case NL80211_CMD_SET_BEACON:
     case NL80211_CMD_STOP_AP:               return start_ap(r);
     }
-    return -EOPNOTSUPP;
+    return nl80211_mlme_handle(r, wif);
+}
+
+/* What names one radio runs with that radio's mutex; the rest are the dumps of
+ * all radios and what has no radio at all */
+static int nl80211_handle(genl_req_t *r)
+{
+    wiphy_t *w;
+    wifi_if_t *wif;
+    int err = nl80211_target(r, &w, &wif);
+    if (err) {
+        int any = r->cmd == NL80211_CMD_GET_REG || r->cmd == NL80211_CMD_GET_PROTOCOL_FEATURES ||
+                  ((r->cmd == NL80211_CMD_GET_WIPHY || r->cmd == NL80211_CMD_GET_INTERFACE) && r->dump && err == -EINVAL);
+        return any ? one_cmd(r, NULL) : err;
+    }
+    if (mutex_lock_killable(&w->mtx)) return -EINTR;
+    wifi_settle(wif);
+    /* it may have gone to another namespace while we waited */
+    err = wif->dev->net_ns == r->s->net_ns ? one_cmd(r, wif) : -ENODEV;
+    mutex_unlock(&w->mtx);
+    return err;
 }
 
 void nl80211_init(void)

@@ -7,10 +7,12 @@
 # other 32-bit kernels, the shift wraps, and kill(pid, 38) arrived as SIGABRT
 # on the modem. Flags a bare shift on any line that mentions a signal set
 # (sig, pending, mask, SIG*). Prints the lines; exit 1 if any.
+export LC_ALL=C   # [A-Z] has no I in a Turkish locale
 cd "$(dirname "$0")/.." || exit 2
 one='\b1(U|L|UL|LU)? *<<'
 hits=$(grep -rnE "$one *\(?[A-Za-z_]*(sig|SIG)[A-Za-z_]*|(sig_pending|sig_mask|sig_from_valid|sigset|blocked)[^;]*$one" \
-	kernel arch include drivers 2>/dev/null | grep -v 'SIG_BIT(sig)' | grep -v 'sigbit-ok')
+	kernel arch include drivers 2>/dev/null | grep -v 'SIG_BIT(sig)' | grep -v 'sigbit-ok' |
+	grep -v '^drivers/net/iwx/if_iwxreg.h:')   # OpenBSD's register names, no signals
 # The same wrap through the bit builtins: __builtin_ctzl and its kin take an
 # unsigned long, so on a 32-bit kernel a 64-bit set lost its upper half
 # (sigtimedwait returned 33 for a queued 37). Portable code uses the ll forms;

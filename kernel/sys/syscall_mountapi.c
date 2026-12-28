@@ -178,14 +178,14 @@ static block_device_t *fsctx_disk(const fs_ctx_t *c, int *err)
 {
 	*err = -EINVAL;
 	if (!c->has_source) return NULL;
+	block_device_t *bd = NULL;
+	*err = -ENOENT;
+	if (c->source[0] == '/' && (bd = block_device_at(c->source, err))) return bd;
 	const char *name = c->source;
 	for (const char *p = c->source; *p; p++)
 		if (*p == '/') name = p + 1;
-	block_device_t *bd = block_device_find(name);
-	if (bd && !bd->kernel_only) return bd;
-	vfs_stat_t st;
-	*err = c->source[0] != '/' || vfs_stat(c->source, &st) ? -ENOENT : S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
-	return NULL;
+	bd = block_device_find(name);
+	return bd && !bd->kernel_only ? bd : NULL;
 }
 
 /* CMD_CREATE: the filesystem made, detached, held by the context */
@@ -228,8 +228,10 @@ static int fsctx_reconfigure(fs_ctx_t *c)
 	if (c->phase != CTX_RECONF) return -EBUSY;
 	int r = mount_api_allowed();
 	if (!r && c->optlen) r = vfs_mount_remount_opts(c->m, c->opts);
-	if (!r && c->ro > 0) r = vfs_mount_set_flags(c->m, MS_RDONLY, 0);
-	else if (!r && c->ro < 0) r = vfs_mount_set_flags(c->m, 0, MS_RDONLY);
+	if (!r && c->ro > 0) {
+		r = vfs_mount_set_flags(c->m, MS_RDONLY, 0);
+		if (!r) vfs_mount_rest(c->m);
+	} else if (!r && c->ro < 0) r = c->m->ro_lock == MNT_RO_FS ? -EROFS : vfs_mount_set_flags(c->m, 0, MS_RDONLY);
 	if (r) c->phase = CTX_FAILED;
 	else fsctx_clean(c);
 	return r;
@@ -371,18 +373,12 @@ static long sys_fsmount(int fsfd, unsigned int flags, unsigned int attr_flags)
 static long mountapi_fd_path(int fd, char *out)
 {
 	if (fd == AT_FDCWD) return resolve_cwd(out);
-	process_t *p = task_current();
-	vfs_dentry_t *top;
-	long r = dirfd_base(p, fd, out, &top);
-	if (!r) {
-		vfs_walk_anchor(p, out);
-		return vfs_walk_from(p, top);
-	}
-	if (r != -ENOTDIR) return r;
-	vfs_file_t *f = fget_raw(p->fds, fd);
+	vfs_file_t *f = fget_raw(task_current()->fds, fd);
 	if (!f) return -EBADF;
-	r = f->path[0] == '/' ? 0 : -EINVAL;
-	if (!r) memcpy(out, f->path, strlen(f->path) + 1);
+	long r = f->path[0] == '/' ? 0 : -EINVAL;
+	out[0] = '\0';
+	if (S_ISDIR(f->inode->mode)) r = vfs_path_from(out, f, NULL);
+	else if (!r) memcpy(out, f->path, strlen(f->path) + 1);
 	fput(f);
 	return r;
 }
@@ -429,18 +425,14 @@ static vfs_mount_t *mountapi_mount(int dfd, const char *upath, int empty_ok, int
 	return m;
 }
 
-/* The mount point move_mount names, in kdst by its real path, as mount(2)
- * records it. A link is not followed without MOVE_MOUNT_T_SYMLINKS: it is no
- * place for a directory. */
+/* The mount point move_mount names, in kdst. A link is not followed without
+ * MOVE_MOUNT_T_SYMLINKS: it is no place for a directory. */
 static long move_mount_target(int dfd, const char *upath, unsigned int flags, char *kdst)
 {
 	long r = mountapi_path(dfd, upath, flags & MOVE_MOUNT_T_EMPTY_PATH, kdst);
 	if (r) return r;
 	vfs_stat_t st;
-	if (!(flags & MOVE_MOUNT_T_SYMLINKS) && vfs_lstat(kdst, &st) == 0 && S_ISLNK(st.mode)) return -ENOTDIR;
-	PATHBUF(real);
-	if (real && vfs_real_path(kdst, real) == 0) memcpy(kdst, real, strlen(real) + 1);
-	return 0;
+	return !(flags & MOVE_MOUNT_T_SYMLINKS) && vfs_lstat(kdst, &st) == 0 && S_ISLNK(st.mode) ? -ENOTDIR : 0;
 }
 
 static long sys_move_mount(int from_dfd, const char *from_path, int to_dfd, const char *to_path, unsigned int flags)
@@ -479,7 +471,7 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 		if (!(flags & OPEN_TREE_CLONE)) { r = vfs_mount_fd(fm, cloexec); vfs_mount_put(fm); return r; }
 		int ar = mount_api_allowed();
 		if (!ar && fm->unbindable) ar = -EINVAL;
-		vfs_mount_t *m = ar ? NULL : vfs_mount_clone_detached_of(fm, &ar);
+		vfs_mount_t *m = ar ? NULL : vfs_mount_clone_detached_of(fm, (flags & AT_RECURSIVE_) != 0, &ar);
 		vfs_mount_put(fm);
 		if (!m) return ar;
 		vfs_mount_hold(m);
@@ -496,7 +488,7 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 	int ar = mount_api_allowed();
 	if (ar) return ar;
 	if (vfs_mount_unbindable_at(kp)) return -EINVAL;
-	vfs_mount_t *m = vfs_mount_clone_detached(kp, vfs_path_mnt_flags(kp));
+	vfs_mount_t *m = vfs_mount_clone_detached(kp, vfs_path_mnt_flags(kp), (flags & AT_RECURSIVE_) != 0);
 	if (!m) return -ENOENT;
 	vfs_mount_hold(m);   /* across the fd's making: none would free it meanwhile */
 	r = vfs_mount_fd(m, cloexec);

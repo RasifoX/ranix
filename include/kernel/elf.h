@@ -17,6 +17,7 @@
 #define EM_AARCH64   183
 #define PT_LOAD      1
 #define PT_INTERP    3
+#define PT_NOTE      4
 
 typedef struct {
 	uint8_t  magic[4];

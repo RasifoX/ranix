@@ -307,10 +307,22 @@ irq_stubs_msi:
 .global irq_stub_syscall
 irq_stub_syscall:
 	swapgs                      /* the gate's callers are user mode */
+	/* set_thread_area and get_thread_area are the 32-bit ABI's alone (i386 numbers
+	 * 243 and 244): marked by the error code. Every other call is by its 64-bit number. */
+	cmpl $243, %eax
+	je 1f
+	cmpl $244, %eax
+	je 2f
 	pushq $0
-	pushq $0x80
+3:	pushq $0x80
 	save_context
 	jmp .syscall_frame
+1:	movl $205, %eax
+	pushq $1
+	jmp 3b
+2:	movl $211, %eax
+	pushq $1
+	jmp 3b
 
 /* syscall instruction entry: RAX=nr, RCX=user_rip, R11=user_rflags, RSP=user_rsp */
 .section .text
@@ -387,7 +399,43 @@ syscall_entry:
 	/* schedule above may have switched to a kernel task's frame: swapping for it
 	 * too would run it on the GS base a process set with arch_prctl */
 	testq $3, 8(%rsp)
+	jz .syscall_iret
+	/* SYSRET goes to rcx with the flags of r11 and with fixed selectors (Intel
+	 * SDM vol. 2B, AMD APM vol. 3), several times faster than IRETQ. It serves
+	 * when the frame says just that, which is what an undisturbed call leaves;
+	 * a signal, a tracer, exec or int $0x80 gives another frame, and IRETQ
+	 * takes every frame. */
+	cmpq %rcx, (%rsp)
+	jne to_user
+	cmpq %r11, 16(%rsp)
+	jne to_user
+	cmpq $GDT_USER_CS, 8(%rsp)
+	jne to_user
+	cmpq $GDT_USER_DS, 32(%rsp)
+	jne to_user
+	/* it drops RF and VM, and with TF the trap comes at another place */
+	testl $0x30100, %r11d
 	jnz to_user
+	/* Intel's faults in ring 0, on the program's stack, when rcx is not
+	 * canonical: only the lower half as 4-level paging has it goes this way */
+	movq %rcx, %r11
+	shrq $47, %r11
+	jnz .syscall_far
+	/* an interrupt from ring 3 leaves ss null, and AMD's SYSRET keeps the hidden
+	 * part of what ss was: a stack segment that 32-bit code cannot use */
+	movl %ss, %r11d
+	cmpl $GDT_KDATA, %r11d
+	je 1f
+	movl $GDT_KDATA, %r11d
+	movl %r11d, %ss
+1:	movq 16(%rsp), %r11
+	movq 24(%rsp), %rsp
+	swapgs
+	sysretq
+.syscall_far:
+	movq 16(%rsp), %r11
+	jmp to_user
+.syscall_iret:
 	iretq
 
 /* SYSCALL in 32-bit code, where AMD CPUs have it (on Intel's it is #UD):

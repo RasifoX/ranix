@@ -55,6 +55,26 @@ static int getfamily(int fd, const char *name, unsigned *id)
 	return -1003;
 }
 
+/* A family asked for by an id of n bytes at the message's end: an attribute too
+ * short for its type is ERANGE. The socket saw other messages before. */
+static void short_id(int fd, unsigned n)
+{
+	struct { struct nlmsghdr h; struct genlmsghdr g; struct nlattr a; char d[4]; } req;
+	memset(&req, 0, sizeof req);
+	req.a.nla_type = CTRL_ATTR_FAMILY_ID;
+	req.a.nla_len = (unsigned short)(NLA_HDRLEN + n);
+	req.d[0] = GENL_ID_CTRL;
+	req.h.nlmsg_len = (unsigned)(NLMSG_LENGTH(GENL_HDRLEN) + NLA_ALIGN(req.a.nla_len));
+	req.h.nlmsg_type = GENL_ID_CTRL;
+	req.h.nlmsg_flags = NLM_F_REQUEST;
+	req.g.cmd = CTRL_CMD_GETFAMILY;
+	req.g.version = 1;
+	int r = 0;
+	if (send(fd, &req, req.h.nlmsg_len, 0) < 0 || recv(fd, buf, sizeof buf, 0) < (ssize_t)NLMSG_HDRLEN) r = -1000;
+	else if (((struct nlmsghdr *)buf)->nlmsg_type == NLMSG_ERROR) r = ((struct nlmsgerr *)NLMSG_DATA((struct nlmsghdr *)buf))->error;
+	if (r != -ERANGE) { printf("FAIL family id of %u bytes: %d, want %d\n", n, r, -ERANGE); fails++; }
+}
+
 static void addr_flags(void)
 {
 	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -119,6 +139,8 @@ int main(void)
 		if (r || id != GENL_ID_CTRL) { printf("FAIL nlctrl: %d id %u\n", r, id); fails++; }
 		r = getfamily(fd, "rnx_nofamily", &id);
 		if (r != -ENOENT) { printf("FAIL missing family: %d, want %d\n", r, -ENOENT); fails++; }
+		short_id(fd, 0);
+		short_id(fd, 1);
 		close(fd);
 	}
 	addr_flags();

@@ -147,7 +147,7 @@ static int usbnet_attach(usb_dev_t *d, const un_desc_t *u, uint8_t cfgval)
 		n->nd.priv = n;
 		n->nd.rx_lock = (spinlock_t)SPINLOCK_INIT;
 		n->nd.net_ns = &init_net_ns;
-		n->nd.keep_dns = 1;            /* a roboRIO or a phone is not the way to the internet */
+		n->nd.keep_dns = 1;            /* a roboRIO is not the way to the internet; a phone may be */
 		n->lock = (spinlock_t)SPINLOCK_INIT;
 	}
 	memcpy(n->nd.mac, mac, 6);

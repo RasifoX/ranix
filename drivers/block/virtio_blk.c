@@ -13,6 +13,7 @@
 #include <kernel/lib/fwcheck.h>
 #include <kernel/lib/rootspec.h>
 #include <asm/mmu.h>
+#include <drivers/block/virtio_blk.h>
 
 /*
  * virtio-blk legacy (spec 0.9.5) over PCI.
@@ -88,6 +89,7 @@ typedef struct {
  * own, so requests to different disks run side by side. */
 typedef struct {
 	uint16_t iobase;
+	uint16_t where;          /* its PCI function: bus << 8 | dev << 3 | fn */
 	uint16_t qsz;            /* the device's queue size */
 
 	vring_desc_t  *desc;
@@ -98,6 +100,7 @@ typedef struct {
 	uint8_t *data;           /* bounce buffer, VBLK_MAX_SECT sectors */
 
 	uint16_t last_used_idx;
+	int      o_ring, o_data; /* the blocks ring and data are */
 	int      failed;         /* a request was never answered: no more are sent */
 	block_device_t dev;
 } vblk_priv_t;
@@ -282,12 +285,15 @@ static int vblk_probe(const pci_fn_t *f)
 	}
 	memset(p, 0, sizeof(*p));
 	p->iobase   = iobase;
+	p->where    = (uint16_t)(f->bus << 8 | f->dev << 3 | f->fn);
 	p->qsz      = qsz;
 	p->desc     = (vring_desc_t *)ring;
 	p->avail    = (vring_avail_t *)(ring + (uint32_t)qsz * sizeof(vring_desc_t));
 	p->used     = (vring_used_t *)(ring + used_off);
 	p->req_page = req;
 	p->data     = data;
+	p->o_ring   = o_ring;
+	p->o_data   = o_data;
 	/* Polled driver: an unacknowledged interrupt would hold a shared PCI line
 	 * asserted and storm whichever device enabled it. */
 	p->avail->flags = VRING_AVAIL_F_NO_INTERRUPT;
@@ -310,6 +316,27 @@ static int vblk_probe(const pci_fn_t *f)
 	return 0;
 }
 #endif
+
+int virtio_blk_pci_where(const block_device_t *dev)
+{
+	return dev->read == vblk_read ? ((const vblk_priv_t *)dev->priv)->where : -1;
+}
+
+/* The disk is reset and reaches no memory after this. Its rings stay allocated
+ * when it does not say so. */
+void virtio_blk_pci_release(block_device_t *dev)
+{
+	vblk_priv_t *p = dev->priv;
+	vio_outb(p->iobase, VIRTIO_STATUS, 0);
+	if (vio_inb(p->iobase, VIRTIO_STATUS) != 0) return;
+#if defined(__x86_64__)
+	vblk_free(p->desc, p->o_ring);
+	vblk_free(p->req_page, 0);
+	vblk_free(p->data, p->o_data);
+#endif
+	p->desc = NULL;
+	p->req_page = p->data = NULL;
+}
 
 void virtio_blk_init(void)
 {

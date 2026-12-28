@@ -201,9 +201,15 @@ void nv_probe_init(void)
 		g->boot42 = mmio_read32(g->regs + NV_PMC_BOOT_42 / 4);
 	g->state = NV_ST_UP;
 
-	/* An MSI vector, so the path exists for the driver that will follow. The GPU
-	 * is not asked to raise anything, so the count should stay 0. */
-	g->msi_vec = pci_msi_attach(g->bus, g->dev, g->fn, nv_irq, "nvidia");
+	/* An MSI vector, so the path exists for the driver that will follow (the
+	 * module nvidia.ko brings its own). The GPU is not asked to raise anything,
+	 * so the count should stay 0. */
+#ifndef CONFIG_NVIDIA_RM
+	int own = 1;
+#else
+	int own = !g->chip.open_modules;
+#endif
+	if (own) g->msi_vec = pci_msi_attach(g->bus, g->dev, g->fn, nv_irq, "nvidia");
 
 	kprintf(KERN_INFO "nvidia: %02x:%02x.%u [10de:%04x] class %02x%02x rev %02x: %s (%s, BOOT_0 0x%08x, chip 0x%x rev %c%x)\n",
 	        g->bus, g->dev, g->fn, g->device, g->pci_class, g->pci_sub, g->pci_rev,

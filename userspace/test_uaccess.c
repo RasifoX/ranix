@@ -402,7 +402,7 @@ int main(void)
 	in_child("sigret-b", t_sigret_b, SIGSEGV);
 	in_child("sigret-rip", t_sigret_rip, SIGSEGV);
 	in_child("sigret-fx", t_sigret_fx, 0);
-	in_child("entry-flags", t_entry_flags, 0);
+	in_child("entry-flags", t_entry_flags, SIGTRAP);   /* TF steps the program itself, and an ignored trap ends it */
 #endif
 	in_child("user-gs", t_user_gs, 0);
 	in_child("handler-rip", t_handler_rip, SIGSEGV);

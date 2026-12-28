@@ -77,6 +77,9 @@ typedef struct fat_fs {
 	uint32_t  free_clus;
 	uint32_t  next_free;
 	int       info_dirty;
+	/* the volume's dirty bit in the boot sector: set before the first write, taken
+	 * away at the unmount unless it was there when the volume was found */
+	int       vol_marked, vol_was_dirty;
 	/* one cached sector of the first FAT */
 	uint32_t  fc_idx;
 	int       fc_ok;
@@ -110,6 +113,7 @@ typedef struct fat_priv {
 	 * file read in small pieces walks its chain once, not from the start on every
 	 * read (a 4 MB log took minutes). Cleared when the chain shrinks. */
 	uint64_t  hint;
+	vfs_turn_t turn;           /* of what moves its end, on every vfs_inode too */
 } fat_priv_t;
 
 typedef fat_priv_t fat_node_t;
@@ -150,9 +154,11 @@ static int fat_rd_sec(fat_fs_t *fs, uint64_t lba, uint8_t *buf)
 	return block_read(fs->bdev, lba, buf, 1);   /* range check, the device lock, the counters */
 }
 
+static void fat_mark(fat_fs_t *fs, int dirty);
 static int fat_put_secs(fat_fs_t *fs, uint64_t lba, const uint8_t *buf, uint32_t n)
 {
 	if (fs->ro) return -EROFS;
+	if (!fs->vol_marked) { fs->vol_marked = 1; fat_mark(fs, 1); }
 	int r = block_write(fs->bdev, lba, buf, n);
 	return r == 0 ? 0 : r < 0 ? r : -EIO;
 }
@@ -520,6 +526,7 @@ static vfs_inode_t *fat_vnode(fat_node_t *n)
 	vi->priv_static = 1;          /* the node is shared: fat_release lets go of it, not kfree */
 	vi->iops     = &fat_iops;
 	vi->fops     = n->is_dir ? NULL : &fat_file_fops;
+	vi->turn     = n->is_dir ? NULL : &n->turn;
 	uint64_t f = spin_lock_irq(&n->fs->vn_lock);
 	vn->next = n->vnodes; n->vnodes = vn;
 	spin_unlock_irq(&n->fs->vn_lock, f);
@@ -1193,11 +1200,11 @@ static ssize_t fat_write_locked(fat_node_t *n, uint64_t pos, const void *buf, si
 	if (pos >= 0xFFFFFFFFu) return -EFBIG;
 	if (pos + len > 0xFFFFFFFFu) len = (size_t)(0xFFFFFFFFu - pos);
 	uint64_t end = fat_cover(n, pos + len);
-	if (end <= pos) return -ENOSPC;
+	if (end <= pos) { fat_commit(n->fs); return -ENOSPC; }
 	if (end < pos + len) len = (size_t)(end - pos);
 	if (pos > n->size) {                                /* the gap reads as zeros */
 		ssize_t z = fat_data_wr(n, n->size, NULL, (size_t)(pos - n->size));
-		if (z < 0) return z;
+		if (z < 0) { fat_commit(n->fs); return z; }
 	}
 	ssize_t w = fat_data_wr(n, pos, buf, len);
 	if (w > 0) {
@@ -1703,8 +1710,7 @@ static int fat_statfs(vfs_inode_t *vi, vfs_statfs_t *out)
 	if (fs->free_clus == 0xFFFFFFFFu) {         /* unknown: count it, once */
 		uint32_t cnt = 0;
 		for (uint32_t c = 2; c < fs->max_clus; c++) if (fat_next(fs, c) == 0) cnt++;
-		fs->free_clus = cnt;
-		fs->info_dirty = 1;
+		fs->free_clus = cnt;   /* on the disk with the next change: asking writes nothing */
 	}
 	out->bsize  = fs->sec_per_clus * 512;
 	out->blocks = fs->total_clus;
@@ -1797,6 +1803,16 @@ static vfs_fops_t fat_file_fops = { .read = fat_read, .write = fat_write, .open 
                                     .bmap = fat_bmap, .extents = fat_extents };
 
 /* ── mount ───────────────────────────────────────────────── */
+static uint32_t fat_state_at(const fat_fs_t *fs) { return fs->type == 32 ? 65 : 37; }
+
+static void fat_mark(fat_fs_t *fs, int dirty)
+{
+	uint8_t s[512];
+	if (fs->ro || fat_rd_sec(fs, 0, s) != 0) return;
+	s[fat_state_at(fs)] = (uint8_t)((s[fat_state_at(fs)] & ~1) | (dirty ? 1 : 0));
+	if (block_write(fs->bdev, 0, s, 1)) kprintf(KERN_WARN "fat: %s: its dirty bit cannot be written\n", fs->bdev->name);
+}
+
 /* FAT32's FSInfo: the free count and hint, when its signatures are right and the
  * numbers possible; else unknown */
 static void fat_load_info(fat_fs_t *fs, uint32_t sec)
@@ -1816,6 +1832,7 @@ static void fat_kill_sb(void *priv)
 	fat_fs_t *fs = priv;
 	mutex_lock(&fs->lock);
 	fat_commit(fs);
+	if (fs->vol_marked && !fs->vol_was_dirty) fat_mark(fs, 0);
 	mutex_unlock(&fs->lock);
 }
 
@@ -1885,6 +1902,11 @@ int fat_mount(vfs_mount_t *mnt, void *data)
 	fs->free_clus = 0xFFFFFFFFu;                    /* FAT12/16 keep no count: statfs makes one */
 	fs->next_free = 2;
 	if (fs->type == 32) fat_load_info(fs, rd16(bpb + 48));
+	fs->vol_was_dirty = bpb[fat_state_at(fs)] & 1;
+	if (fs->vol_was_dirty) {
+		fs->free_clus = 0xFFFFFFFFu;            /* counted before whatever cut the last use short */
+		kprintf(KERN_WARN "fat: %s: not cleanly unmounted, run fsck.fat\n", bdev->name);
+	}
 
 	uint32_t root_first = (fs->type == 32) ? fs->root_clus : 0;
 	if (fs->type == 32 && root_first < 2) { kfree(fs); return -1; }

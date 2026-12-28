@@ -77,6 +77,10 @@ fsck_clean() {   # image what
 	if ! e2fsck -fn "$1" > "$O/fsck.out" 2>&1; then
 		echo "FAIL: $2: e2fsck -fn:"; sed 's/^/  /' "$O/fsck.out"; fails=$((fails + 1)); return 1
 	fi
+	# e2fsck -n names these and still exits 0
+	if grep -q 'count wrong' "$O/fsck.out"; then
+		echo "FAIL: $2: free counts:"; sed 's/^/  /' "$O/fsck.out"; fails=$((fails + 1)); return 1
+	fi
 }
 variant() {   # name mode mkfs-command...
 	only "$1" || return 0
@@ -260,6 +264,142 @@ jbad_tag() {   # name version mkfs-args
 	echo "  e2fsck -fy on a copy: the same 19 blocks replayed, the damaged one skipped"
 }
 
+# a block that cannot be written to its place: the log is its only copy, so the log
+# stays, and the disk is not written past it
+jbad_home() {   # name version mkfs-args
+	only "$1" || return 0
+	name=$1 ver=$2; shift 2
+	jtx_make "$name" "$ver" 1 "$@" || { echo "[$name] skipped"; return 0; }
+	echo "[$name]"
+	img="$O/$name.img"
+	EXT4RW_BADAT=$(((B + 3) * BS)) drv "$img" badlog || true
+	dumpe2fs -h "$img" 2>/dev/null | grep -q needs_recovery || { echo "FAIL: $name: the log was given up, block $((B + 3)) is lost"; fails=$((fails + 1)); return 0; }
+	e2fsck -fy "$img" > "$O/fsck.out" 2>&1 || true
+	region "$img" $B "$O/tx1.bin" || { echo "FAIL: $name: e2fsck cannot replay what was kept"; fails=$((fails + 1)); return 0; }
+	echo "  a failed write home: read-only, the log kept, replayed by e2fsck later"
+}
+
+# what Linux leaves when blocks of a logged transaction are freed and used again:
+# transaction 2 revokes the first half of what 1 wrote, 3 writes the first quarter
+# anew. The second quarter must stay as it is on the disk, as e2fsck leaves it.
+jrevoke() {   # name version mkfs-args
+	only "$1" || return 0
+	name=$1 ver=$2; shift 2
+	jtx_make "$name" "$ver" 1 "$@" || { echo "[$name] skipped"; return 0; }
+	echo "[$name]"
+	img="$O/$name.img"
+	{
+		echo "jo -c -v $ver"; echo "jw -r $B-$((B + 9)) -b $B2-$((B2 + N - 1)) $O/tx2.bin"; echo "jc"
+		echo "jo"; echo "jw -b $B-$((B + 4)) $O/tx2.bin"; echo "jc"
+	} > "$O/jcmds"
+	debugfs -w -f "$O/jcmds" "$img" > "$O/jcmds.out" 2>&1
+	debugfs -R logdump "$img" 2>/dev/null | grep -q "type 5" || { echo "FAIL: $name: no revoke block in the log"; cat "$O/jcmds.out"; fails=$((fails + 1)); return 0; }
+	cp "$img" "$O/$name.linux.img"
+	e2fsck -fy "$O/$name.linux.img" > "$O/fsck.out" 2>&1 || true
+	{
+		dd if="$O/tx2.bin" bs=$BS count=5; dd if="$O/orig1.bin" bs=$BS skip=5 count=5
+		dd if="$O/tx1.bin" bs=$BS skip=10
+	} > "$O/rev.bin" 2>/dev/null
+	region "$O/$name.linux.img" $B "$O/rev.bin" || { echo "FAIL: $name: e2fsck left something else than the test expects"; fails=$((fails + 1)); return 0; }
+	drv "$img" mountonly || return 0
+	region "$img" $B "$O/rev.bin" && region "$img" $B2 "$O/tx2.bin" ||
+		{ echo "FAIL: $name: replayed otherwise than by e2fsck"; fails=$((fails + 1)); return 0; }
+	echo "  replayed as by e2fsck: 5 blocks revoked stay, 5 written again after it"
+	jpost "$img" "$name" "$ver"
+}
+
+# a list of orphans as Linux leaves one: a file with a name, in the middle of a
+# truncate (blocks past its size), and one unlinked while it was open
+orphans() {   # name mkfs-args
+	only "$1" || return 0
+	name=$1; shift
+	img="$O/$name.img"
+	"$@" "$img" 64M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	debugfs -w -f "$O/populate" "$img" >/dev/null 2>&1
+	debugfs -w -R "write $O/data open" "$img" >/dev/null 2>&1
+	cut=$(debugfs -R "stat /linux/file" "$img" 2>/dev/null | sed -n 's/^Inode: \([0-9]*\).*/\1/p')
+	open=$(debugfs -R "stat /open" "$img" 2>/dev/null | sed -n 's/^Inode: \([0-9]*\).*/\1/p')
+	{
+		echo "sif /linux/file size 5000"; echo "sif /linux/file dtime $open"
+		echo "sif <$open> links_count 0"; echo "unlink /open"; echo "ssv last_orphan $cut"; echo "ssv state 0"
+	} > "$O/ocmds"
+	debugfs -w -f "$O/ocmds" "$img" > "$O/ocmds.out" 2>&1
+	echo "[$name]"
+	drv "$img" mountonly || return 0
+	fsck_clean "$img" "$name after the driver" || return 0
+	head -c 5000 "$O/data" > "$O/want.bin"; rm -f "$O/got.bin"
+	debugfs -R "dump /linux/file $O/got.bin" "$img" >/dev/null 2>&1
+	cmp -s "$O/want.bin" "$O/got.bin" || { echo "FAIL: $name: the file that was being truncated is not its first 5000 bytes"; fails=$((fails + 1)); return 0; }
+	[ "$(debugfs -R "stat /linux/file" "$img" 2>/dev/null | sed -n 's/.*Links: \([0-9]*\).*/\1/p')" = 1 ] || { echo "FAIL: $name: links"; fails=$((fails + 1)); return 0; }
+	echo "  a file cut by a truncate keeps its name and size, an unlinked one is gone; e2fsck -fn: clean"
+}
+
+# without a log only e2fsck may call an uncleanly unmounted filesystem clean, and
+# only it takes the mark of an error away
+staysdirty() {   # name state expected mkfs-args
+	only "$1" || return 0
+	name=$1 state=$2 want=$3; shift 3
+	img="$O/$name.img"
+	"$@" "$img" 64M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	debugfs -w -R "ssv state $state" "$img" >/dev/null 2>&1
+	echo "[$name]"
+	drv "$img" mountonly || return 0
+	got=$(dumpe2fs -h "$img" 2>/dev/null | sed -n 's/^Filesystem state: *//p')
+	[ "$got" = "$want" ] || { echo "FAIL: $name: state '$got' after the driver, wanted '$want'"; fails=$((fails + 1)); return 0; }
+	echo "  mounted, written, unmounted: still '$got'"
+}
+
+# an encrypted file on the list: its last block is cipher text to the block's end, and
+# without the key nothing in it may be zeroed
+orphan_crypt() {   # name mkfs-args
+	only "$1" || return 0
+	name=$1; shift
+	img="$O/$name.img"
+	"$@" "$img" 64M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	head -c 8192 /dev/urandom > "$O/crypt"; tail -c 4096 "$O/crypt" > "$O/crypt2"
+	printf 'write %s f\nsif f size 5000\nsif f flags 0x80800\n' "$O/crypt" | debugfs -w -f - "$img" >/dev/null 2>&1
+	ino=$(debugfs -R "stat f" "$img" 2>/dev/null | sed -n 's/^Inode: \([0-9]*\).*/\1/p')
+	debugfs -w -R "ssv last_orphan $ino" "$img" >/dev/null 2>&1
+	at=$(debugfs -R "bmap f 1" "$img" 2>/dev/null)
+	echo "[$name]"
+	drv "$img" mountonly || return 0
+	dd if="$img" bs=4096 skip=$at count=1 2>/dev/null | cmp -s - "$O/crypt2" ||
+		{ echo "FAIL: $name: the last block of an encrypted file was changed"; fails=$((fails + 1)); return 0; }
+	echo "  its cipher text is as it was"
+}
+
+# numbers a damaged list may hold: an inode that is free already, a ring of two
+orphan_bad() {   # name free|ring mkfs-args
+	only "$1" || return 0
+	name=$1 how=$2; shift 2
+	img="$O/$name.img"
+	"$@" "$img" 64M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	i=$(debugfs -R "ffi" "$img" 2>/dev/null | sed -n 's/.*: *\([0-9]*\)$/\1/p')   # the next two files'
+	if [ $how = free ]; then echo "ssv last_orphan 100"
+	else printf 'write %s a\nwrite %s b\nsif a links_count 0\nsif b links_count 0\nsif a dtime %s\nsif b dtime %s\nunlink a\nunlink b\nssv last_orphan %s\n' "$O/data" "$O/data" $((i + 1)) $i $i
+	fi | debugfs -w -f - "$img" >/dev/null 2>&1
+	echo "[$name]"
+	drv "$img" mountonly || return 0
+	drv "$img" mountonly || return 0   # the mark outlives a second mount
+	dumpe2fs -h "$img" 2>/dev/null | grep -q '^Filesystem state:.*with errors' ||
+		{ echo "FAIL: $name: the broken list is not noted on the disk"; fails=$((fails + 1)); return 0; }
+	debugfs -w -R "ssv state 1" "$img" >/dev/null 2>&1   # the mark alone makes e2fsck complain
+	fsck_clean "$img" "$name after the driver" || return 0
+	echo "  nothing released twice; e2fsck -fn: clean"
+}
+
+# mount -o ro of a clean disk writes nothing; made writable after it, the log is used
+askro() {   # name mkfs-args
+	only "$1" || return 0
+	name=$1; shift
+	img="$O/$name.img"
+	"$@" "$img" 64M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	echo "[$name]"
+	cp "$img" "$img.fixed"; drv "$img.fixed" askro-fixed || return 0; rm -f "$img.fixed"
+	drv "$img" askro || return 0
+	fsck_clean "$img" "$name after the driver" && echo "  read-only without a write, then writable; e2fsck -fn: clean"
+}
+
 nwrong() {   # img: of the N blocks tx1 wrote at B, how many differ
 	w=0; i=0
 	while [ $i -lt $N ]; do
@@ -324,10 +464,24 @@ jtx_variant jtx-v3-1k  3 -b 1024
 jtx_variant jtx-v3-4k  3 -b 4096
 jtx_variant jtx-v2-1k-32bit 2 -b 1024 -O ^64bit
 jtx_variant jtx-v2-4k  2 -b 4096
+jrevoke jrevoke-v3-1k 3 -b 1024
+jrevoke jrevoke-v3-4k 3 -b 4096
+jrevoke jrevoke-v2-1k-32bit 2 -b 1024 -O ^64bit
+orphans orphans-4k mkfs.ext4 -q -F -b 4096
+orphans orphans-1k mkfs.ext4 -q -F -b 1024
+orphans orphans-ext3 mkfs.ext3 -q -F -b 1024
+staysdirty unclean-nolog 0 'not clean' mkfs.ext4 -q -F -b 4096 -O ^has_journal
+staysdirty error-noted 3 'clean with errors' mkfs.ext4 -q -F -b 4096
+orphan_crypt orphan-crypt mkfs.ext4 -q -F -b 4096 -O encrypt
+orphan_bad orphan-free free mkfs.ext4 -q -F -b 4096
+orphan_bad orphan-ring ring mkfs.ext4 -q -F -b 4096
+askro askro-4k mkfs.ext4 -q -F -b 4096
+askro askro-nolog mkfs.ext4 -q -F -b 1024 -O ^has_journal
 jbad_commit jbadcommit-v3-1k 3 -b 1024
 jbad_commit jbadcommit-v2-4k 2 -b 4096
 jbad_tag    jbadtag-v3-1k    3 -b 1024
 jbad_tag    jbadtag-v2-4k    2 -b 4096
+jbad_home   jbadhome-v3-4k   3 -b 4096
 jcrash crash-linux-1k 3 - linux-ext4-1024.img
 jcrash crash-linux-4k 5 - linux-ext4-4096.img
 jcrash crash-mkfs-1k  4 -b 1024

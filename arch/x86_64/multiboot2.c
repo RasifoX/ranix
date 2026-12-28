@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <asm/bios.h>
 #include <asm/bootinfo.h>
 #include <uapi/types.h>
@@ -78,6 +79,27 @@ void boot_ram_add(uint64_t addr, uint64_t len, uint64_t *top)
     _ram_n++;
 }
 
+/* the whole map as it came, for /sys/firmware/memmap */
+static struct { uint64_t base, len; uint32_t type; } _map[BOOT_RAM_MAX];
+static uint32_t _map_n;
+
+void boot_map_add(uint64_t base, uint64_t len, uint32_t type)
+{
+    if (!len || base + len < base || _map_n == BOOT_RAM_MAX) return;
+    _map[_map_n].base = base;
+    _map[_map_n].len = len;
+    _map[_map_n++].type = type;
+}
+
+int firmware_map_at(uint32_t i, uint64_t *base, uint64_t *len, uint32_t *type)
+{
+    if (i >= _map_n) return -1;
+    *base = _map[i].base;
+    *len = _map[i].len;
+    *type = _map[i].type;
+    return 0;
+}
+
 void boot_ram_foreach(void (*cb)(uint64_t, uint64_t, void *), void *ud)
 {
     for (uint32_t i = 0; i < _ram_n; i++)
@@ -89,6 +111,7 @@ static int _mb2_efi_bits;   /* 32 or 64: which EFI system table tag came */
 /* /sys/firmware/efi: 0 for BIOS, else the firmware's word size (a 64-bit CPU
  * can boot from 32-bit UEFI; GRUB then hands over the EFI32 table, tag 11) */
 int firmware_booted_efi(void) { return _mb2_efi ? (_mb2_efi_bits ? _mb2_efi_bits : 64) : 0; }
+EXPORT(firmware_booted_efi);
 
 int mb2_get_fb(fb_info_t *out)
 {
@@ -123,6 +146,7 @@ static void mb2_mmap(const fw_mb2_tag_t *t, uint64_t *max_ram)
     for (uint32_t i = 0; i < count; i++) {
         mb2_mmap_entry_t e;
         memcpy(&e, t->body + 8 + (uint64_t)i * esz, sizeof e);
+        boot_map_add(e.addr, e.len, e.type);
         if (e.type == 1) boot_ram_add(e.addr, e.len, max_ram);
     }
 }
@@ -142,8 +166,8 @@ static void mb2_framebuffer(const fw_mb2_tag_t *t)
         mb2_fb.green_shift = fb->green_pos;
         mb2_fb.blue_shift  = fb->blue_pos;
         mb2_fb_valid       = 1;
-        kprintf(KERN_INFO "boot: framebuffer %dx%d %d-bit at 0x%llx r=%d g=%d b=%d\n",
-                fb->width, fb->height, fb->bpp, (unsigned long long)fb->addr,
+        kprintf(KERN_INFO "boot: framebuffer %dx%d %d-bit, %d bytes a row, at 0x%llx r=%d g=%d b=%d\n",
+                fb->width, fb->height, fb->bpp, fb->pitch, (unsigned long long)fb->addr,
                 fb->red_pos, fb->green_pos, fb->blue_pos);
     } else {
         /* fb_tty draws 32-bit pixels only: say why the screen stays dark */

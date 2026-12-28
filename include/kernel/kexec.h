@@ -31,6 +31,8 @@ long sys_kexec_file_load(int kernel_fd, int initrd_fd, unsigned long cmdline_len
 int  kexec_loaded(void);
 /* reboot(KEXEC): -EINVAL with nothing loaded, -ENOSYS where the arch cannot */
 long kexec_execute(void);
+/* before anything is shut: 0 when kexec_execute can go on, else why not */
+long kexec_prepare(void);
 
 /* What must be quiet before another kernel takes the machine (DMA running,
  * a device writing into memory the new kernel owns). Run with IRQs off. */
@@ -39,6 +41,8 @@ void kexec_quiesce_register(void (*fn)(void));
 /* arch: may this arch start a kernel at all; may mem..mem+len be one's
  * destination; jump (does not return). Weak defaults say no. */
 int  arch_kexec_supported(void);
+int  arch_kexec_prepare(const kexec_image_t *img);
+void arch_kexec_stop_cpus(void);
 int  arch_kexec_dest_ok(uint64_t mem, uint64_t len);
 void arch_kexec_jump(const kexec_image_t *img) __attribute__((noreturn));
 

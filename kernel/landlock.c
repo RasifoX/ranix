@@ -164,31 +164,38 @@ static long sys_add_rule(int ruleset_fd, int rule_type, const void *uattr, uint3
 		fput(pf); fput(rf);
 		return -EINVAL;
 	}
+	ll_rule_t *spare = NULL;   /* a table of spare_cap rules, made with the lock dropped */
+	int spare_cap = 0;
 	uint64_t f = spin_lock_irq(&rs->lock);
-	for (int i = 0; i < rs->n; i++)        /* the same object again: the rights add up */
-		if (rs->rules[i].sdev == pf->sdev && rs->rules[i].ino == pf->inode->ino) {
-			rs->rules[i].access |= a.allowed_access;
-			spin_unlock_irq(&rs->lock, f);
-			fput(pf); fput(rf);
-			return 0;
+	for (;;) {   /* looked at from the start again each time the lock is taken */
+		for (int i = 0; i < rs->n; i++)        /* the same object again: the rights add up */
+			if (rs->rules[i].sdev == pf->sdev && rs->rules[i].ino == pf->inode->ino) {
+				rs->rules[i].access |= a.allowed_access;
+				spin_unlock_irq(&rs->lock, f);
+				kfree(spare);
+				fput(pf); fput(rf);
+				return 0;
+			}
+		if (rs->n < rs->cap) break;
+		if (spare_cap > rs->cap) {
+			if (rs->n) memcpy(spare, rs->rules, sizeof(ll_rule_t) * (size_t)rs->n);
+			ll_rule_t *old = rs->rules;
+			rs->rules = spare;
+			rs->cap = spare_cap;
+			spare = old;   /* freed below */
+			break;
 		}
-	if (rs->n == rs->cap) {
 		int nc = rs->cap ? rs->cap * 2 : 8;
-		if (nc > LL_MAX_RULES) { spin_unlock_irq(&rs->lock, f); fput(pf); fput(rf); return -E2BIG; }
 		spin_unlock_irq(&rs->lock, f);
-		ll_rule_t *nr = kmalloc(sizeof(ll_rule_t) * (size_t)nc);
-		if (!nr) { fput(pf); fput(rf); return -ENOMEM; }
-		f = spin_lock_irq(&rs->lock);
-		if (rs->n) memcpy(nr, rs->rules, sizeof(ll_rule_t) * (size_t)rs->n);
-		ll_rule_t *old = rs->rules;
-		rs->rules = nr;
-		rs->cap = nc;
-		spin_unlock_irq(&rs->lock, f);
-		kfree(old);
+		kfree(spare);
+		spare = nc > LL_MAX_RULES ? NULL : kmalloc(sizeof(ll_rule_t) * (size_t)nc);
+		if (!spare) { fput(pf); fput(rf); return nc > LL_MAX_RULES ? -E2BIG : -ENOMEM; }
+		spare_cap = nc;
 		f = spin_lock_irq(&rs->lock);
 	}
 	rs->rules[rs->n++] = (ll_rule_t){ pf->sdev, pf->inode->ino, a.allowed_access, pf };   /* pf's reference is the pin */
 	spin_unlock_irq(&rs->lock, f);
+	kfree(spare);
 	fput(rf);
 	return 0;
 }

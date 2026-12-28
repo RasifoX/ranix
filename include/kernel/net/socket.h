@@ -75,6 +75,15 @@ typedef struct {
     char     sun_path[108];
 } __attribute__((packed)) sockaddr_un_t;
 
+/* The kernel's copy of one. unix(7): a path may fill all of sun_path and then
+ * has no NUL; here there is always room for it, so a name is a string to
+ * whoever is handed sun_path. Its longest name is UNIX_NAME_MAX bytes. */
+#define UNIX_NAME_MAX 109
+typedef struct {
+    uint16_t sun_family;
+    char     sun_path[UNIX_NAME_MAX];
+} __attribute__((packed)) unix_addr_t;
+
 /* sockaddr_nl */
 typedef struct {
     uint16_t nl_family;
@@ -94,13 +103,13 @@ typedef struct { void *base; size_t len; } k_iovec;   /* the user's struct iovec
 
 /* A process's credentials as an AF_UNIX peer sees them (Linux's peer_cred):
  * global tgid, effective ids and supplementary groups (kernel ids), and the
- * tick they were taken at, so a later process that reuses the pid is not taken
+ * last serial given by then (ino_serial_last), so a later process that reuses the pid is not taken
  * for the peer. */
 struct group_list;
 typedef struct sock_cred {
     int32_t   pid;
     uint32_t  uid, gid;
-    uint64_t  tick;
+    uint64_t  since;
     struct group_list *groups;   /* held; NULL: none */
 } sock_cred_t;
 
@@ -125,17 +134,23 @@ typedef struct socket {
     spinlock_t  recv_lock;
     skb_t      *recv_head;
     skb_t      *recv_tail;
-    process_t  *recv_waiter;    /* process sleeping in recvfrom */
+    wait_queue_t recv_wait;     /* who sleeps in a receive; each leaves it by itself, however it wakes */
     uint32_t    rcv_buffered;   /* bytes queued but unread — shrinks advertised window */
 
     /* TCP */
+    spinlock_t  tcp_lk;         /* the connection's: all below but where it says another (tcp.c, tcp_lock) */
     int         tcp_state;
     uint8_t     port_locked;   /* bind asked for its port (Linux SOCK_BINDPORT_LOCK): a disconnect keeps it */
+    uint8_t     addr_locked;   /* ... and for its address (SOCK_BINDADDR_LOCK); else connect picks one, each time */
     uint32_t    snd_nxt;
     uint32_t    rcv_nxt;
     uint32_t    snd_una;
     uint16_t    rcv_wnd;        /* advertised receive window */
     uint32_t    snd_wnd;        /* remote receive window (flow control), descaled */
+    uint32_t    snd_wl1, snd_wl_ts;   /* the segment it came with: its number and its TSval (RFC 9293 SND.WL1) */
+    uint32_t    fin_seq;        /* fin_early: the peer's FIN has come, with this number, before what is ahead of it */
+    uint8_t     fin_early;
+    uint64_t    old_ack_next;   /* no answer to an old empty segment before this tick */
     uint8_t     rcv_wscale;     /* window scale we advertise (RFC 1323) */
     uint8_t     snd_wscale;     /* window scale the peer advertised */
     uint8_t     sack_ok;        /* both ends negotiated SACK (RFC 2018) */
@@ -143,7 +158,9 @@ typedef struct socket {
     uint8_t     rcv_refused;    /* in-order data refused for budget: window reads 0 */
     uint8_t     orphan;         /* no file holds it: tcp_tick frees it when it ends */
     int         gslot;          /* its place in gsock[], from 1; 0: not registered (gsock_lock) */
-    struct socket *conn_next, **conn_at;   /* SOCK_STREAM: its chain by ports, and what points to it (gsock_lock) */
+    struct socket *conn_next, **conn_at;   /* its chain by ports (streams) or by port (datagrams), and what points to it (gsock_lock) */
+    uint8_t     conn_lk;        /* the lock of that chain (sock_conn_lock) */
+    uint16_t    hash_port;      /* the port a datagram socket is chained under */
     uint8_t     poll_out_blocked; /* tcp_send said -11: poll waits on an opening */
     uint8_t     probes;         /* zero-window probes unanswered */
     uint8_t     persist_n;      /* zero-window probes sent, for the backoff */
@@ -176,6 +193,18 @@ typedef struct socket {
     uint8_t     cc_cubic;       /* congestion algorithm: 1 = CUBIC, 0 = NewReno */
     uint32_t    recover;        /* NewReno recovery point: snd_nxt when loss detected */
     uint32_t    rtx_next;       /* recovery has resent everything before this */
+    /* RACK and SACK recovery (tcp.c): times in ns, 0: none yet */
+    uint64_t    rack_ns;        /* when the latest-sent segment that has arrived was sent */
+    uint32_t    rack_end;       /* and where it ends */
+    uint32_t    rack_rtt, min_rtt;
+    uint32_t    fack;           /* the end of the highest segment that has arrived */
+    uint32_t    pipe_less;      /* bytes past snd_una that are not under way: SACKed, or lost and not resent */
+    uint32_t    nsacked;        /* segments SACKed */
+    uint8_t     reordered;      /* this path was seen to change the order */
+    uint8_t     tail_probed;    /* the last segment went again since the last new ACK */
+    uint64_t    rack_deadline;  /* something may be lost by then */
+    uint64_t    tail_deadline;  /* the last segment goes again then: nothing has come for two round trips */
+    uint32_t    sack_new[3];    /* receiving: what came out of order last, newest first (RFC 2018) */
     uint64_t    persist_deadline; /* next zero-window probe */
     uint64_t    linger_deadline;  /* TIME_WAIT, or an orphan's FIN_WAIT2, ends */
     uint64_t    delack_deadline;  /* a delayed ACK is owed by then (0: none owed) */
@@ -214,6 +243,7 @@ typedef struct socket {
     uint8_t   tcp_hold_out;     /* a sender has them in hand (tcp_hold_take): nobody holds more meanwhile */
     uint64_t  tcp_hold_deadline;   /* tick by which held bytes go out anyway (200 ms) */
     uint32_t  so_rcvbuf;        /* receive buffer size (bytes): bounds a datagram queue */
+    long      dgram_held;       /* what sock_queue_dgram put there and nobody took, at full size (recv_lock) */
     uint32_t  so_sndbuf;        /* advisory send buffer size (bytes) */
     uint32_t  rcv_timeo;        /* SO_RCVTIMEO in ticks, 0 = block forever */
     uint32_t  snd_timeo;        /* SO_SNDTIMEO in ticks, 0 = block forever */
@@ -235,6 +265,8 @@ typedef struct socket {
     uint32_t  mc4[20];          /* host order; 20 is Linux's igmp_max_memberships */
     /* AF_INET6 (RFC 3542, ipv6(7), icmp6(7)) */
     uint32_t  icmp6_filt[8];    /* raw ICMPv6 ICMP6_FILTER: a set bit blocks that type, none set passes all */
+    uint8_t   ip4_recvpktinfo;  /* IP_PKTINFO: recvmsg adds the address a datagram was for */
+    uint8_t   ip4_recvttl;      /* IP_RECVTTL: recvmsg adds IP_TTL */
     uint8_t   ip6_recvpktinfo;  /* IPV6_RECVPKTINFO: recvmsg adds IPV6_PKTINFO */
     uint8_t   ip6_recvhoplimit; /* IPV6_RECVHOPLIMIT: recvmsg adds IPV6_HOPLIMIT */
     uint8_t   ip6_mloop_off;    /* IPV6_MULTICAST_LOOP 0: multicast sent does not come back here */
@@ -265,13 +297,15 @@ typedef struct socket {
     uint8_t        unix_closed;     /* this end closed; set under its recv_lock */
     uint8_t        unix_peer_left;  /* a datagram end that sends to its peer no more: the peer closed
                                      * and a send said so, or connect() named another */
-    char           unix_dst[108];   /* a datagram socket connect()ed by name: where send() goes */
+    char           unix_dst[UNIX_NAME_MAX];   /* a datagram socket connect()ed by name: where send() goes */
     uint8_t        unix_dst_len;
+    uint32_t       unix_dst_sdev;   /* the file unix_dst led to then, as the registry knows it (unix_key_t) */
+    uint64_t       unix_dst_ino;
     int            unix_rd_eof;   /* shutdown: reads end once the queue drains */
     int            unix_wr_shut;  /* shutdown: sends fail */
     /* its name, for life once it has one (unix_name_set): from bind(), or for the
      * end accept() gives its listener's; [0]=='\0' → abstract namespace */
-    char           unix_path[108];
+    char           unix_path[UNIX_NAME_MAX];
     int            unix_path_len;   /* 0 = no name, >0 = length of unix_path (unix_name_len) */
     uint8_t        unix_bound;      /* the name registry has an entry for it, from its own bind() */
     /* SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD: the peer's credentials, fixed
@@ -366,11 +400,18 @@ void      unix_inflight_del(void **files, int n);
 void      unix_gc(void);
 
 /* UDP delivery hook (ns = the receiving device's network namespace) */
-void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_port,
-                      uint16_t dst_port, const void *data, uint16_t len);
+void sock_udp_deliver(netdev_t *dev, uint32_t src_ip, uint32_t dst_ip, uint8_t ttl,
+                      uint16_t src_port, uint16_t dst_port, struct skb *skb);
+/* how well a socket on the right port fits a packet's addresses; -1: not at all */
+int  sock_fit4(const socket_t *s, uint32_t dst, uint32_t src, uint16_t sport);
+int  sock_fit6(const socket_t *s, const in6_addr_t *dst, const in6_addr_t *src, uint16_t sport);
 void sock_udp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst,
-                       uint8_t hops, uint16_t src_port, uint16_t dst_port,
-                       const void *data, uint16_t len);
+                       uint8_t hops, uint16_t src_port, uint16_t dst_port, struct skb *skb);
+/* skb leaves s's queue (recv_lock held) */
+static inline void sock_dgram_took(socket_t *s, const struct skb *skb)
+{
+    if (s->dgram_held) s->dgram_held -= SKB_TRUESIZE(skb);   /* 0: a queue that counts another way */
+}
 
 /* ICMP echo-reply delivery to RAW sockets */
 void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *data, uint16_t len);
@@ -386,8 +427,13 @@ struct ip6_group { in6_addr_t addr; int32_t ifindex; };
 
 /* Global socket table */
 void      sock_register(socket_t *s);
+spinlock_t *sock_conn_lock(uint16_t local_port, uint16_t remote_port);   /* of sock_conn_chain; gsock_lock does as well */
+void      sock_register_locked(socket_t *s);   /* gsock_lock held */
 void      sock_unregister(socket_t *s);
 int       gsock_count(void);
+/* dev, number ifindex there, has left namespace ns: a packet socket bound to it gets
+ * ENETDOWN and is bound to nothing, another one sends nowhere until it is bound anew */
+void sock_forget_dev(netdev_t *dev, net_namespace_t *ns, int ifindex);
 extern socket_t **gsock;
 extern int        gsock_cap;
 extern spinlock_t gsock_lock;
@@ -416,6 +462,11 @@ long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
                          uint32_t dst_pid, uint32_t dst_groups);
 void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint32_t len);
 void netlink_link_notify(netdev_t *d);   /* RTM_NEWLINK to RTNLGRP_LINK */
+void netlink_link_gone(netdev_t *d);     /* RTM_DELLINK: it leaves its namespace */
+/* an address came to d or changed there, or (gone) left it: RTM_NEWADDR or
+ * RTM_DELADDR to RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR. Not under a lock. */
+void netlink_addr4_notify(netdev_t *d, uint32_t ip, uint32_t mask, int gone);
+void netlink_addr6_notify(netdev_t *d, const netaddr6_t *a, int gone);
 /* SOL_NETLINK options; 1 when opt is not handled here */
 long netlink_setsockopt(socket_t *s, int opt, int val);
 

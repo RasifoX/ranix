@@ -409,10 +409,13 @@ static void sync_icache(uint64_t pa, uint64_t va)
 /* Under vs->fault_lock: map pa where swap entry e is. Our reference on pa
  * becomes the mapping's. 1 done, 0 the entry changed meanwhile. In a PROT_NONE
  * region the page comes in closed: nobody asks for it but swapoff, a debugger
- * and the drain (fault_swapped refuses the program itself). */
+ * and the drain (fault_swapped refuses the program itself). Negative: the entry's
+ * table is shared since a fork, and there was no room for a copy (arch_pte_own). */
 static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 {
-	uint64_t *pte = arch_pte_find(vs, va);
+	uint64_t *pte;
+	int r = arch_pte_own(vs, va, &pte);
+	if (r) return r;
 	if (!pte || *pte != e) return 0;
 	uint32_t vf = vma_flags_at(vs, va);
 	arch_pte_set(vs, va, pte, 0);
@@ -440,30 +443,35 @@ int swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int force)
 	int r = swap_in_page(e, &pa, va);
 	psi_leave(psi);
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
-	uint64_t *pte = arch_pte_find(vs, va);
+	const uint64_t *pte = arch_pte_find(vs, va);
 	int moved = !pte || *pte != e;
 	int done = (r == 0) ? swap_install(vs, va, e, pa) : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
-	if (r == 0 && !done && anon_page_put(pa)) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* unmapped meanwhile, which took it off the resident size */
+	vm_tables_settle(vs);
+	if (r == 0 && done <= 0 && anon_page_put(pa)) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* unmapped meanwhile, which took it off the resident size */
+	if (done == -ENOMEM) return FAULT_NOMEM;
 	if (r == 0 || moved) return 0;            /* mapped, or someone else resolved it */
 	return -1;                                /* no memory, an I/O error, or a bad entry */
 }
 
-/* The kernel touched user memory with interrupts off and no lock held (the
- * signal frame on the way back to user mode) and the page was out: a fault
- * there may not sleep, so it failed. Read the range in with interrupts on, as
- * the return to user mode allows, and let the caller try again. */
-int swap_user_retry(uint64_t uaddr, size_t len)
+/* A signal's frame goes on the user's stack on the way back to user mode, with
+ * interrupts off: a fault there may not sleep, so with the page out on swap, or no
+ * memory free for a copy of it, the write fails. Then every page of it is brought in
+ * as a store would, with interrupts on, as the return to user mode allows, and the
+ * write runs again: more than once where other CPUs take the page away meanwhile. */
+int user_frame_write(uint64_t to, const void *from, size_t n)
 {
 	process_t *p = task_current();
-	if (!p || !p->vm || !len || spin_held_count() > 0) return 0;
-	int got = 0;
-	uint64_t f = irq_save();
-	irq_enable();
-	for (uint64_t va = uaddr & PAGE_MASK; va < uaddr + len; va += PAGE_SIZE)
-		if (swap_fault_at(p->vm, va, 1) == 1) got = 1;
-	irq_restore(f);
-	return got;
+	while (copy_to_user((void *)to, from, n) != 0) {
+		if (!p || !p->vm || !access_ok((void *)to, n) || spin_held_count() > 0 || fatal_signal_pending(p)) return -1;
+		int r = 0;
+		uint64_t f = irq_save();
+		irq_enable();
+		for (uint64_t va = to & PAGE_MASK; !r && va < to + n; va += PAGE_SIZE) r = vm_handle_fault_irq(va, 1, 1);
+		irq_restore(f);
+		if (r) return -1;
+	}
+	return 0;
 }
 
 #define USER_END ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
@@ -472,7 +480,8 @@ void swap_in_all(vm_space_t *vs)
 {
 	uint64_t va = 0;
 	while (va < USER_END) {
-		uint64_t e = 0, at = 0, *pte;
+		uint64_t e = 0, at = 0;
+		const uint64_t *pte;
 		int budget = 4096;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		while (budget-- > 0 && (pte = arch_pte_next(vs, &va, USER_END))) {
@@ -494,7 +503,8 @@ static long drain_space(vm_space_t *vs, long max)
 {
 	long got = 0;
 	while (got < max && vs->swap_drain < USER_END) {
-		uint64_t e = 0, at = 0, *pte;
+		uint64_t e = 0, at = 0;
+		const uint64_t *pte;
 		int budget = 4096;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		while (budget-- > 0 && (pte = arch_pte_next(vs, &vs->swap_drain, USER_END))) {
@@ -528,7 +538,7 @@ uint64_t swap_drained(void) { return drain_total; }
 int swap_pte_at(vm_space_t *vs, uint64_t va)
 {
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
-	uint64_t *pte = arch_pte_find(vs, va & PAGE_MASK);
+	const uint64_t *pte = arch_pte_find(vs, va & PAGE_MASK);
 	int out = pte && swp_pte_is(*pte);
 	spin_unlock_irq(&vs->fault_lock, lf);
 	return out;
@@ -538,7 +548,7 @@ int swap_fault_at(vm_space_t *vs, uint64_t va, int force)
 {
 	va &= PAGE_MASK;
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
-	uint64_t *pte = arch_pte_find(vs, va);
+	const uint64_t *pte = arch_pte_find(vs, va);
 	uint64_t e = pte ? *pte : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
 	if (!swp_pte_is(e)) return 0;

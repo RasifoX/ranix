@@ -136,6 +136,25 @@ static int cost(void)
 	return unlink(DIR "/long") ? 1 : 0;
 }
 
+/* the same for pieces of one cluster: each ends where the chain ends, and the
+ * place it left off was not kept at all */
+static int cost_cluster(void)
+{
+	enum { N = 512, ALL = 8192 };
+	int fd = open(DIR "/clusters", O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0) FAIL("create");
+	fill(1, 0);
+	long s[4] = { sectors_read() };
+	int part[] = { N, ALL - 2 * N, N };
+	for (int p = 0; p < 3; p++) {
+		for (int i = 0; i < part[p]; i++) if (write(fd, buf, SEC) != SEC) FAIL("append a cluster");
+		s[p + 1] = sectors_read();
+	}
+	if (s[3] - s[2] > 2 * (s[1] - s[0]) + N) FAIL("appending %d clusters read %ld sectors at the start of the file, %ld at 4 MB", N, s[1] - s[0], s[3] - s[2]);
+	close(fd);
+	return unlink(DIR "/clusters") ? 1 : 0;
+}
+
 /* a file of 8 pieces, its end just written, loses clusters in way w; another
  * takes them; then the first grows again */
 static int cut(int w)
@@ -190,7 +209,7 @@ int main(void)
 	if (d < 0) FAIL("loop device");
 	if (mount(dev, DIR, "vfat", 0, NULL)) printf("FAIL mount %s (errno %d)\n", dev, errno);
 	else {
-		bad = cost();
+		bad = cost() | cost_cluster();
 		for (int w = 0; w < 5; w++) bad |= cut(w);
 		if (umount(DIR)) { printf("FAIL umount (errno %d)\n", errno); bad = 1; umount2(DIR, MNT_DETACH); }
 		else if (mount(dev, DIR, "vfat", 0, NULL)) { printf("FAIL mount again (errno %d)\n", errno); bad = 1; }

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/user_namespace.h>
 #include <kernel/nsproxy.h>
 #include <kernel/proc.h>
@@ -350,6 +351,7 @@ int capable_task(struct process *p, int cap)
 	return cap_has(t->cap_effective, cap) &&
 	       (!t->user_ns || t->user_ns == &init_user_ns);
 }
+EXPORT(capable_task);
 
 /* CLONE_NEWUSER needs no privilege, and a task in a user namespace could stack a
  * new one first: exec there drops the capabilities of a non-root uid, which must

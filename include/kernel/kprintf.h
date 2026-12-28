@@ -33,6 +33,8 @@ int    klog_level_to_linux(int level);
 void   kpanic(const char *msg) __attribute__((noreturn));
 /* a line for the next panic screen, below "stop" (a boot stop says what it looked for) */
 void   kpanic_note(const char *line);
+/* the next panic screen also gets the last lines of the console and of the log */
+void   kpanic_wants_last_words(void);
 void   panic_report(const char *msg, arch_context_t *ctx) __attribute__((noreturn));
 /* The panic screen's arch parts (arch/<arch>/exceptions.c): keep the fault
  * registers, decode the fault, print the register file. */

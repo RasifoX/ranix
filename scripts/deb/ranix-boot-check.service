@@ -1,0 +1,12 @@
+[Unit]
+Description=Ranix: note how the start went
+After=getty.target local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/ranix-kernel/boot-check
+ExecStop=/usr/lib/ranix-kernel/boot-check stop
+
+[Install]
+WantedBy=multi-user.target

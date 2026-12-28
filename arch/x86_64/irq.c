@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/irq.h>
 #include <kernel/pci.h>
 #include <kernel/sync.h>
@@ -51,6 +52,7 @@ int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const 
 	}
 	return vec;
 }
+EXPORT_STAY(pci_msi_attach);
 
 /* MSI-X (PCI 3.0, 6.8.2) keeps its messages in a table in one of the function's
  * memory BARs, four words an entry: address low and high, data, control. */

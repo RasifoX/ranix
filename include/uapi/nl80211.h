@@ -367,7 +367,32 @@
 #define CTRL_ATTR_MCAST_GRP_NAME   1
 #define CTRL_ATTR_MCAST_GRP_ID     2
 #define GENL_ADMIN_PERM            0x01
+#define GENL_UNS_ADMIN_PERM        0x10
 #define GENL_CMD_CAP_DO            0x02
 #define GENL_CMD_CAP_DUMP          0x04
+
+
+/* joining, keys, peers */
+#define NL80211_ATTR_STA_LISTEN_INTERVAL                 18
+#define NL80211_ATTR_STA_AID                             16
+#define NL80211_ATTR_STA_WME                             129
+#define NL80211_ATTR_STA_CAPABILITY                      171
+#define NL80211_ATTR_RX_SIGNAL_DBM                       151
+#define NL80211_ATTR_LOCAL_STATE_CHANGE                  95
+#define NL80211_ATTR_DONT_WAIT_FOR_ACK                   142
+#define NL80211_ATTR_KEY_DEFAULT_TYPES                   110
+#define NL80211_ATTR_PID                                 82
+#define NL80211_ATTR_NETNS_FD                            219
+#define NL80211_CMD_SET_BEACON                           14
+#define NL80211_CMD_SET_WIPHY_NETNS                      49
+#define NL80211_KEY_DEFAULT_TYPE_UNICAST                 1
+#define NL80211_KEY_DEFAULT_TYPE_MULTICAST               2
+#define NL80211_STA_INFO_RX_BYTES64                      23
+#define NL80211_STA_INFO_TX_BYTES64                      24
+#define NL80211_STA_INFO_TX_FAILED                       12
+#define NL80211_STA_INFO_RX_DROP_MISC                    28
+#define NL80211_STA_INFO_BSS_PARAM                       15
+#define NL80211_STA_BSS_PARAM_DTIM_PERIOD                4
+#define NL80211_STA_BSS_PARAM_BEACON_INTERVAL            5
 
 #endif

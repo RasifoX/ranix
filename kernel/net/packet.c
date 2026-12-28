@@ -271,10 +271,8 @@ int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *fram
 	__atomic_thread_fence(__ATOMIC_RELEASE);   /* the frame before its status */
 	*st = TP_STATUS_USER | (s->pk_drops ? TP_STATUS_LOSING : 0);
 	r->head = idx + 1 == r->frame_nr ? 0 : idx + 1;
-	process_t *w = s->recv_waiter;
-	s->recv_waiter = NULL;
 	spin_unlock_irq(&s->recv_lock, f);
-	if (w) task_wake(w);
+	wq_wake(&s->recv_wait);
 	sock_ready(s, POLLIN_SET);
 	return 1;
 }

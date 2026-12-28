@@ -14,11 +14,13 @@
  * the quiesce hooks (DMA stopped) with IRQs off and hands the image to
  * arch_kexec_jump. An arch that cannot says so before anything is shut. */
 #include <kernel/kexec.h>
+#include <kernel/watchdog.h>
 #include <kernel/proc.h>
 #include <kernel/capabilities.h>
 #include <kernel/errno.h>
 #include <kernel/hal.h>
 #include <kernel/irq.h>
+#include <kernel/smp.h>
 #include <kernel/kprintf.h>
 #include <kernel/sync.h>
 #include <kernel/mm/buddy.h>
@@ -49,6 +51,8 @@ void kexec_quiesce_register(void (*fn)(void))
 
 __attribute__((weak)) int arch_kexec_supported(void) { return 0; }
 __attribute__((weak)) int arch_kexec_dest_ok(uint64_t mem, uint64_t len) { (void)mem; (void)len; return 1; }
+__attribute__((weak)) int arch_kexec_prepare(const kexec_image_t *img) { (void)img; return 0; }
+__attribute__((weak)) void arch_kexec_stop_cpus(void) { }
 __attribute__((weak)) void arch_kexec_jump(const kexec_image_t *img) { (void)img; for (;;) ; }
 
 int kexec_loaded(void) { return g_loaded; }
@@ -89,7 +93,7 @@ static uint64_t safe_page(const kexec_user_seg_t *u, unsigned long nr, uint64_t 
 static long check_segments(const kexec_user_seg_t *u, unsigned long nr)
 {
 	for (unsigned long i = 0; i < nr; i++) {
-		if ((u[i].mem | u[i].memsz) & (PAGE_SIZE - 1)) return -EINVAL;
+		if ((u[i].mem | (u[i].mem + u[i].memsz)) & (PAGE_SIZE - 1)) return -EADDRNOTAVAIL;
 		if (!u[i].memsz || u[i].bufsz > u[i].memsz) return -EINVAL;
 		if ((uint64_t)u[i].mem + u[i].memsz < u[i].mem) return -EINVAL;
 		if (!arch_kexec_dest_ok(u[i].mem, u[i].memsz)) return -EADDRNOTAVAIL;
@@ -171,6 +175,26 @@ long sys_kexec_load(unsigned long entry, unsigned long nr, const void *segs, uns
 	return r;
 }
 
+/* Everything that can fail, while the filesystems are still up: the caller on
+ * the boot CPU (firmware and kernels expect the switch there), and the arch's
+ * own pages. */
+long kexec_prepare(void)
+{
+	task_cpus_t m, old;
+	if (!arch_kexec_supported()) return -ENOSYS;
+	if (!g_loaded) return -EINVAL;
+	task_cpus_only(&m, 0);
+	task_affinity_swap(task_current(), &m, &old);
+	for (int i = 0; i < 1000 && arch_get_cpu_ctx()->cpu_id != 0; i++) yield();
+	mutex_lock(&g_lock);             /* not let go: the image stays what it is */
+	long r = g_loaded ? arch_kexec_prepare(&g_img) : -EINVAL;
+	if (r) {
+		mutex_unlock(&g_lock);
+		task_affinity_swap(task_current(), &old, NULL);
+	}
+	return r;
+}
+
 long kexec_execute(void)
 {
 	if (!arch_kexec_supported()) return -ENOSYS;
@@ -178,7 +202,9 @@ long kexec_execute(void)
 	kprintf(KERN_INFO "kexec: starting the loaded kernel at %lx (%d segments)\n",
 	        (unsigned long)g_img.entry, g_img.nseg);
 	irq_disable();
+	arch_kexec_stop_cpus();
 	for (int i = 0; i < g_nquiesce; i++) g_quiesce[i]();
+	watchdog_off();
 	arch_kexec_jump(&g_img);
 }
 

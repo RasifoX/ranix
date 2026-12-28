@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/kstat.h>
 #include <kernel/smp.h>
 #include <kernel/percpu.h>
@@ -26,6 +27,7 @@
 #include <asm/cpu.h>
 
 int smp_ncpus = 1;
+EXPORT(smp_ncpus);
 cpu_context_t *all_cpus[MAX_CPUS];
 
 /*

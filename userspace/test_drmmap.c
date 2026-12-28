@@ -6,7 +6,8 @@
  * time after the handle, the card fd, or both are gone; in a forked child; in what a
  * munmap of the middle left; after mremap. Each time they show what was written
  * before. When the last mapping goes the memory comes back: more is made and dropped
- * than the machine has. Then offsets where a program has no buffer, and that a
+ * than the machine has. A mapping made with a file that only reads stays so.
+ * Then offsets where a program has no buffer, and that a
  * mapping holds the open card as well.
  *   test_drmmap [/dev/dri/card0]
  * Prints OK, without a card too. */
@@ -174,6 +175,46 @@ static void shared_fd(int fd)
 	munmap(d, SIZE);
 }
 
+/* A mapping can do no more than the file it was made with: refused at mmap, refused
+ * at mprotect, and after the mapping was moved or its pages were set anew. */
+static void only_reads(const char *what, int fd, uint64_t off)
+{
+	void *w = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)off);
+	CHECK(w == MAP_FAILED && errno == EACCES, "%s: mapped for writing (%d)", what, w == MAP_FAILED ? errno : 0);
+	if (w != MAP_FAILED) munmap(w, SIZE);
+	for (int how = 0; how < 3; how++) {
+		static const char *const after[] = { "", ", moved", ", remap_file_pages" };
+		void *r = mmap(NULL, SIZE, PROT_READ, MAP_SHARED, fd, (off_t)off);
+		if (r == MAP_FAILED) { CHECK(0, "%s: not mapped for reading: %d", what, errno); return; }
+		if (how == 1) {
+			void *to = mmap(NULL, SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			void *m = mremap(r, SIZE, SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, to);
+			if (m == MAP_FAILED) { CHECK(0, "%s: mremap: %d", what, errno); munmap(r, SIZE); continue; }
+			r = m;
+		}
+		if (how == 2) (void)remap_file_pages(r, SIZE, 0, off / PG, 0);       /* a driver may refuse it */
+		int e = mprotect(r, SIZE, PROT_READ | PROT_WRITE) ? errno : 0;
+		CHECK(e == EACCES, "%s%s: mprotect for writing says %d", what, after[how], e);
+		munmap(r, SIZE);
+	}
+}
+
+static void rights(void)
+{
+	buf_t b;
+	int fd = open(card, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || make(&b, fd, 512)) { CHECK(0, "a card opened for reading: %d", errno); return; }
+	only_reads("a card opened for reading", fd, b.off);
+	struct prime p = { .handle = b.handle, .flags = O_CLOEXEC, .fd = -1 };
+	if (!ioctl(fd, PRIME_FD, &p)) {
+		void *d = mmap(NULL, SIZE, PROT_READ, MAP_SHARED, p.fd, 0);
+		if (d != MAP_FAILED) { munmap(d, SIZE); only_reads("a dma-buf for reading", p.fd, 0); }
+		close(p.fd);
+	}
+	drop(&b);
+	close(fd);
+}
+
 /* twice the machine's memory, a buffer at a time: a mapping that kept one for good would run out */
 static void comes_back(int fd)
 {
@@ -250,6 +291,7 @@ int main(int argc, char **argv)
 	forked(fd);
 	in_parts(fd);
 	shared_fd(fd);
+	rights();
 	comes_back(fd);
 	refused(fd);
 	holds_card(fd);

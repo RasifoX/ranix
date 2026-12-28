@@ -7,6 +7,7 @@
 #include <kernel/net/arp.h>
 #include <kernel/net/ip.h>
 #include <kernel/net/ipv6.h>
+#include <kernel/net/vlink.h>
 #include <kernel/lib/string.h>
 
 const uint8_t eth_bcast[ETH_ALEN] = {0xff,0xff,0xff,0xff,0xff,0xff};
@@ -17,6 +18,9 @@ void eth_rx(netdev_t *dev, skb_t *skb)
     eth_hdr_t *eh = (eth_hdr_t *)skb->data;
     uint16_t type = ntohs(eh->type);
     sock_packet_deliver(dev, skb->data, skb->len);   /* AF_PACKET sockets see it first */
+    if (dev->master && !skb->looped) { bridge_rx(dev, skb); return; }
+    /* what a switch sent everywhere and is another station's; a card leaves it out itself */
+    if (dev->kind && !(eh->dst[0] & 1) && memcmp(eh->dst, dev->mac, ETH_ALEN)) { skb_free(skb); return; }
     skb_pull(skb, sizeof(eth_hdr_t));
 
     if      (type == ETH_P_ARP)  arp_rx(dev, skb);

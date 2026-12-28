@@ -148,6 +148,8 @@ void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end)
 {
 	uint64_t f = irq_save();
 	if (held_elsewhere(vs)) {
+		/* pages that moved may still be reached by their old addresses (vm.h) */
+		if (__atomic_load_n(&vs->tlb_moved, __ATOMIC_ACQUIRE)) start = end = 0;
 		if (end <= start || end - start > FLUSH_PAGES_MAX * PAGE_SIZE) {
 			__asm__ volatile("tlbi aside1is, %0" :: "r"(asid_bits(vs->asid)) : "memory");
 		} else {

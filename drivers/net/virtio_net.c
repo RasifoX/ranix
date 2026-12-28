@@ -68,6 +68,7 @@
  * device delivers every frame, the solicited-node multicast NDP needs too. */
 #define VNET_F_MAC        (1u << 5)
 #define VNET_F_MRG_RXBUF  (1u << 15)
+#define VNET_F_ANY_LAYOUT (1u << 27)   /* header and frame in one descriptor */
 #define VNET_F_EVENT_IDX  (1u << 29)
 
 /* ── vring ───────────────────────────────────────────────── */
@@ -109,6 +110,10 @@ typedef struct {
 #define vnet_mb()  smp_mb()                             /* a store, then a load of what the device wrote */
 #define vnet_wmb() __asm__ volatile("" ::: "memory")   /* x86 keeps stores in order, and loads */
 #endif
+
+/* The device was never asked to filter (VIRTIO_NET_F_CTRL_RX is not taken): it hands
+ * over whatever reaches it, which is what a bridge's port needs. */
+static int vnet_promisc(netdev_t *dev, int on) { (void)dev; (void)on; return 0; }
 
 /* The event index (virtio 1.x 2.7.7 and 2.7.10): past each ring lies the index
  * its reader wants to be told at. The driver's is behind the avail ring, for
@@ -484,7 +489,7 @@ static int virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     vw(p, VNET_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
     vw(p, VNET_HOST_SEL, 0);
-    uint32_t feat = vr(p, VNET_HOST_FEAT) & (VNET_F_MAC | VNET_F_MRG_RXBUF | VNET_F_EVENT_IDX);
+    uint32_t feat = vr(p, VNET_HOST_FEAT) & (VNET_F_MAC | VNET_F_MRG_RXBUF | VNET_F_ANY_LAYOUT | VNET_F_EVENT_IDX);
     vw(p, VNET_GUEST_SEL, 0);
     vw(p, VNET_GUEST_FEAT, feat);
     vw(p, VNET_GUEST_PG_SZ, 4096);
@@ -516,6 +521,7 @@ static int virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     netdev_alloc_name(dev, "eth");
     dev->tx   = vnet_tx;
     dev->tx_tell = vnet_tx_tell;
+    dev->promisc = vnet_promisc;
     dev->poll = vnet_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;
     dev->rx_lock = (spinlock_t)SPINLOCK_INIT;
@@ -706,7 +712,7 @@ static int vnet_pci_probe(const pci_fn_t *pf)
     outb((uint16_t)(iobase + VIO_STATUS), VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
     /* no MRG_RXBUF: a frame fits one buffer, and the header stays at 10 bytes */
-    uint32_t feat = inl((uint16_t)(iobase + VIO_DEV_FEATURES)) & (VNET_F_MAC | VNET_F_EVENT_IDX);
+    uint32_t feat = inl((uint16_t)(iobase + VIO_DEV_FEATURES)) & (VNET_F_MAC | VNET_F_ANY_LAYOUT | VNET_F_EVENT_IDX);
     outl((uint16_t)(iobase + VIO_DRV_FEATURES), feat);
 
     netdev_t *dev = &p->dev;
@@ -741,6 +747,7 @@ static int vnet_pci_probe(const pci_fn_t *pf)
     netdev_alloc_name(dev, "eth");
     dev->tx   = vnet_pci_tx;
     dev->tx_tell = vnet_pci_tx_tell;
+    dev->promisc = vnet_promisc;
     dev->poll = vnet_pci_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;
     dev->rx_lock = (spinlock_t)SPINLOCK_INIT;

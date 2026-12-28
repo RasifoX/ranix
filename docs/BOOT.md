@@ -95,10 +95,11 @@ mount is marked read-only; `mount -o remount,rw /`, what every distribution's
 boot does, then makes it writable. A journal left by a crash is replayed at
 boot, as Linux does for a read-only root on a writable disk.
 
-Known limit: Ranix's ext4 has the log armed while `/` is still read-only, so
-an `fsck` of the live root at boot (fstab pass 1) sees a file system in use.
-Give `/` pass 0 in `/etc/fstab` until the driver can switch between read-only
-and read-write.
+While `/` is read-only its ext4 log is at rest, so the `fsck` a distribution
+runs on the live root at boot (fstab pass 1) finds a clean file system and may
+write its verdict. Nothing is written until `/` is made writable. A disk the
+driver cannot keep in order (a feature it does not know, a log it cannot
+replay) stays read-only, whatever a later remount asks for; the log says why.
 
 ## Testing
 

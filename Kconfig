@@ -114,6 +114,19 @@ config SKB_SCM_MAX
 
 endmenu
 
+menu "Modules"
+
+config MODULE_LOAD
+	bool "Load kernel modules from files (experimental, x86_64)"
+	default n
+	help
+	  insmod adds a driver to the running kernel. The file must have been built
+	  for exactly this kernel; Linux's .ko files are not taken. On
+	  other architectures it does nothing. Read
+	  docs/MODULES.md. kernel/module.c.
+
+endmenu
+
 menu "Isolation"
 
 config DOMAIN
@@ -265,6 +278,11 @@ config E1000
 	bool "Intel 8254x network cards (QEMU's and VirtualBox's default)"
 	default y
 
+config IWX
+	bool "Intel AX211 Wi-Fi (its firmware is a file from Intel)"
+	depends on WLAN
+	default y
+
 config R8169
 	bool "Realtek 8168 network cards"
 	default y
@@ -320,5 +338,16 @@ config CLAIM
 config FS_NTFS
 	bool "NTFS"
 	default y
+
+config FS_FUSE
+	bool "FUSE: file systems that are programs (AppImage, sshfs, ntfs-3g)"
+	default y
+
+config BINFMT_MISC
+	bool "binfmt_misc: programs of other formats, by an interpreter"
+	default y
+	help
+	  Rules in /proc/sys/fs/binfmt_misc say which program runs a file that
+	  begins with certain bytes or has a certain extension.
 
 endmenu

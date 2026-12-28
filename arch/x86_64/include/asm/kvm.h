@@ -183,6 +183,7 @@ int  vmx_set_regs(kvm_vcpu_t *v, const struct kvm_regs *r);
 int  vmx_get_sregs(kvm_vcpu_t *v, struct kvm_sregs *s);
 int  vmx_set_sregs(kvm_vcpu_t *v, const struct kvm_sregs *s);
 void vmx_cpu_reset(int cpu);           /* the CPU came back from S3: VMX is off */
+void vmx_cpu_leave(int cpu);           /* another kernel takes the CPU (kexec): out of VMX */
 int  vmx_enter(vmx_gregs_t *g, int launched);   /* vmx_entry.S: 0 after an exit, 1 VMfail */
 void vmx_exit_entry(void);
 

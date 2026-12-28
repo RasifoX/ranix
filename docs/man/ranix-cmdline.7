@@ -83,6 +83,10 @@ The first program inside an initramfs; default
 .B initrd.debug
 List the files unpacked from the initramfs.
 .TP
+.B ranix.nohda
+Leave the HD audio controllers alone: no sound from them. For a machine that
+does not get past their start.
+.TP
 .B ranix.noautomount
 Do not mount the first file system found at
 .I /mnt
@@ -120,6 +124,15 @@ long.
 .TP
 .BI ranix.fontscale= N
 Console font scale 1 to 3; default 1 below 2560x1440, 2 from there.
+.TP
+.BI ranix.fb_pitch= BYTES
+Bytes from one row of pixels to the next in the screen's memory, when the boot
+loader's number is wrong: every line of text is then torn sideways into stripes.
+On a 1366 pixel wide panel try
+.IR 5504 ,
+then
+.IR 5632 .
+On Intel graphics the kernel asks the display itself.
 .TP
 .BI ranix.kbd= MAP
 Keyboard layout of the console, for example

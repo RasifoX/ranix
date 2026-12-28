@@ -11,6 +11,12 @@
  * .config — never the CONFIG_* below. */
 #include <generated/autoconf.h>
 
+/* One defconfig serves every architecture; only x86_64 can place a module
+ * (the Makefile leaves kernel/module.c out by the same rule). */
+#ifndef __x86_64__
+#undef CONFIG_MODULE_LOAD
+#endif
+
 /* IS_ENABLED(CONFIG_FOO): 1 when "CONFIG_FOO=y" (autoconf emits "#define
  * CONFIG_FOO 1"), 0 when unset/=n. Use for code that must still compile when a
  * feature is off; the Makefile separately drops the feature's sources. */

@@ -24,6 +24,12 @@ void filecopy_sync(vm_space_t *vs, uint64_t va, uint64_t len);
 void filecopy_drop(vm_space_t *vs, uint64_t va, uint64_t len);
 /* The file behind the copied page at va, held (fput it), and its offset; or NULL */
 struct vfs_file *filecopy_file_at(vm_space_t *vs, uint64_t va, uint64_t *off);
+/* mremap: [va, va+len) is about to move. begin makes it entries of its own and keeps
+ * write-back out until end (0 or -ENOMEM: nothing changed, no end to call); moved,
+ * with fault_lock held, says where the pages went. */
+int  filecopy_move_begin(vm_space_t *vs, uint64_t va, uint64_t len);
+void filecopy_moved(vm_space_t *vs, uint64_t va, uint64_t len, uint64_t to);
+void filecopy_move_end(void);
 int  filecopy_mkwrite(vm_space_t *vs, uint64_t va, uint64_t pa);
 struct vfs_inode;
 int  filecopy_swap_claim(struct vfs_inode *in);   /* swapon: no shared mapping writes back; sets swapfile */

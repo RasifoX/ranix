@@ -54,7 +54,7 @@ static void mips_fault(arch_context_t *tf, uint32_t exc, int user)
 	int fault_bus = 0;   /* past a regular file's end: SIGBUS, as x86 (c1232) */
 	if (exc == EXC_MOD || exc == EXC_TLBL || exc == EXC_TLBS) {
 		int irqs_on = (tf->status & ST_IE) != 0;
-		int fr = vm_handle_fault_irq(va, exc != EXC_TLBL, irqs_on);
+		int fr = user ? vm_user_fault(va, exc != EXC_TLBL, irqs_on) : vm_handle_fault_irq(va, exc != EXC_TLBL, irqs_on);
 		if (fr == 0) return;
 		fault_bus = fr == VM_FAULT_SIGBUS;
 	}

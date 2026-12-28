@@ -35,6 +35,11 @@ typedef struct {
 
 #define ARCH_SPSR_KERNEL_TASK  0x202UL   /* RFLAGS kernel: IF=1 */
 #define ARCH_SPSR_USER_TASK    0x202UL   /* RFLAGS user:   IF=1 */
+/* The flags ring 3 can set for itself (POPF in the Intel SDM and the AMD APM):
+ * CF PF AF ZF SF TF DF OF NT RF AC ID. A signal frame and a tracer may give
+ * these; IF is always on, IOPL and the virtual-8086 ones always off. */
+#define RFLAGS_USER            0x254DD5UL
+#define RFLAGS_FROM_USER(v)    (((v) & RFLAGS_USER) | ARCH_SPSR_USER_TASK)
 
 /* syscall register convention (x86_64 ABI) */
 #define CTX_SYSCALL_N(ctx)      ((ctx)->rax)
@@ -227,6 +232,8 @@ typedef struct {
 #define SYS_ARCH_IOPL              172
 #define SYS_ARCH_IOPERM            173
 #define SYS_ARCH_MODIFY_LDT        154
+#define SYS_ARCH_SET_THREAD_AREA   205   /* by int $0x80 only, see exceptions_asm.S */
+#define SYS_ARCH_GET_THREAD_AREA   211
 #define SYS_ARCH_SETRLIMIT         160
 #define SYS_ARCH_SYNC              162
 #define SYS_ARCH_MOUNT             165

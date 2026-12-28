@@ -237,7 +237,9 @@ static void ui_destroy(uinput_t *u)
 	if (some) input_dev_sync(u->dev);
 	u->rep_code = 0;
 	input_dev_gone(u->dev);            /* no event comes from it after this */
+	uint64_t f = spin_lock_irq(&u->qlock);   /* a reader looks under it and then sleeps */
 	u->dev = NULL;
+	spin_unlock_irq(&u->qlock, f);
 	u->ready = 0;
 	poll_src_gone(&u->wq);
 }

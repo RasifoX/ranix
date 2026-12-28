@@ -498,6 +498,7 @@ static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec)
     f->inode    = in;
     f->flags    = O_RDWR;
     f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
+    in->born_open = 1;
 
     process_t *p = task_current();
     /* before the fd is visible: a sibling's close drops this count */
@@ -681,6 +682,7 @@ static volatile int dn_used;
 
 static void inotify_deliver_event(const char *path, uint32_t mask, const char *name)
 {
+    path = vfs_path_text(path);
     /* nothing watches this path or its directory's names: done (a rename
      * rewrites watches below it, so it always walks) */
     if ((mask & IN_ALL_EVENTS) != IN_MOVE_SELF && !(name && dn_used) &&
@@ -693,7 +695,7 @@ static void inotify_deliver_event(const char *path, uint32_t mask, const char *n
     path_normalize(p);
     char *np = NULL;
     if ((mask & IN_ALL_EVENTS) == IN_MOVE_SELF && name && (np = kmalloc(PATH_MAX))) {
-        strncpy(np, name, PATH_MAX - 1); np[PATH_MAX - 1] = '\0';
+        strncpy(np, vfs_path_text(name), PATH_MAX - 1); np[PATH_MAX - 1] = '\0';
         path_normalize(np);
         name = np;
     }
@@ -1052,9 +1054,11 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     if (rp) { kfree(kpath); return rp; }
     long ar = access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
     if (ar) { kfree(kpath); return ar; }
-    path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
     vfs_stat_t st;
     uint32_t sdev = vfs_stat(kpath, &st) == 0 ? st.sdev : 0;
+    const char *text = vfs_path_text(kpath);
+    memmove(kpath, text, strlen(text) + 1);
+    path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
     inot_watch_t *nw = kmalloc(sizeof(*nw));
     if (!nw) { kfree(kpath); return -ENOMEM; }
 

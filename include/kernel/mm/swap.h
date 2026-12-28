@@ -44,14 +44,14 @@ int  swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int force);
 int  swap_fault_at(vm_space_t *vs, uint64_t va, int force);   /* swap the page at va in if it is out: 1 in, 0 not out, -1 */
 int  swap_pte_at(vm_space_t *vs, uint64_t va);     /* 1: the page at va is out on swap */
 void swap_in_all(vm_space_t *vs);                  /* read every page vs has out back in (mlockall) */
-int  swap_user_retry(uint64_t uaddr, size_t len);  /* a user access with IRQs off failed: read
-                                                    * the range in with IRQs on; 1: retry it */
+int  user_frame_write(uint64_t to, const void *from, size_t n);  /* a signal frame, IRQs off: 0 or -1 */
 
 /* Reclaim (kernel/mm/reclaim.c) */
 #define RECLAIM_ANON  1   /* may swap anonymous pages (else only caches) */
 int  swap_active(void);                      /* some swap area is on */
 long swap_reclaim(long want, int flags);     /* pages freed */
 long swap_reclaim_cg(void *cg, long want);  /* pages a cgroup at memory.max sent out */
+uint64_t vm_wmark_low(void);                 /* free pages under which kswapd wakes */
 void swap_memory_check(void);                /* fault entry: wake kswapd, reclaim directly when low */
 long swap_pageout(vm_space_t *vs, uint64_t start, uint64_t end);   /* MADV_PAGEOUT; pages swapped */
 extern int vm_swappiness;                    /* /proc/sys/vm/swappiness, 0..200 */

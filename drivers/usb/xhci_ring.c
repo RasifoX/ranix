@@ -38,7 +38,7 @@ static uint64_t ring_push(ring_t *r, uint64_t param, uint32_t status, uint32_t c
 	t->hi = (uint32_t)(param >> 32);
 	t->status = status;
 	__atomic_thread_fence(__ATOMIC_RELEASE);
-	t->control = (ctrl & ~TRB_C) | r->cycle;
+	t->control = ctrl ^ r->cycle;            /* TRB_C in ctrl: not the controller's yet */
 	r->idx++;
 	if (r->idx == RING_TRBS - 1) {
 		/* hit the link TRB: flip its cycle, wrap */
@@ -107,7 +107,7 @@ static int evt_next(xhci_t *x, event_t *ev, uint32_t ms)
 			if (event_route(x, ev)) continue;
 			return 1;
 		}
-		if (usb_now() - t0 > ms * USB_NS_PER_MS) return 0;
+		if (usb_since(t0) > ms * USB_NS_PER_MS) return 0;
 		/* the kernel is not preemptible and this waits on the device: a USB stick
 		 * slow to write kept CPU 0 for seconds and everything queued on it, the
 		 * desktop among them, stood still (Nitro 29a, softlockup cpu0). Only with
@@ -129,6 +129,8 @@ static void ring_doorbell(xhci_t *x, uint32_t slot, uint32_t target)
  * completion event; returns CC and the slot id from the event. */
 static int cmd_exec(xhci_t *x, uint64_t param, uint32_t ctrl, uint8_t *out_slot)
 {
+	int no = fault_cmd(x, ctrl);
+	if (no) return no;
 	uint64_t at = ring_push(&x->cmd, param, 0, ctrl);
 	ring_doorbell(x, 0, 0);
 	event_t ev;

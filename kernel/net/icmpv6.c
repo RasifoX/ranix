@@ -27,7 +27,7 @@ void icmpv6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
         h->checksum = 0;
         h->checksum = ipv6_pseudo_cksum(&reply_src, &reply_dst,
                                         IP6_NH_ICMPV6, skb->data, skb->len);
-        ipv6_tx(dev, skb, &reply_dst, IP6_NH_ICMPV6);
+        ipv6_tx_from(dev, skb, &reply_src, &reply_dst, IP6_NH_ICMPV6, -1, 0);
         return;
     }
 

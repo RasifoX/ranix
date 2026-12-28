@@ -45,6 +45,16 @@ static inline int in6_eq(const in6_addr_t *a, const in6_addr_t *b)
 static inline int in6_is_mcast(const in6_addr_t *a) { return a->s6[0] == 0xff; }
 static inline int in6_is_unspec(const in6_addr_t *a)   /* :: */
 { for (int i = 0; i < 16; i++) if (a->s6[i]) return 0; return 1; }
+/* ::ffff:a.b.c.d, the address an IPv6 socket knows an IPv4 one by (RFC 4291
+ * 2.5.5.2); v4 in host order */
+static inline void in6_set_v4mapped(in6_addr_t *a, uint32_t v4)
+{
+    for (int i = 0; i < 10; i++) a->s6[i] = 0;
+    a->s6[10] = a->s6[11] = 0xff;
+    a->s6[12] = (uint8_t)(v4 >> 24); a->s6[13] = (uint8_t)(v4 >> 16);
+    a->s6[14] = (uint8_t)(v4 >> 8);  a->s6[15] = (uint8_t)v4;
+}
+
 static inline int in6_is_ll(const in6_addr_t *a)     /* fe80::/10 */
 { return a->s6[0] == 0xfe && (a->s6[1] & 0xc0) == 0x80; }
 
@@ -54,6 +64,9 @@ int  ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr)
 /* as ipv6_tx, for a socket: hops its hop limit (-1: the kernel's choice), and
  * mcloop for a multicast that comes back here too when dev is in the group */
 int  ipv6_tx_opt(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop);
+/* the same from the address *src, a checksum made over it */
+int  ipv6_tx_from(netdev_t *dev, skb_t *skb, const in6_addr_t *src, const in6_addr_t *dst,
+                  uint8_t next_hdr, int hops, int mcloop);
 
 /* one's-complement sum over the IPv6 pseudo-header + upper-layer segment */
 uint16_t ipv6_pseudo_cksum(const in6_addr_t *src, const in6_addr_t *dst,
@@ -68,6 +81,8 @@ void ipv6_linklocal_from_mac(const uint8_t mac[6], in6_addr_t *out);
 
 /* pick the source address this device would use to reach dst */
 in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst);
+/* the same for a socket that has the address *own: that one, while it is ours and can be a source */
+in6_addr_t ipv6_src_of(netdev_t *dev, const in6_addr_t *own, const in6_addr_t *dst);
 
 /* reachability gate for connect()/sendto() fast-fail (EHOSTUNREACH) */
 int        ipv6_reachable(netdev_t *dev, const in6_addr_t *dst);
@@ -137,6 +152,20 @@ int        route6_add(net_namespace_t *ns, const route6_t *r, int mode);
  * when it is given; -ESRCH none */
 int        route6_del(net_namespace_t *ns, const route6_t *r, route6_t *gone);
 void       route6_flush_dev(netdev_t *dev);   /* root's routes through dev go */
+void       route6_forget(net_namespace_t *ns, netdev_t *dev);   /* the same in ns, which dev has left */
 void       route6_free(net_namespace_t *ns);  /* the namespace goes */
+
+/* ::ffff:a.b.c.d → a.b.c.d (host order) */
+static inline int in6_v4mapped(const in6_addr_t *a, uint32_t *v4)
+{
+    const uint8_t *b = a->s6;
+    for (int i = 0; i < 10; i++) if (b[i]) return 0;
+    if (b[10] != 0xff || b[11] != 0xff) return 0;
+    *v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | b[15];
+    return 1;
+}
+
+/* A packet for dst that leaves through dev turns round in this machine */
+int ipv6_to_self(netdev_t *dev, const in6_addr_t *dst);
 
 #endif

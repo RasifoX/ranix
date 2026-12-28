@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/sync.h>
@@ -45,6 +46,7 @@ void pmm_hold(void *p)
 	if (!pg || !(pg->flags & PG_MANAGED)) return;
 	__atomic_add_fetch(&pg->refcount, 1, __ATOMIC_RELAXED);
 }
+EXPORT(pmm_hold);
 
 void pmm_pin(void *p)
 {
@@ -121,5 +123,6 @@ long pmm_free_block(uint64_t phys, int order)
 		freed += pmm_free((void *)(phys + i * PAGE_SIZE));
 	return freed;
 }
+EXPORT(pmm_free_block);
 
 uint64_t pmm_free_pages(void) { return buddy_free_pages(); }

@@ -166,6 +166,7 @@ static vfs_fops_t ramfs_fops = {
 	.write = pagefile_write,
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,   /* mappings fault pages in, holding the file */
+	.mmap_pages = pagefile_mmap_pages,
 	.punch_hole = pagefile_punch,
 	.fallocate = pagefile_fallocate,
 	.seek_data = pagefile_seek_data,
@@ -197,6 +198,7 @@ static vfs_inode_t *ramfs_file_new(vfs_inode_t *dir, mode_t mode)
 	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
 	if (!pf) { ramfs_inode_drop(in); return NULL; }
 	in->priv = pf;
+	in->turn = pagefile_turn(pf);
 	in->fops = &ramfs_fops;
 	in->iops = &ramfs_iops;
 	return in;
@@ -364,6 +366,9 @@ static int ramfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
 
 	ramfs_entry_t *e = rd_find(od, old_name);
 	if (!e) return -ENOENT;
+	/* the target may have been made since the caller looked */
+	ramfs_entry_t *dst = rd_find(nd, new_name);
+	if (dst && !S_ISDIR(dst->inode->mode) != !S_ISDIR(e->inode->mode)) return S_ISDIR(e->inode->mode) ? -ENOTDIR : -EISDIR;
 
 	if (old_dir == new_dir) {
 		if (ramfs_unlink_locked(new_dir, new_name) == -39) return -ENOTEMPTY;
@@ -618,6 +623,7 @@ vfs_inode_t *ramfs_create_anon(void)
 	if (!pf) { ramfs_inode_drop(in); return NULL; }
 	pagefile_set_shmem(pf);   /* memfd, shared anonymous memory, SysV shm: Linux's shmem */
 	in->priv = pf;
+	in->turn = pagefile_turn(pf);
 	in->fops = &ramfs_fops;
 	in->iops = &ramfs_iops;
 	/* no name to lose: it goes with the last close */
@@ -635,6 +641,7 @@ static vfs_fops_t ramfs_secret_fops = {
 	.open  = pagefile_open,
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,
+	.mmap_pages = pagefile_mmap_pages,
 	.alloc_bytes = pagefile_alloc_bytes,
 	.mmap_cacheable = 1,
 };

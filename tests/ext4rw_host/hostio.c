@@ -9,6 +9,7 @@
  *                       linux (as csum, on a disk Linux mounted), mountonly (a
  *                       mount that must replay the log, one change, unmount)
  *   EXT4RW_CRASH=n      end the run at the n-th commit, half written home
+ *   EXT4RW_BADAT=byte   writes that cover this byte of the image fail
  *   EXT4RW_LOG=FILE     every write, flush and promise in order, for cutpower.c */
 #define _GNU_SOURCE
 #include <stdarg.h>
@@ -79,6 +80,8 @@ void host_power_off(int failed)
 int host_io(int write, uint64_t off, void *buf, uint64_t len)
 {
 	if (off + len > img_size) return -5;
+	const char *bad = write ? getenv("EXT4RW_BADAT") : NULL;
+	if (bad && strtoull(bad, NULL, 10) - off < len) return -5;
 	if (write) {
 		log_watch(buf);
 		unflushed++;
@@ -159,7 +162,8 @@ int main(int argc, char **argv)
 	if (!strncmp(argv[2], "ext:", 4)) { stage_name = argv[2] + 4; argv[2] = "ext"; }
 	if (!strncmp(argv[2], "attr:", 5)) { stage_name = argv[2] + 5; argv[2] = "attr"; }
 	int mode = !strcmp(argv[2], "attr") ? 7 : !strcmp(argv[2], "ext") ? 6 :!strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 :
-	           !strcmp(argv[2], "linux") ? 3 : !strcmp(argv[2], "mountonly") ? 4 : !strcmp(argv[2], "badlog") ? 5 : -1;
+	           !strcmp(argv[2], "linux") ? 3 : !strcmp(argv[2], "mountonly") ? 4 : !strcmp(argv[2], "badlog") ? 5 :
+	           !strcmp(argv[2], "askro") ? 8 : !strcmp(argv[2], "askro-fixed") ? 9 : -1;
 	if (mode < 0) { fprintf(stderr, "ext4rw: mode %s?\n", argv[2]); return 2; }
 	img_fd = open(argv[1], O_RDWR);
 	if (img_fd < 0) { perror(argv[1]); return 2; }

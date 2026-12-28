@@ -51,7 +51,8 @@
 #define ROUNDS       8            /* runs in a row for what others keep queueing; then it is the net thread's */
 #define FULL_NS      2000000ULL   /* full queues are waited on this long, then the packet is dropped */
 #define LOOK_NS      10000ULL     /* between two looks at what the device has sent meanwhile: it needs about 1 us for one */
-#define STANDS_NS    1000000000ULL   /* packets wait and none is sent for this long: the driver is started again */
+#define STANDS_NS    100000000ULL    /* packets wait and none is sent for this long: the driver is started again. Twice as */
+#define STANDS_MAX   8000000000ULL   /* long each time that did not help, up to this: a peer may hold a device back */
 
 typedef struct nic {
 	netdev_t    *dev;
@@ -69,8 +70,9 @@ typedef struct nic {
 	skb_t       *late, **late_end;        /* packets the ring had no room for, the oldest first */
 	volatile uint32_t poll_next;          /* the net thread waits for the driver: senders leave it to that one */
 	uint32_t     still_tail;              /* tx_tail when it was last seen to move, or nothing waited; and when */
-	uint64_t     still_ns;
+	uint64_t     still_ns, stands_ns;     /* ... and how long it may stand from then on */
 	uint8_t      bus, devn, fn;
+	uint8_t      loaded;                  /* its driver came from a file: outside is the only place it has */
 	virtio_pci_t vp;
 } nic_t;
 
@@ -275,7 +277,12 @@ static int tx_stands(nic_t *n)
 {
 	uint64_t now = mono_ns();
 	uint32_t tail = __atomic_load_n(&n->tx_tail, __ATOMIC_ACQUIRE);
-	if (tail == n->still_tail && tail != tx_queued(n)) return now - n->still_ns > STANDS_NS;
+	if (tail == n->still_tail && tail != tx_queued(n)) {
+		if (now - n->still_ns <= n->stands_ns) return 0;
+		if (n->stands_ns < STANDS_MAX) n->stands_ns *= 2;
+		return 1;
+	}
+	n->stands_ns = STANDS_NS;
 	n->still_tail = tail;
 	n->still_ns = now;
 	return 0;
@@ -287,7 +294,7 @@ static void nic_poll(netdev_t *dev)
 {
 	nic_t *n = dev->nic;
 	if (!domain_enterable()) return;     /* the idle loop looks too; the thread is woken by the interrupt */
-	if (tx_stands(n)) { domain_reject(n->d, "sent nothing for a second"); return; }
+	if (tx_stands(n)) { domain_reject(n->d, "sends nothing"); return; }
 	int64_t more = 1;
 	uint32_t got = 0;
 	for (int i = 0; more && i < ROUNDS; i++) {
@@ -359,9 +366,18 @@ static void nic_show(void *priv, kout_t *o)
 	kout_c(o, '\n');
 }
 
+static const domain_ops_t nic_loaded_ops = { .quiet = nic_quiet, .dma_on = nic_dma_on, .up = nic_up, .show = nic_show };
 static const domain_ops_t nic_domain_ops = {
 	.quiet = nic_quiet, .dma_on = nic_dma_on, .up = nic_up, .inside = nic_inside, .show = nic_show,
 };
+
+/* What a driver has besides its device's registers. 0 or -errno. */
+static int nic_grants(nic_t *n)
+{
+	int r = domain_grant(n->d, DOM_GRANT_SHARED, NIC_TAG_RING, VIRT_TO_PHYS(n->ring), PAGE_SIZE);
+	if (!r) r = domain_grant(n->d, DOM_GRANT_DMA, NIC_TAG_POOL, n->env.pool_bus, (NTX + NRX) * NIC_SLOT);
+	return r ? r : domain_grant(n->d, DOM_GRANT_DMA, NIC_TAG_MEM, n->env.mem_bus, MEM_BYTES);
+}
 
 /* The driver, with everything it needs granted; not started. 0 or -errno. */
 static int nic_domain(nic_t *n)
@@ -377,9 +393,7 @@ static int nic_domain(nic_t *n)
 	if (!d) return -ENOMEM;
 	domain_set_ops(d, &nic_domain_ops, n);
 	domain_place(d, 1);
-	int r = domain_grant(d, DOM_GRANT_SHARED, NIC_TAG_RING, VIRT_TO_PHYS(n->ring), PAGE_SIZE);
-	if (!r) r = domain_grant(d, DOM_GRANT_DMA, NIC_TAG_POOL, n->env.pool_bus, (NTX + NRX) * NIC_SLOT);
-	if (!r) r = domain_grant(d, DOM_GRANT_DMA, NIC_TAG_MEM, n->env.mem_bus, MEM_BYTES);
+	int r = nic_grants(n);
 	for (uint32_t i = 0; i < NIC_REGS && !r; i++)
 		r = domain_grant(d, DOM_GRANT_MMIO, NIC_TAG_REG + i, regs[i], n->env.reg_len[i]);
 	return r;
@@ -408,22 +422,24 @@ static int nic_registers(nic_t *n)
 	return -ENODEV;
 }
 
-/* dev's function from the driver it has to this one: memory, registers,
- * interrupt; the new driver is not started. Once for each device. NULL: it
- * stays with the driver it has. In the net thread, no poll running. Packets to
- * send wait on the new ring from before the old driver lets go of the device. */
-static nic_t *nic_take(netdev_t *dev)
+/* The memory a driver works with, for the device at where (as netdev_t.sysfs_pci
+ * less one) of dev. NULL: there is none. */
+static nic_t *nic_alloc(netdev_t *dev, int where)
 {
 	_Static_assert(sizeof(nic_ring_t) <= PAGE_SIZE && MEM_BYTES == PAGE_SIZE << 3 && (NTX + NRX) * NIC_SLOT == PAGE_SIZE << 8,
 	               "the blocks allocated here");
-	int where = dev->sysfs_pci - 1;
-	if (where < 0 || !virtio_net_pci_owns(dev)) return NULL;
 	nic_t *n = kmalloc(sizeof *n);
-	if (!n) return NULL;
-	memset(n, 0, sizeof *n);
 	void *ring = buddy_alloc(0), *mem = buddy_alloc(3), *pool = buddy_alloc(8);
-	if (!ring || !mem || !pool) goto fail;
+	if (!n || !ring || !mem || !pool) {
+		kfree(n);
+		if (ring) buddy_free((uint64_t)ring, 0);
+		if (mem) buddy_free((uint64_t)mem, 3);
+		if (pool) buddy_free((uint64_t)pool, 8);
+		return NULL;
+	}
+	memset(n, 0, sizeof *n);
 	n->dev = dev;
+	n->stands_ns = STANDS_NS;
 	n->bus = (uint8_t)(where >> 8);
 	n->devn = (uint8_t)(where >> 3) & 31;
 	n->fn = (uint8_t)where & 7;
@@ -436,8 +452,32 @@ static nic_t *nic_take(netdev_t *dev)
 	n->env = (nic_env_t){ .ring = n->ring, .ntx = NTX, .nrx = NRX, .pool = n->pool, .pool_bus = (uint64_t)pool,
 	                      .mem = (uint8_t *)PHYS_TO_VIRT(mem), .mem_bus = (uint64_t)mem, .mem_len = MEM_BYTES,
 	                      .dma_on = nic_dma_on, .cookie = n };
+	memset(n->env.mem, 0, MEM_BYTES);
 	n->late_end = &n->late;
-	if (nic_registers(n) != 0 || nic_domain(n) != 0) goto fail;
+	return n;
+}
+
+/* One whose driver never started */
+static void nic_free(nic_t *n)
+{
+	domain_free(n->d);
+	buddy_free(VIRT_TO_PHYS(n->ring), 0);
+	buddy_free(n->env.mem_bus, 3);
+	buddy_free(n->env.pool_bus, 8);
+	kfree(n);
+}
+
+/* dev's function from the driver it has to this one: memory, registers,
+ * interrupt; the new driver is not started. Once for each device. NULL: it
+ * stays with the driver it has. In the net thread, no poll running. Packets to
+ * send wait on the new ring from before the old driver lets go of the device. */
+static nic_t *nic_take(netdev_t *dev)
+{
+	int where = dev->sysfs_pci - 1;
+	if (where < 0 || !virtio_net_pci_owns(dev)) return NULL;
+	nic_t *n = nic_alloc(dev, where);
+	if (!n) return NULL;
+	if (nic_registers(n) != 0 || nic_domain(n) != 0) { nic_free(n); return NULL; }
 	dev->nic = n;
 	netdev_set_flush(dev, nic_flush);
 	__atomic_store_n(&dev->tx, nic_tx, __ATOMIC_RELEASE);
@@ -446,13 +486,6 @@ static nic_t *nic_take(netdev_t *dev)
 	if (pci_msix_attach(n->bus, n->devn, n->fn, 0, nic_irq, "virtio-net") < 0)
 		kprintf(KERN_WARN "%s: no interrupt to be had, looked at every 10 ms\n", dev->name);
 	return n;
-fail:
-	domain_free(n->d);
-	kfree(n);
-	if (ring) buddy_free((uint64_t)ring, 0);
-	if (mem) buddy_free((uint64_t)mem, 3);
-	if (pool) buddy_free((uint64_t)pool, 8);
-	return NULL;
 }
 
 typedef struct { const char *name; int inside; uint64_t us; } move_t;
@@ -467,6 +500,7 @@ static int nic_move_work(void *arg)
 	if (!dev) return -ENODEV;
 	nic_t *n = dev->tx == nic_tx ? dev->nic : NULL;
 	int was = n ? domain_inside(n->d) : 1;
+	if (n && n->loaded && m->inside) return -EOPNOTSUPP;
 	if (n && was == m->inside) return 0;
 	uint64_t t0 = mono_ns();
 	if (n) domain_stop(n->d);
@@ -489,9 +523,153 @@ static int nic_move(const char *name, int out)
 	move_t m = { name, !out, 0 };
 	int r = net_thread_run(nic_move_work, &m);
 	const char *to = out ? "outside the kernel" : "in the kernel";
-	if (r) kprintf(KERN_ERR "%s: driver does not run %s (%d)\n", name, to, r);
+	if (r && r != -ENODEV) kprintf(KERN_ERR "%s: driver does not run %s (%d)\n", name, to, r);
 	else if (m.us) kprintf(KERN_INFO "%s: driver runs %s, moved in %lu us\n", name, to, (unsigned long)m.us);
 	return r;
 }
 
-void nic_init(void) { domains_set_mover(nic_move); }
+/* ── drivers from files (insmod) ──────────────────────────────
+ * A file is a domain image that says which cards it drives (dom_driver_t). Each
+ * one of them that no driver has gets a domain of its own and a network device.
+ * The file is code nobody here has seen: it runs outside the kernel or not at
+ * all, and is given the card's registers whole pages at a time, never the ones
+ * with the interrupt table. What it can do is what docs/DOMAINS.md says of a
+ * driver without an IOMMU. */
+#define REGION_MAX (16ULL << 20)
+
+typedef struct loaded {
+	struct loaded *next;
+	domain_image_t img;
+	dom_driver_t   drv;
+	int            devices;
+} loaded_t;
+static loaded_t *loaded_list;            /* those that drive something: they stay */
+static mutex_t   loaded_lock = MUTEX_INIT;
+static loaded_t *loading;                /* the one pci_register_driver probes for, under the lock */
+
+/* The memory regions the driver asks for. 0 or -errno. */
+static int loaded_regions(nic_t *n, const dom_driver_t *drv)
+{
+	uint64_t tp = 0;
+	uint32_t tl = 0, tag = NIC_TAG_REG;
+	(void)pci_msix_table(n->bus, n->devn, n->fn, &tp, &tl);
+	for (int i = 0; i < 6; i++) {
+		uint64_t at, size;
+		uint32_t flags;
+		if (!(drv->bars & (1u << i))) continue;
+		if (tag >= NIC_TAG_REG + NIC_REGS || pci_func_resource(pci_func_index(n->bus, n->devn, n->fn), i, &at, &size, &flags) ||
+		    !(flags & PCI_RES_MEM) || !at || !size) return -ENODEV;
+		/* a page shared with another device, or with this one's interrupt table, is not given away */
+		if (((at | size) & (PAGE_SIZE - 1)) || size > REGION_MAX || (tl && at < tp + tl && tp < at + size)) return -EPERM;
+		int r = domain_grant(n->d, DOM_GRANT_MMIO, tag++, at, size);
+		if (r) return r;
+	}
+	return tag == NIC_TAG_REG || drv->bars >> 6 ? -EINVAL : 0;
+}
+
+static int loaded_probe(const pci_fn_t *f)
+{
+	loaded_t *l = loading;
+	int where = f->bus << 8 | f->dev << 3 | f->fn, vec = -1, r = -ENOMEM;
+	/* an Ethernet card and nothing else: some of the kernel's own drivers (IDE,
+	 * the boot screen, one of the wifi ones) do not say what they hold */
+	if (pci_read32(f->bus, f->dev, f->fn, 0x08) >> 16 != 0x0200) return -ENODEV;
+	netdev_t *dev = kmalloc(sizeof *dev);
+	if (!dev) return r;
+	memset(dev, 0, sizeof *dev);
+	nic_t *n = nic_alloc(dev, where);
+	if (!n) { kfree(dev); return r; }
+	n->loaded = 1;
+	netdev_alloc_name(dev, "eth");
+	n->d = domain_new_from(dev->name, &l->img);
+	if (n->d) {
+		domain_set_ops(n->d, &nic_loaded_ops, n);
+		r = nic_grants(n);
+		if (!r) r = loaded_regions(n, &l->drv);
+	}
+	if (r) {
+		nic_free(n);
+		kfree(dev);
+		kprintf(KERN_ERR "%s: %02x:%02x.%u cannot be given to it (%d)\n", l->drv.name, f->bus, f->dev, f->fn, r);
+		return r;
+	}
+	pci_write16(f->bus, f->dev, f->fn, PCI_COMMAND, (uint16_t)(pci_read16(f->bus, f->dev, f->fn, PCI_COMMAND) | PCI_CMD_MEM));
+	if (pci_find_cap(f->bus, f->dev, f->fn, PCI_CAP_MSIX)) vec = pci_msix_attach(f->bus, f->dev, f->fn, 0, nic_irq, l->drv.name);
+	l->devices++;                                /* from here on its image is in use: a domain that was started is not taken apart */
+	r = domain_start(n->d);
+	if (r == 0 && !(n->ring->mac[0] & 1)) memcpy(dev->mac, n->ring->mac, 6);
+	if (r || !(dev->mac[0] | dev->mac[1] | dev->mac[2] | dev->mac[3] | dev->mac[4] | dev->mac[5])) {
+		domain_stop(n->d);
+		if (vec >= 0) pci_msix_detach(f->bus, f->dev, f->fn, vec);
+		kprintf(KERN_ERR "%s: %02x:%02x.%u does not start (%d)\n", l->drv.name, f->bus, f->dev, f->fn, r);
+		return -EIO;
+	}
+	dev->tx = nic_tx;
+	dev->poll = nic_poll;
+	dev->nic = n;
+	dev->rx_lock = (spinlock_t)SPINLOCK_INIT;
+	dev->sysfs_pci = 1 + where;
+	netdev_set_flush(dev, nic_flush);
+	net_register(dev);
+	kprintf(KERN_INFO "%s: %04x:%04x at %02x:%02x.%u is %s, driver outside the kernel, %s\n", l->drv.name, f->vendor, f->device,
+	        f->bus, f->dev, f->fn, dev->name, vec >= 0 ? "msi-x" : "looked at every 10 ms");
+	return 0;
+}
+
+int domain_driver_load(unsigned char *elf, size_t len)
+{
+	loaded_t *l = kmalloc(sizeof *l);
+	if (!l) return -ENOMEM;
+	memset(l, 0, sizeof *l);
+	int r = domain_driver_read(elf, len, &l->drv);
+	if (!r && l->drv.kind != DOM_DRIVER_NET) r = -ENOEXEC;
+	if (r) { kfree(l); return r; }
+	l->img = (domain_image_t){ l->drv.name, elf, len };
+	pci_id_t ids[DOM_DRIVER_IDS + 1];
+	memset(ids, 0, sizeof ids);
+	for (int i = 0; i < DOM_DRIVER_IDS && l->drv.id[i].vendor; i++) ids[i] = (pci_id_t){ l->drv.id[i].vendor, l->drv.id[i].device };
+	const pci_driver_t drv = { l->drv.name, ids, loaded_probe, 0 };
+	mutex_lock(&loaded_lock);
+	for (loaded_t *o = loaded_list; o && !r; o = o->next)
+		if (strcmp(o->drv.name, l->drv.name) == 0) r = -EEXIST;
+	int took = 0;
+	if (!r) {
+		loading = l;
+		took = pci_register_driver(&drv);
+		loading = NULL;
+		if (!took) r = -ENODEV;
+	}
+	if (took) { l->next = loaded_list; loaded_list = l; }
+	mutex_unlock(&loaded_lock);
+	if (r && !l->devices) kfree(l);
+	else if (r) return 1;                        /* a domain that failed keeps the image */
+	return r;
+}
+
+int domain_drivers_report(char *buf, size_t sz)
+{
+	kout_t o;
+	kout_init(&o, buf, sz);
+	mutex_lock(&loaded_lock);
+	for (loaded_t *l = loaded_list; l; l = l->next) {
+		kout_s(&o, l->drv.name);
+		kout_c(&o, ' ');
+		kout_u(&o, l->img.len);
+		kout_c(&o, ' ');
+		kout_u(&o, (uint64_t)l->devices);
+		kout_s(&o, " - Live 0x0000000000000000\n");
+	}
+	mutex_unlock(&loaded_lock);
+	return (int)o.len;
+}
+
+int domain_driver_loaded(const char *name)
+{
+	mutex_lock(&loaded_lock);
+	loaded_t *l = loaded_list;
+	while (l && strcmp(l->drv.name, name) != 0) l = l->next;
+	mutex_unlock(&loaded_lock);
+	return l != NULL;
+}
+
+void nic_init(void) { domains_add_mover(nic_move); }

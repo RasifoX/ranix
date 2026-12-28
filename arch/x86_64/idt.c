@@ -4,6 +4,9 @@
  */
 #include <asm/idt.h>
 #include <uapi/types.h>
+#include <kernel/lib/string.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/mm/mmu.h>
 
 struct idt_entry {
 	uint16_t offset_lo;
@@ -89,4 +92,24 @@ void idt_load(void)
 		.base  = (uint64_t)idt,
 	};
 	__asm__ volatile("lidt %0" :: "m"(idtr));
+}
+
+/* Take every interrupt that waits now with take(), whatever its vector: what
+ * another kernel (kexec) left pending has no gate here. IRQs are off, before
+ * and after. */
+void idt_take_all(void (*take)(void))
+{
+	uint64_t pg = (uint64_t)(uintptr_t)buddy_alloc(0);
+	if (!pg) return;
+	struct idt_entry *t = (struct idt_entry *)PHYS_TO_VIRT(pg), keep = idt[255];
+	struct idtr now, tmp;
+	idt_set_gate(255, take, 0x8E);
+	memcpy(t, idt, sizeof idt);
+	for (int i = 32; i < 255; i++) t[i] = t[255];
+	idt[255] = keep;
+	__asm__ volatile("sidt %0" : "=m"(now));
+	tmp = now;
+	tmp.base = (uint64_t)t;
+	__asm__ volatile("lidt %0; sti; nop; nop; cli; lidt %1" :: "m"(tmp), "m"(now) : "memory");
+	buddy_free(pg, 0);
 }

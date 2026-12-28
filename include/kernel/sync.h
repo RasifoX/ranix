@@ -18,12 +18,18 @@
  * sees the lock free takes the next ticket (spin_no_line, kernel/sync.c). */
 typedef struct {
 	volatile uint32_t head;    /* now serving */
-	volatile uint32_t tail;    /* next ticket */
-	volatile int      owner;   /* cpu_id of holder while locked; -1 when free */
 	volatile uint32_t use;     /* how it has been taken: in an interrupt, with IRQs on (sync.c) */
+	union {
+		struct {
+			volatile uint32_t tail;    /* next ticket */
+			volatile uint32_t owner;   /* who took it last, and with which ticket (spin_mark):
+			                            * its holder while that ticket is served */
+		};
+		volatile uint64_t word;            /* both, taken in one exchange */
+	};
 } spinlock_t;
 
-#define SPINLOCK_INIT  { 0, 0, -1, 0 }
+#define SPINLOCK_INIT  { 0, 0, { { 0, 0 } } }
 
 /* Set by a panic once every other CPU has halted: one CPU is left, with IRQs
  * off, so there is nobody to exclude, and a lock a halted CPU (or the fault
@@ -78,13 +84,12 @@ void     spin_unlock_irq(spinlock_t *l, uint64_t flags);
  * Only usable from task context (not interrupt handlers).
  */
 typedef struct {
-	spinlock_t    guard;
 	volatile int  locked;
 	void         *owner;   /* task_t* of current holder, NULL if free */
 	void         *owner_at; /* where it was taken: to name a stuck holder */
 } mutex_t;
 
-#define MUTEX_INIT  { SPINLOCK_INIT, 0, 0 }
+#define MUTEX_INIT  { 0, 0, 0 }
 
 void mutex_lock(mutex_t *m);
 /* Ranix kill-always-wins: like mutex_lock, but gives up with -EINTR (-4) once the

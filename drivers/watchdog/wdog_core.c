@@ -394,6 +394,14 @@ void watchdog_sleep(void)
 	wd_hw->halt();
 }
 
+/* The system ends here, by a restart, a power-off or a jump to another kernel.
+ * The timer counts on over a reset and nobody after us knows of it: it would
+ * reset the boot menu or the next system. Any context, a panic's too. */
+void watchdog_off(void)
+{
+	watchdog_sleep();
+}
+
 void watchdog_wake(void)
 {
 	if (!wd_armed) return;

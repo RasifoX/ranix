@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# Have the next start, and only that one, be Ranix. See ranix-try --help.
+set -e
+. /usr/lib/ranix-kernel/common.sh
+
+usage() {
+	cat <<'EOF'
+Usage: ranix-try [-- OPTION...]   the next start of this computer is Ranix
+       ranix-try --cancel         it is not, after all
+       ranix-try --status         what is set now, and how the last try went
+
+Only one start is changed; the one after it is Linux again. When Ranix panics,
+hangs, or has not reached the login after 5 minutes, the computer starts again
+by itself and Linux writes /var/log/ranix-kernel/report.txt.
+Ranix uses this computer's real / (and /boot) and writes to it, as Linux does.
+OPTIONs go to the kernel's command line for that one start (docs/BOOT.md).
+EOF
+}
+
+status() {
+	next=$(env_get next_entry)
+	case $next in
+	ranix-*) say "The next start is Ranix ${next#ranix-}, once." ;;
+	*)
+		if [ "$(env_get ranix_default)" = "ranix-$(ranix_version)" ]; then say "Ranix $(ranix_version) is the default (ranix-keep)."
+		else say "The next start is what GRUB starts by default, not Ranix."; fi ;;
+	esac
+	if build_is_good; then say "This Ranix, $(ranix_version), has reached the login on this computer."
+	else say "This Ranix, $(ranix_version), has not reached the login on this computer yet."; fi
+	if [ -f "$RANIX_REPORT" ]; then say "There is a report of a start that failed: $RANIX_REPORT"; fi
+}
+
+case ${1-} in
+-h|--help) usage; exit 0 ;;
+--status) need_root; status; exit 0 ;;
+--cancel)
+	need_root
+	case $(env_get next_entry) in ranix-*) env_unset next_entry ;; esac
+	env_unset ranix_args
+	status
+	exit 0 ;;
+--) shift ;;
+'') ;;
+*) usage >&2; exit 2 ;;
+esac
+
+need_root
+check_startable
+case "$*" in
+*[!A-Za-z0-9\ ._:,/=+@%-]*) die "an option has a character that GRUB would read as its own" ;;
+esac
+if [ -n "$*" ]; then env_set "ranix_args=$*"; else env_unset ranix_args; fi
+grub-reboot "ranix-$version"
+[ "$(env_get next_entry)" = "ranix-$version" ] || die "GRUB's state did not take the change; the next start is Linux"
+sync
+say "The next start of this computer is Ranix $version, once. After that it is Linux again."
+say "Ranix uses the real / of this computer (and /boot) and writes to it. Other disks and"
+say "partitions stay read-only."
+if mountpoint -q /home; then
+	say "/home is a partition of its own here, so it is read-only too, and a desktop may not let you log in."
+fi
+say "Restart when you are ready: systemctl reboot (to change your mind: ranix-try --cancel)"

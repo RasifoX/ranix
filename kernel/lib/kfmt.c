@@ -4,6 +4,7 @@
  */
 /* printf into a buffer: the names, sysfs files and uevent keys of devices that
  * come and go are built from many small numbers and strings. */
+#include <kernel/export.h>
 #include <kernel/lib/kfmt.h>
 
 typedef struct { char *b; size_t cap, n; } out_t;
@@ -83,6 +84,7 @@ int kvsnprintf(char *buf, size_t cap, const char *fmt, __builtin_va_list ap)
 	if (cap) buf[o.n] = 0;
 	return (int)o.n;
 }
+EXPORT(kvsnprintf);
 
 int ksnprintf(char *buf, size_t cap, const char *fmt, ...)
 {
@@ -92,3 +94,4 @@ int ksnprintf(char *buf, size_t cap, const char *fmt, ...)
 	__builtin_va_end(ap);
 	return n;
 }
+EXPORT(ksnprintf);

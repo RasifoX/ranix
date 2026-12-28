@@ -9,6 +9,7 @@
  * provides this header with the same names; common code includes it through
  * <kernel/hal.h> and never tests which architecture it is built for. */
 
+#include <kernel/config.h>
 #include <uapi/types.h>
 #include <asm/context.h>
 
@@ -31,6 +32,9 @@ static inline void arch_clean_dcache(uintptr_t va, size_t len) { (void)va; (void
 /* Interrupts off and back. STI or CLI by the saved flag, not POPF, which is
  * microcoded and costs as much as a locked instruction. */
 #define ARCH_IRQ_INLINE 1
+/* Only a store and a later load can pass each other here, and no locked instruction */
+#define ARCH_STRONG_ORDER 1
+
 static inline uint64_t arch_irq_save(void)
 {
 	uint64_t flags;
@@ -82,6 +86,17 @@ int arch_hw_random64(uint64_t *out);
 /* the lowest kernel virtual address: a pointer below it is not the kernel's */
 #define ARCH_KERNEL_VA_MIN 0xFFFF000000000000UL
 #define ARCH_IOREMAP_BASE  0xFFFFFFFFC0000000UL
+#ifdef CONFIG_MODULE_LOAD
+/* Code of modules (kernel/module.c): the end of ioremap's window, so that a signed
+ * 32-bit distance reaches from any of it to any of the kernel's image. */
+#define ARCH_MODULE_BASE   0xFFFFFFFFEF000000UL
+#define ARCH_MODULE_SIZE   (256UL << 20)
+#define ARCH_IOREMAP_END   ARCH_MODULE_BASE
+#endif
+/* kernel/mm/vmap.c: one entry of the top table, above the direct map */
+#define ARCH_VMAP_BASE     0xFFFF900000000000UL
+#define ARCH_VMAP_SIZE     (1UL << 39)
+#define ARCH_VMAP_TOP_SPAN (1UL << 39)
 
 /* a core file's NT_PRSTATUS registers: how many, and filled from a saved
  * user context in the order the arch's user_regs_struct has them */

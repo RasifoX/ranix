@@ -42,7 +42,9 @@
 typedef struct {
 	uint64_t *blocks;   /* physical base of each 2 MB block; 0: a hole (PUNCH_HOLE) */
 	uint64_t  nblocks;  /* allocated blocks */
+	uint64_t  cap;      /* entries blocks has room for */
 	uint64_t  size;     /* logical size in bytes */
+	vfs_turn_t turn;    /* of what moves its end */
 } hugetlbfs_file_t;
 
 typedef struct hugetlbfs_entry {
@@ -83,45 +85,82 @@ static vfs_inode_t *hugetlbfs_inode_alloc(mode_t mode)
 	return in;
 }
 
+/* blocks, nblocks, cap and size of every file change under this lock. A block
+ * is taken from and given back to the pool outside it. */
+static spinlock_t hf_lock = SPINLOCK_INIT;
+
+static uint64_t block_new(void)
+{
+	uint64_t blk = huge2m_alloc();
+	if (blk) memset((void *)PHYS_TO_VIRT(blk), 0, HUGE_2M_SIZE);
+	return blk;
+}
+
 /* Grow/shrink a file's huge-page backing to cover `bytes` (rounded up to 2 MB).
  * Returns 0 or -ENOSPC when the pool is exhausted. */
 static int file_resize(hugetlbfs_file_t *hf, uint64_t bytes)
 {
 	uint64_t want = (bytes + HUGE_2M_SIZE - 1) / HUGE_2M_SIZE;
+	uint64_t *nb = NULL;
 
-	if (want > hf->nblocks) {
-		uint64_t *nb = kmalloc((size_t)want * sizeof(uint64_t));
+	if (want > hf->cap) {
+		nb = kmalloc((size_t)want * sizeof(uint64_t));
 		if (!nb) return -ENOSPC;
-		if (hf->blocks) memcpy(nb, hf->blocks, (size_t)hf->nblocks * sizeof(uint64_t));
-		kfree(hf->blocks);
+	}
+	uint64_t f = spin_lock_irq(&hf_lock);
+	if (want > hf->cap) {
+		if (hf->nblocks) memcpy(nb, hf->blocks, (size_t)hf->nblocks * sizeof(uint64_t));
+		uint64_t *old = hf->blocks;
 		hf->blocks = nb;
-		while (hf->nblocks < want) {
-			uint64_t blk = huge2m_alloc();
-			if (!blk) return -ENOSPC;
-			memset((void *)PHYS_TO_VIRT(blk), 0, HUGE_2M_SIZE);
-			hf->blocks[hf->nblocks++] = blk;
+		hf->cap = want;
+		nb = old;
+	}
+	while (hf->nblocks != want) {
+		uint64_t blk;
+		if (hf->nblocks > want) {
+			blk = hf->blocks[--hf->nblocks];   /* a hole's 0: nothing */
+			if (hf->size > hf->nblocks * HUGE_2M_SIZE) hf->size = hf->nblocks * HUGE_2M_SIZE;
+			spin_unlock_irq(&hf_lock, f);
+		} else {
+			spin_unlock_irq(&hf_lock, f);
+			blk = block_new();
+			if (!blk) { kfree(nb); return -ENOSPC; }
+			f = spin_lock_irq(&hf_lock);
+			if (hf->nblocks < want) { hf->blocks[hf->nblocks++] = blk; blk = 0; }
+			spin_unlock_irq(&hf_lock, f);
 		}
-	} else if (want < hf->nblocks) {
-		while (hf->nblocks > want)
-			huge2m_free(hf->blocks[--hf->nblocks]);   /* a hole's 0: nothing */
+		huge2m_free(blk);
+		f = spin_lock_irq(&hf_lock);
 	}
 	hf->size = bytes;
+	spin_unlock_irq(&hf_lock, f);
+	kfree(nb);
 	return 0;
 }
 
-/* Block i of the file, a hole filled from the pool first (zeroed); 0 when the
- * pool is dry. As Linux, a page comes back where it was punched out once it is
- * written or touched through a mapping. */
-static uint64_t file_block(hugetlbfs_file_t *hf, uint64_t i)
+/* The 4 KB page of the file at byte off, with a reference for the caller
+ * (pmm_free drops it); 0 past the blocks. A hole gives 0 too, or with fill a
+ * block from the pool first (zeroed; 0 when the pool is dry). As Linux, a page
+ * comes back where it was punched out once it is written or touched through a
+ * mapping. */
+static uint64_t file_page(hugetlbfs_file_t *hf, uint64_t off, int fill)
 {
-	if (i >= hf->nblocks) return 0;
-	if (!hf->blocks[i]) {
-		uint64_t blk = huge2m_alloc();
-		if (!blk) return 0;
-		memset((void *)PHYS_TO_VIRT(blk), 0, HUGE_2M_SIZE);
-		hf->blocks[i] = blk;
+	uint64_t i = off / HUGE_2M_SIZE, fresh = 0, pa = 0;
+	for (;;) {
+		uint64_t f = spin_lock_irq(&hf_lock);
+		int in = i < hf->nblocks;
+		if (in && !hf->blocks[i] && fresh) { hf->blocks[i] = fresh; fresh = 0; }
+		if (in && hf->blocks[i]) {
+			pa = hf->blocks[i] + (off % HUGE_2M_SIZE & ~(uint64_t)(PAGE_SIZE - 1));
+			pmm_hold((void *)pa);
+		}
+		spin_unlock_irq(&hf_lock, f);
+		if (pa || !in || !fill || fresh) break;
+		fresh = block_new();
+		if (!fresh) break;
 	}
-	return hf->blocks[i];
+	huge2m_free(fresh);
+	return pa;
 }
 
 static void file_free(hugetlbfs_file_t *hf)
@@ -137,28 +176,23 @@ static void file_free(hugetlbfs_file_t *hf)
 static ssize_t hugetlbfs_read(vfs_file_t *f, void *buf, size_t len)
 {
 	hugetlbfs_file_t *hf = f->inode->priv;
-	if (!hf || f->pos >= (off_t)hf->size) return 0;
-	uint64_t avail = hf->size - (uint64_t)f->pos;
-	if (len > avail) len = (size_t)avail;
-	uint64_t pos = (uint64_t)f->pos, done = 0;
+	off_t at = *(volatile off_t *)&f->pos;        /* once: threads share the file */
+	uint64_t size = hf ? *(volatile uint64_t *)&hf->size : 0;
+	if (at < 0 || (uint64_t)at >= size) return 0;
+	if (len > size - (uint64_t)at) len = (size_t)(size - (uint64_t)at);
+	size_t done = 0;
 	while (done < len) {
-		uint64_t blk = pos / HUGE_2M_SIZE, boff = pos % HUGE_2M_SIZE;
-		uint64_t n = HUGE_2M_SIZE - boff;
-		if (n > len - done) n = len - done;
-		if (hf->blocks[blk]) {
-			if (fop_copy_to((uint8_t *)buf + done, (void *)(PHYS_TO_VIRT(hf->blocks[blk]) + boff), (size_t)n) != 0) break;
-		} else {   /* a hole reads zeros and stays a hole */
-			static const uint8_t zeros[512];
-			uint64_t z = 0;
-			for (; z < n; z += sizeof(zeros)) {
-				size_t k = n - z < sizeof(zeros) ? (size_t)(n - z) : sizeof(zeros);
-				if (fop_copy_to((uint8_t *)buf + done + z, zeros, k) != 0) break;
-			}
-			if (z < n) break;
-		}
-		pos += n; done += n;
+		static const uint8_t zeros[PAGE_SIZE];
+		uint64_t pos = (uint64_t)at + done, poff = pos % PAGE_SIZE;
+		size_t n = PAGE_SIZE - poff < len - done ? (size_t)(PAGE_SIZE - poff) : len - done;
+		uint64_t pa = file_page(hf, pos, 0);       /* a hole reads zeros and stays a hole */
+		int bad = fop_copy_to((uint8_t *)buf + done, pa ? (const uint8_t *)PHYS_TO_VIRT(pa) + poff : zeros, n) != 0;
+		if (pa) pmm_free((void *)pa);
+		if (bad) break;
+		done += n;
 	}
-	f->pos += (off_t)done;
+	if (!done && len) return -EFAULT;
+	f->pos = at + (off_t)done;
 	return (ssize_t)done;
 }
 
@@ -166,22 +200,25 @@ static ssize_t hugetlbfs_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	hugetlbfs_file_t *hf = f->inode->priv;
 	if (!hf) return -1;
-	if ((uint64_t)f->pos + len > hf->size) {
-		int r = file_resize(hf, (uint64_t)f->pos + len);
+	uint64_t at = (uint64_t)*(volatile off_t *)&f->pos;   /* once: threads share the file */
+	if (at + len > hf->size) {
+		int r = file_resize(hf, at + len);
 		if (r != 0) return r;
 		f->inode->size = hf->size;
 	}
-	uint64_t pos = (uint64_t)f->pos, done = 0;
+	size_t done = 0;
 	while (done < len) {
-		uint64_t blk = pos / HUGE_2M_SIZE, boff = pos % HUGE_2M_SIZE;
-		uint64_t n = HUGE_2M_SIZE - boff;
-		if (n > len - done) n = len - done;
-		uint64_t pa = file_block(hf, blk);
+		uint64_t pos = at + done, poff = pos % PAGE_SIZE;
+		size_t n = PAGE_SIZE - poff < len - done ? (size_t)(PAGE_SIZE - poff) : len - done;
+		uint64_t pa = file_page(hf, pos, 1);
 		if (!pa) { if (!done) return -ENOSPC; break; }
-		if (fop_copy_from((void *)(PHYS_TO_VIRT(pa) + boff), (const uint8_t *)buf + done, (size_t)n) != 0) break;
-		pos += n; done += n;
+		int bad = fop_copy_from((uint8_t *)PHYS_TO_VIRT(pa) + poff, (const uint8_t *)buf + done, n) != 0;
+		pmm_free((void *)pa);
+		if (bad) break;
+		done += n;
 	}
-	f->pos += (off_t)done;
+	if (!done && len) return -EFAULT;
+	f->pos = (off_t)(at + done);
 	int64_t s, ns; ranix_walltime(&s, &ns);
 	f->inode->mtime = f->inode->ctime = s;
 	f->inode->mtime_nsec = f->inode->ctime_nsec = (uint32_t)ns;
@@ -199,11 +236,7 @@ static uint64_t hugetlbfs_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	(void)shared_write;   /* the blocks are allocated: a store needs nothing more */
 	hugetlbfs_file_t *hf = f->inode->priv;
 	if (!hf || off < 0) return 0;
-	uint64_t base = file_block(hf, (uint64_t)off / HUGE_2M_SIZE);   /* a hole: a new page, none left: SIGBUS */
-	if (!base) return 0;
-	uint64_t pa = base + ((uint64_t)off % HUGE_2M_SIZE);
-	pmm_hold((void *)pa);
-	return pa;
+	return file_page(hf, (uint64_t)off, 1);   /* a hole: a new page, none left: SIGBUS */
 }
 
 /* As Linux's hugetlbfs_file_mmap: a writable mapping past the end makes the
@@ -232,7 +265,11 @@ static int hugetlbfs_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint6
 	if (off + len < off) return -EFBIG;
 	uint64_t end = off + len < hf->size ? off + len : hf->size;
 	for (uint64_t i = off / HUGE_2M_SIZE; i * HUGE_2M_SIZE < end; i++)
-		if (!file_block(hf, i)) return -ENOSPC;
+	{
+		uint64_t pa = file_page(hf, i * HUGE_2M_SIZE, 1);
+		if (!pa) return -ENOSPC;
+		pmm_free((void *)pa);
+	}
 	if (off + len <= hf->size) return 0;
 	uint64_t old = hf->size;
 	int r = file_resize(hf, off + len);
@@ -251,10 +288,14 @@ static int hugetlbfs_punch_hole(vfs_inode_t *inode, uint64_t off, uint64_t len)
 	if (!hf) return -EINVAL;
 	uint64_t first = (off + HUGE_2M_SIZE - 1) / HUGE_2M_SIZE;
 	uint64_t last = (len > ~0ULL - off ? ~0ULL : off + len) / HUGE_2M_SIZE;
-	if (last > hf->nblocks) last = hf->nblocks;
 	for (uint64_t i = first; i < last; i++) {
-		huge2m_free(hf->blocks[i]);
-		hf->blocks[i] = 0;
+		uint64_t f = spin_lock_irq(&hf_lock);
+		int in = i < hf->nblocks;
+		uint64_t blk = in ? hf->blocks[i] : 0;
+		if (in) hf->blocks[i] = 0;
+		spin_unlock_irq(&hf_lock, f);
+		if (!in) break;
+		huge2m_free(blk);
 	}
 	int64_t s, ns; ranix_walltime(&s, &ns);
 	inode->mtime = inode->ctime = s;
@@ -308,6 +349,7 @@ static int hugetlbfs_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (!hf) { kfree(in); return -ENOMEM; }
 	memset(hf, 0, sizeof(*hf));
 	in->priv = hf;
+	in->turn = &hf->turn;
 	in->fops = &hugetlbfs_fops;
 
 	if (!dir_new_entry(hd, name, in)) { kfree(hf); kfree(in); return -ENOMEM; }
@@ -324,6 +366,7 @@ vfs_inode_t *hugetlbfs_create_anon(void)
 	if (!hf) { kfree(in); return NULL; }
 	memset(hf, 0, sizeof(*hf));
 	in->priv = hf;
+	in->turn = &hf->turn;
 	in->fops = &hugetlbfs_fops;
 	in->nlink = 0;
 	in->deferred_unlink = 1;

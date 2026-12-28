@@ -5,6 +5,7 @@
 #ifndef _KERNEL_NET_NET_H
 #define _KERNEL_NET_NET_H
 
+#include <kernel/errno.h>
 #include <uapi/types.h>
 #include <kernel/sync.h>
 #include <kernel/config.h>
@@ -37,20 +38,36 @@ typedef struct { uint8_t s6[16]; } in6_addr_t;
 #define SKB_HEADROOM  CONFIG_SKB_HEADROOM
 #define SKB_DATA_MAX  CONFIG_SKB_DATA_MAX
 
+/* Packet bytes on the heap that several may hold: the skb it travels in, a TCP
+ * sender's unacknowledged queue, the reader's queue. Not written once shared, but
+ * for the headers the first sender puts in front (SKB_HEADROOM). */
+typedef struct skb_ext {
+    uint32_t refs;
+    uint32_t len;      /* of buf */
+    uint8_t  buf[] __attribute__((aligned(16)));
+} skb_ext_t;
+
+skb_ext_t *skb_ext_alloc(uint32_t cap);   /* room for cap bytes past the headroom, or NULL */
+void skb_ext_put(skb_ext_t *x);
+
 typedef struct skb {
     uint8_t     buf[SKB_HEADROOM + SKB_DATA_MAX];
     uint8_t    *data;   /* current start of packet data */
     uint16_t    len;    /* bytes from data */
     /* large reassembled datagrams (> SKB_DATA_MAX) live in this heap buffer
      * instead of buf[]; data points into it. NULL for ordinary skbs. */
-    uint8_t    *ext;
-    uint32_t    ext_len;
+    skb_ext_t  *ext;
     uint32_t    src_ip;     /* datagram source — for recvfrom on a UDP socket */
     in6_addr_t  src_ip6;    /* IPv6 datagram source */
     uint16_t    src_port;
+    /* TCP to this machine itself: the segments this one stands for (0: it is one
+     * packet as it is) and the header bytes they would have had besides */
+    uint16_t    burst_n, burst_hdrs;
+    uint8_t     own;        /* its sender receives it (net_own_run); on that task's list own_dev is its device */
+    struct netdev *own_dev;
     uint8_t     looped;     /* came back from this machine (loopback, own address) */
-    /* IPv6 that came in, for IPV6_PKTINFO/IPV6_HOPLIMIT: set when ip6_info is
-     * (the interface in ll_ifindex) */
+    /* How a datagram came in, for IP(V6)_PKTINFO, IP_TTL and IPV6_HOPLIMIT: set
+     * when ip6_info is (the interface in ll_ifindex; an IPv4 address v4-mapped) */
     uint8_t     ip6_info;
     uint8_t     hop_limit;
     in6_addr_t  dst_ip6;
@@ -59,33 +76,36 @@ typedef struct skb {
     struct skb *next;
     /* SCM_RIGHTS: in-flight passed files (AF_UNIX fd-passing) */
 #define SKB_SCM_MAX CONFIG_SKB_SCM_MAX
-    void       *scm_files[SKB_SCM_MAX];
-    uint8_t     scm_nfiles;
+    uint8_t     scm_nfiles;     /* how many of scm_files[], the last field */
     void       *cg;         /* cgroup paying while it waits in a receive queue */
     /* AF_UNIX sender, for SCM_CREDENTIALS when the receiver set SO_PASSCRED */
     int32_t     cred_pid;
     uint32_t    cred_uid, cred_gid;
-    uint64_t    cred_tick;      /* when it was sent: SCM_PIDFD names no later process */
+    uint64_t    cred_since;     /* ino_serial_last when it was sent: SCM_PIDFD names no later process */
     /* AF_NETLINK: the sending port (0: the kernel) and the multicast group it
      * went to (0: unicast), for recvmsg's sockaddr_nl */
     uint32_t    nl_portid, nl_group;
     /* AF_UNIX datagram: the sender's bound name, for recvfrom (0: unbound) */
     uint8_t     unix_src_len;
-    char        unix_src[108];
+    char        unix_src[109];  /* UNIX_NAME_MAX (socket.h) */
     /* AF_PACKET: what recvfrom's sockaddr_ll says about the frame */
     uint16_t    ll_proto;       /* ethertype, network order */
     uint8_t     ll_pkttype;     /* PACKET_HOST, _BROADCAST, _MULTICAST, _OTHERHOST */
     uint8_t     ll_loop;        /* came in on a loopback device */
     int32_t     ll_ifindex;
     uint8_t     ll_src[6];
+    /* last: skb_alloc clears every field between buf[] and this one, and of
+     * this only the first scm_nfiles entries are ever read */
+    void       *scm_files[SKB_SCM_MAX];
 } skb_t;
 
-#define SKB_TRUESIZE(skb) ((long)sizeof(skb_t) + (long)(skb)->ext_len)
+#define SKB_TRUESIZE(skb) ((long)sizeof(skb_t) + ((skb)->ext ? (long)(skb)->ext->len : 0))
 
 skb_t  *skb_alloc(void);
 /* skb whose data buffer holds up to cap bytes — backed by buf[] when cap fits,
  * else by a heap allocation (skb->ext). For reassembled datagrams > SKB_DATA_MAX. */
 skb_t  *skb_alloc_big(uint32_t cap);
+skb_t  *skb_alloc_ext(skb_ext_t *x, uint32_t len);   /* x's first len bytes past the headroom; takes a reference */
 void    skb_free(skb_t *skb);
 
 /* push/pull helpers */
@@ -123,11 +143,22 @@ typedef struct {
 } ip6_cnf_t;
 #define IP6_CNF_INIT { .accept_ra = 1, .disable_ipv6 = 0, .hop_limit = 64, .use_tempaddr = 0 }
 
+/* net.ipv4.conf.NAME: IPv4's, the same way. A device takes default's when it is made and
+ * goes on following it, value by value, until one is written for it (own) or it has an
+ * address. What two of them say together: the larger one for rp_filter, either for the
+ * others (net_conf4). */
+enum { IP4_TAG, IP4_RP_FILTER, IP4_ARP_NOTIFY, IP4_ROUTE_LOCALNET, IP4_CNF_N };
+typedef struct {
+    int      v[IP4_CNF_N];
+    unsigned own;       /* bit n: v[n] was written */
+} ip4_cnf_t;
+
 #define IFNAMSIZ 16      /* an interface name with its NUL, as Linux */
 
 typedef struct netdev {
     char        name[IFNAMSIZ];
     int         ifindex;    /* its number in its namespace, 1 for lo; never given again */
+    uint64_t    born;       /* ino_serial when it was listed: the number of its sysfs directory */
     uint8_t     renamed;    /* root gave it its name (sysfs name_assign_type) */
     uint8_t     mac[6];
     uint8_t     perm_mac[6];/* the address the hardware came with; zero: it has none */
@@ -165,18 +196,24 @@ typedef struct netdev {
      * only tried (busy: -1, the frame dropped); force (a panic) skips it.
      * NULL: the driver cannot. */
     int       (*poll_xmit)(struct netdev *, const void *frame, uint32_t len, int force);
+    int       (*promisc)(struct netdev *, int on); /* take in every station's frames, not only its own: a
+                                           * bridge's port; 0 or an errno. NULL: the driver cannot */
     int         link_up;                  /* current carrier state (link watcher) */
     int         admin_down;               /* root set it down (`ip link set X down`) */
     uint64_t    renew_tick;               /* when to renew the DHCP lease, 0 = none */
     int         static_ip;                /* root set the IPv4 address (SIOCSIFADDR):
                                            * no DHCP replaces it, as with no client */
-    int         keep_dns;                 /* a gadget's link (USB): its lease does not
-                                           * replace the system's DNS server */
+    int         keep_dns;                 /* a gadget's link (USB): its lease's DNS server
+                                           * counts only while no other card leads out */
     uint32_t    dns;                      /* the DNS server its last lease gave, 0 none
                                            * (/proc/net/pnp, host byte order) */
     void       *priv;
     struct nic *nic;          /* its driver is one that can move (drivers/net/nic.c) */
     struct wifi_if *wif;      /* an 802.11 interface's core state (kernel/net/wifi.c), NULL: wired */
+    uint8_t     linkmode;     /* IFLA_LINKMODE: 1, the carrier alone does not make it up, a program says so ... */
+    uint8_t     oper_up;      /* ... with IFLA_OPERSTATE (wpa_supplicant, once the keys are there) */
+    volatile uint8_t port_closed;   /* carrier, but no data yet: a network not authenticated to */
+    volatile uint8_t link_renew;    /* the port opened: the link watcher asks for routers */
     const char *driver;       /* its driver's name where that is not the PCI function's (a
                                * virtio card: "virtio_net" on a "virtio-pci" function) */
     int         sysfs_pci;    /* 1 + (bus << 8 | dev << 3 | fn) of its PCI function, 0 none:
@@ -197,10 +234,20 @@ typedef struct netdev {
     struct netdev *ns_next;           /* the next one of its namespace (for_each_netdev) */
     uint16_t    mtu;                  /* SIOCSIFMTU; 0 = the default, 1500 */
     uint8_t     addr_gen_mode;        /* IPv6 IFLA_INET6_ADDR_GEN_MODE, as set over rtnetlink (0 eui64) */
-    int         conf_tag;             /* net.ipv4.conf.NAME.tag: a label, as Linux's (no effect) */
+    ip4_cnf_t   ip4_cnf;              /* net.ipv4.conf.NAME */
     ip6_cnf_t   ip6_cnf;              /* net.ipv6.conf.NAME */
     uint8_t     ip6_ll_noroute;       /* root deleted the kernel's fe80::/64 (route6.c) */
     uint8_t     ip6_slaac_noroute;    /* root deleted the SLAAC prefix's route */
+
+    /* a device root made (vlink.h); all but kind and mac_set under link_lock */
+    const struct link_kind *kind;     /* NULL: a card, a driver's or a loopback */
+    uint8_t     mac_set;              /* root gave it its address */
+    uint8_t     dropped;              /* out of every list for good (net_link_drop); devs_lock */
+    uint8_t     hairpin;              /* a bridge's port: frames may go back out of it */
+    volatile uint64_t dead;           /* removed; then the tick from which its memory rests */
+    struct netdev *peer;              /* a veth's other end */
+    struct netdev *volatile master;   /* the bridge it is a port of */
+    struct netdev *port_next, *rest_next;
 } netdev_t;
 
 /* the device's IPv4 MTU: 1280..1500 (no device here carries more) */
@@ -218,7 +265,7 @@ static inline unsigned netdev_mtu(const netdev_t *d) { return d->mtu ? d->mtu : 
 /* a bound name: the abstract name's bytes or the path as bound, and for a
  * path the socket file itself (filesystem, inode), which is what Linux looks a
  * pathname socket up by: any path to that file reaches it (/var/run -> /run) */
-typedef struct { char path[108]; int pathlen; struct socket *sock; uint32_t sdev; uint64_t ino; } unix_bind_t;
+typedef struct { char path[109]; int pathlen; struct socket *sock; uint32_t sdev; uint64_t ino; } unix_bind_t;
 
 typedef struct net_namespace {
     int           refcount;
@@ -231,16 +278,20 @@ typedef struct net_namespace {
     struct net_namespace *dying_next; /* net_ns_put to net_poll */
     struct user_namespace *owner;     /* its creator's user ns: whose CAP_NET_ADMIN counts (NULL: init) */
     int           ip_forward;         /* net.ipv4.ip_forward: route packets not for this machine */
-    int           conf_all_tag;       /* net.ipv4.conf.all.tag */
-    int           conf_default_tag;   /* net.ipv4.conf.default.tag: a new device's */
+    uint32_t      ping_gid[2];        /* net.ipv4.ping_group_range, kernel ids: who may make a ping socket */
+    ip4_cnf_t     ip4_cnf_all;        /* net.ipv4.conf.all */
+    ip4_cnf_t     ip4_cnf_default;    /* net.ipv4.conf.default: a new device's */
     ip6_cnf_t     ip6_cnf_all;        /* net.ipv6.conf.all */
     ip6_cnf_t     ip6_cnf_default;    /* net.ipv6.conf.default: a new device's */
     struct route6 *rt6;               /* root's IPv6 routes: rt6_n of rt6_cap (route6.c) */
     uint32_t      rt6_n, rt6_cap;
+    struct route4 *rt4;               /* its IPv4 routes, the oldest first: rt4_n of rt4_cap, under rt4_lock (route.c) */
+    uint32_t      rt4_n, rt4_cap;
+    spinlock_t    rt4_lock;
 } net_namespace_t;
 
-/* The devices of a namespace the caller holds. One joins at the end and stays as
- * long as its namespace, so the walk takes no lock. */
+/* The devices of a namespace the caller holds. One joins at the end; a radio moved
+ * to another namespace (net_move) ends a walk that stands on it. No lock. */
 #define for_each_netdev(d, ns) \
     for (netdev_t *d = __atomic_load_n(&(ns)->devs, __ATOMIC_ACQUIRE); d; \
          d = __atomic_load_n(&d->ns_next, __ATOMIC_ACQUIRE))
@@ -248,16 +299,34 @@ typedef struct net_namespace {
 extern net_namespace_t init_net_ns;
 extern unix_bind_t init_unix_reg[UNIX_REG_FIRST];
 net_namespace_t *current_net_ns(void);
+/* May a route of ns go through dev? Asked under the lock of ns's routes: a device that
+ * goes down, moves or is removed says so first and takes its routes out after, so what
+ * is written after that finds it here. 0, -ENODEV or -ENETDOWN. */
+static inline int net_routable(const netdev_t *dev, const net_namespace_t *ns)
+{
+    return dev->dropped || dev->net_ns != ns ? -ENODEV : dev->admin_down ? -ENETDOWN : 0;
+}
 /* The caller holds cap over network namespace ns (Linux ns_capable(net->user_ns)):
  * the machine's, or for one made inside a user namespace, its own set there. */
 int net_capable(net_namespace_t *ns, int cap);
 net_namespace_t *net_ns_get(net_namespace_t *ns);
+int              net_ns_tryget(net_namespace_t *ns);   /* a hold on one found through its device; 0 when it is going */
 void             net_ns_put(net_namespace_t *ns);
 net_namespace_t *net_ns_create(struct user_namespace *owner);   /* new, with its own loopback; owner's root runs it */
 
 struct vfs_file;
 net_namespace_t *nsfile_to_net(struct vfs_file *f);
 
+/* To another namespace, held by the caller; it arrives down, called name (which may hold one
+ * %d; NULL: as it is). -EEXIST: ns has one of that name; -ENODEV: it was removed meanwhile. */
+int  net_move(netdev_t *dev, net_namespace_t *ns, const char *name);
+extern netdev_t net_no_dev;          /* what a socket is bound to when its device has gone: nothing leaves by it */
+/* net.ipv4.conf's value n for what goes through d, all's counted in; 0: off */
+static inline int net_conf4(const netdev_t *d, int n)
+{
+    int all = d->net_ns->ip4_cnf_all.v[n], own = d->ip4_cnf.v[n];
+    return n == IP4_RP_FILTER ? (all > own ? all : own) : all || own;
+}
 void net_register(netdev_t *dev);
 void netdev_alloc_name(netdev_t *dev, const char *prefix);   /* before net_register */
 int  net_rename(netdev_t *dev, const char *want);            /* root's name for it: 0, -EINVAL, -EEXIST */
@@ -266,6 +335,7 @@ netdev_t *net_dev_in(net_namespace_t *ns, int idx);
 netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip);
 int       net_ifindex(const netdev_t *dev);   /* 0: not registered */
 netdev_t *net_dev_by_index(net_namespace_t *ns, int ifindex);
+netdev_t *net_dev_by_name(net_namespace_t *ns, const char *name);
 int       net_set_admin_up(netdev_t *dev, int up);   /* root's link up/down */
 netdev_t *net_default_dev(net_namespace_t *ns);     /* real NIC if present, else loopback */
 /* Egress device for a destination in ns, which for a socket is the one it was made
@@ -285,12 +355,22 @@ netdev_t *net_local4(net_namespace_t *ns, uint32_t ip);
 int       net_unreachable4(const netdev_t *d, uint32_t dst);
 int       net_lo6_reachable(net_namespace_t *ns);   /* ::1 is local now */
 
+int netdev_dns_counts(netdev_t *d);      /* is its lease's DNS server one to ask? */
 /* A device can carry traffic: root has not set it down and it has a carrier
  * (a device without a carrier watcher always has one). */
 static inline int netdev_usable(const netdev_t *d)
 {
     return !d->admin_down && (d->link_up || !d->link_check);
 }
+
+void netdev_carrier(netdev_t *d, int up);   /* it came or went: d->link_up, the neighbours, the news */
+
+/* rtnetlink's and sysfs's state of a device, IF_OPER_* */
+#define IF_OPER_UNKNOWN 0
+#define IF_OPER_DOWN    2
+#define IF_OPER_DORMANT 5
+#define IF_OPER_UP      6
+int netdev_operstate(const netdev_t *d);
 
 /* Set once the boot's devices are registered and configured (net_dhcp_all). A
  * hotplugged device found earlier waits for it, so the built-in NICs keep their
@@ -307,6 +387,7 @@ void net_lo_drain(void);   /* after a send: receive its own loopback frames here
 
 /* Push received skb onto dev's RX queue */
 void netdev_rx_enqueue(netdev_t *dev, skb_t *skb);
+void net_own_run(void);   /* no lock held: the task receives what it sent to this machine */
 void netdev_loop(netdev_t *dev, skb_t *skb);       /* a frame to our own address: taps, then rx */
 /* Forget what Router Advertisements taught the device (SLAAC address, default
  * router): the link went down and up, possibly onto another network, or root

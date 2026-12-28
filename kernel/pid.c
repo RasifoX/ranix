@@ -117,6 +117,7 @@ int pidns_attach(process_t *p, pid_namespace_t *ns, int global_pid)
 		p->pidnrs[lvl].nr = nr;
 	}
 	p->pid_ns = ns;
+	pidns_note_parent(p);
 	if (ns != &init_pid_ns) ns->refcount++;   /* process's own-ns ref (lock held) */
 	spin_unlock_irq(&pidns_lock, f);
 	return 0;
@@ -158,6 +159,14 @@ int task_pid_nr_ns(process_t *p, pid_namespace_t *ns)
 	for (int i = 0; i < p->pid_levels; i++)
 		if (p->pidnrs[i].ns == ns) return p->pidnrs[i].nr;
 	return 0;   /* p not visible in ns */
+}
+
+/* What getppid says is written when the parent changes, at birth and when an heir takes
+ * the child, and is one load to ask for. sched_lock held: it guards ppid. */
+void pidns_note_parent(process_t *p)
+{
+	int nr = p->pid_levels ? task_pid_nr_ns(proc_find_locked(p->ppid), p->pidnrs[p->pid_levels - 1].ns) : 0;
+	__atomic_store_n(&p->ppid_nr, nr, __ATOMIC_RELAXED);
 }
 
 int task_vpid(process_t *p)

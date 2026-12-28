@@ -68,6 +68,7 @@ int pci_find_class_nth(uint8_t cls, uint8_t sub, uint8_t prog, int n, uint8_t *b
 
 /* capability list walk (feature discovery) */
 int     pci_cap_ids(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t *ids, int max);
+void    pci_msgs_off(uint8_t b, uint8_t d, uint8_t f);   /* MSI and MSI-X */
 uint8_t pci_find_cap(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap_id);
 int pci_msi_enable(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t vector);   /* x86_64 */
 /* One MSI message, addr and data as the platform's interrupt controller takes

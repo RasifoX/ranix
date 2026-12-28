@@ -11,6 +11,42 @@
  * and is not built on its own.
  */
 
+/* ---- an endpoint after an error ---- */
+
+static uint32_t ep_state(usb_dev_t *d, uint32_t dci)
+{
+	return *(volatile uint32_t *)(d->dev_ctx + d->x->ctxsize * dci) & 7;
+}
+
+static uint32_t slot_state(usb_dev_t *d)
+{
+	return ((volatile uint32_t *)d->dev_ctx)[3] >> 27;
+}
+
+/* Take back what is queued on an endpoint and leave it stopped, its next TRB the
+ * ring's next. Which command that needs is the endpoint's to say: any transfer error
+ * halts it, not a stall alone, and a halted one refuses Stop Endpoint, as a running
+ * one refuses Reset Endpoint. It may halt by itself just before the stop. 0 when it
+ * can be used again. */
+static int ep_quiesce(usb_dev_t *d, uint32_t dci, ring_t *r)
+{
+	xhci_t *x = d->x;
+	uint32_t ids = (uint32_t)d->slot << 24 | dci << 16;
+	for (int t = 0; t < 4; t++) {
+		uint32_t st = ep_state(d, dci);
+		if (!st) return -1;                      /* there is none */
+		int cc = CC_SUCCESS;
+		if (st == EP_HALTED || st == EP_RUNNING)
+			cc = cmd_exec(x, 0, TRB_TYPE(st == EP_HALTED ? TRB_RESET_EP : TRB_STOP_EP) | ids, 0);
+		if (cc == CC_SUCCESS)
+			cc = cmd_exec(x, (r->phys + (uint64_t)r->idx * sizeof(trb_t)) | r->cycle,
+			              TRB_TYPE(TRB_SET_TR_DEQ) | ids, 0);
+		if (cc == CC_SUCCESS) return 0;
+		if (cc != CC_CTX_STATE) return -1;       /* else it changed meanwhile: look again */
+	}
+	return -1;
+}
+
 /* ---- control transfer (default control pipe, EP0) ---- */
 
 /* one SETUP/DATA/STATUS control transfer; data goes through d->dma. dir:
@@ -38,13 +74,14 @@ static int ctrl_xfer(usb_dev_t *d, uint8_t rtype, uint8_t req, uint16_t val,
 		if ((ev.control >> 24) != d->slot || ((ev.control >> 16) & 0x1F) != 1) continue;
 		uint32_t cc = TRB_GET_CC(ev.status);
 		if (ev.ptr != last && cc == CC_SHORT) continue;  /* a short data stage, then status */
-		if (cc == CC_SUCCESS || cc == CC_SHORT) return 0;
-		/* a stalled request: the pipe clears on the next SETUP after a reset */
-		cmd_exec(x, 0, TRB_TYPE(TRB_RESET_EP) | ((uint32_t)d->slot << 24) | (1u << 16), 0);
-		cmd_exec(x, (d->ep0.phys + (uint64_t)d->ep0.idx * sizeof(trb_t)) | d->ep0.cycle,
-		         TRB_TYPE(TRB_SET_TR_DEQ) | ((uint32_t)d->slot << 24) | (1u << 16), 0);
-		return -1;
+		if (cc == CC_SUCCESS || cc == CC_SHORT) {
+			fault_ctrl(d, rtype, req, idx);
+			return 0;
+		}
+		break;
 	}
+	/* a stalled request, a transfer error or no answer: the pipe has to take the next one */
+	ep_quiesce(d, 1, &d->ep0);
 	return -1;
 }
 
@@ -64,24 +101,32 @@ static int bulk_xfer_ms(usb_dev_t *d, int in, uint64_t phys, uint32_t len, uint3
 	uint32_t mps = in ? d->mps_in : d->mps_out;
 	int dci = in ? d->dci_in : d->dci_out;
 	uint64_t td[4];
-	int ntd = 0;
+	int ntd = 0, fault = fault_bulk(d, dci);
+	if (fault == 3 && !in && len == 31) len = 30;
 	uint32_t left = len;
 	uint64_t p = phys;
+	/* the first TRB is handed over last: the controller never sees half a chain */
+	trb_t *first = &r->trb[r->idx];
 	do {
 		uint32_t n = 0x10000u - (uint32_t)(p & 0xFFFF);
 		if (n > left) n = left;
 		left -= n;
 		uint32_t tds = (left + mps - 1) / mps;       /* packets after this TRB */
 		if (tds > 31) tds = 31;
-		uint32_t ctrl = TRB_TYPE(TRB_NORMAL) | (in ? TRB_ISP : 0) | (left ? TRB_CH : TRB_IOC);
+		uint32_t ctrl = TRB_TYPE(TRB_NORMAL) | (in ? TRB_ISP : 0) | (left ? TRB_CH : TRB_IOC) | (ntd ? 0 : TRB_C);
 		uint64_t at = ring_push(r, p, n | tds << 17, ctrl);
 		if (ntd < 4) td[ntd++] = at;
 		p += n;
 	} while (left);
-	ring_doorbell(x, d->slot, (uint32_t)dci);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	first->control ^= TRB_C;
+	if (fault == 1) ms = 50;
+	else ring_doorbell(x, d->slot, (uint32_t)dci);
+	if (fault == 2) return XFER_ERROR;
 
 	uint32_t moved = 0;
 	int short_seen = 0;
+	d->lost_code = 0;
 	event_t ev;
 	/* A short packet is reported at the TRB it hit; the controller may then report the
 	 * end of the TD too, or not. Wait briefly so a late event does not meet the next TD. */
@@ -92,8 +137,8 @@ static int bulk_xfer_ms(usb_dev_t *d, int in, uint64_t phys, uint32_t len, uint3
 		for (int i = 0; i < ntd; i++) if (ev.ptr == td[i]) mine = 1;
 		if (!mine) continue;
 		uint32_t cc = TRB_GET_CC(ev.status), rem = ev.status & 0xFFFFFF;
-		if (cc == CC_STALL) return XFER_STALL;
-		if (cc != CC_SUCCESS && cc != CC_SHORT) return XFER_ERROR;
+		if (cc == CC_STALL) return fault == 3 ? XFER_ERROR : XFER_STALL;
+		if (cc != CC_SUCCESS && cc != CC_SHORT) { d->lost_code = (uint8_t)cc; return XFER_ERROR; }
 		if (ev.ptr != td[ntd - 1]) {                 /* short inside the chain */
 			short_seen = 1;
 			/* what the TRBs before it carried, less what this one lacked */
@@ -120,17 +165,49 @@ static int bulk_xfer_ms(usb_dev_t *d, int in, uint64_t phys, uint32_t len, uint3
 	return XFER_ERROR;
 }
 
-/* After a stall the endpoint is Halted, after a timeout it still holds our TD: either
- * way move its dequeue pointer past what we queued, and clear the device side. */
+/* After a failed transfer: the endpoint free of it, and its halt cleared at the
+ * device. That sets the device's sequence back to its start, so the controller's has to
+ * follow: Reset Endpoint does it, Stop Endpoint does not, and a transfer out of
+ * sequence is acknowledged and thrown away. bulk_restart() sets both. */
+#define BULK_OUT  1
+#define BULK_IN   2
+#define BULK_BOTH 3
+static int bulk_restart(usb_dev_t *d, int which);
+
 static void ep_recover(usb_dev_t *d, int in, int stalled)
 {
-	xhci_t *x = d->x;
-	x->n_recover++;
-	ring_t *r = in ? &d->ep_in : &d->ep_out;
 	uint32_t dci = (uint32_t)(in ? d->dci_in : d->dci_out);
-	uint32_t ids = (uint32_t)d->slot << 24 | dci << 16;
-	cmd_exec(x, 0, TRB_TYPE(stalled ? TRB_RESET_EP : TRB_STOP_EP) | ids, 0);
-	cmd_exec(x, (r->phys + (uint64_t)r->idx * sizeof(trb_t)) | r->cycle,
-	         TRB_TYPE(TRB_SET_TR_DEQ) | ids, 0);
+	(void)stalled;
+	d->x->n_recover++;
+	int halted = ep_state(d, dci) == EP_HALTED;
+	ep_quiesce(d, dci, in ? &d->ep_in : &d->ep_out);
 	ctrl_xfer(d, 0x02, 1, 0, in ? d->addr_in : d->addr_out, 0, 0);
+	if (!halted) bulk_restart(d, in ? BULK_IN : BULK_OUT);
+}
+
+/* Bulk endpoints dropped and added again in one command: sequence at its start, the
+ * ring from its next TRB, what was queued forgotten. The device's side is the
+ * caller's. 0 on success. */
+static int bulk_restart(usb_dev_t *d, int which)
+{
+	xhci_t *x = d->x;
+	uint32_t *ic = ctx_ctrl(d), bits = 0, drop = 0;
+	for (int in = 0; in < 2; in++) {
+		int dci = in ? d->dci_in : d->dci_out;
+		ring_t *r = in ? &d->ep_in : &d->ep_out;
+		if (!dci || !r->trb || !(which & (in ? BULK_IN : BULK_OUT))) continue;
+		uint32_t st = ep_state(d, (uint32_t)dci);
+		if (st == EP_RUNNING || st == EP_HALTED) ep_quiesce(d, (uint32_t)dci, r);
+		if (st) drop |= 1u << dci;               /* after a device reset there is none */
+		uint32_t *ep = ctx_ep(d, dci);
+		uint64_t at = (r->phys + (uint64_t)r->idx * sizeof(trb_t)) | r->cycle;
+		ep[2] = (uint32_t)at;
+		ep[3] = (uint32_t)(at >> 32);
+		bits |= 1u << dci;
+	}
+	memset(ic, 0, x->ctxsize);
+	ic[0] = drop;
+	ic[1] = bits | 1u;
+	return cmd_exec(x, d->in_ctx_phys, TRB_TYPE(TRB_CONFIGURE_EP) | (uint32_t)d->slot << 24, 0)
+	       == CC_SUCCESS ? 0 : -1;
 }

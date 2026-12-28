@@ -372,7 +372,10 @@ static long shmdt_locked(const void *shmaddr)
             break;
         }
     spin_unlock_irq(&shm_lock, fl);
-    for (int i = 0; i < n; i++) vm_unmap_region(p, lo[i], hi[i] - lo[i]);
+    for (int i = 0; i < n; i++) {
+        vm_unmap_region(p, lo[i], hi[i] - lo[i]);
+        vm_tables_loosened(p->vm, lo[i], hi[i]);
+    }
     return 0;
 }
 
@@ -994,9 +997,10 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
     case GETZCNT: ret = sem_waiters(arr, semnum, 1); break;
     case GETALL: {
         int16_t vals[SEM_NSEMS_MAX];
-        for (int i = 0; i < arr->nsems; i++) vals[i] = arr->sems[i].val;
+        int nsems = arr->nsems;   /* the slot can be another array's past the lock */
+        for (int i = 0; i < nsems; i++) vals[i] = arr->sems[i].val;
         spin_unlock_irq(&sem_lock, f);
-        return copy_to_user((void *)arg, vals, (size_t)arr->nsems * sizeof(int16_t)) == 0
+        return copy_to_user((void *)arg, vals, (size_t)nsems * sizeof(int16_t)) == 0
                ? 0 : -14;
     }
     case SETALL: {

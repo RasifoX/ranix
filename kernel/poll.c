@@ -19,6 +19,7 @@
  * Lock order: a head's lock is taken inside the object's own locks, sched_lock inside
  * the head's. A wake function may take the head of another object behind this one
  * (an epoll's), never the other way round. */
+#include <kernel/export.h>
 #include <kernel/poll.h>
 #include <kernel/proc.h>
 #include <kernel/vfs.h>
@@ -31,6 +32,7 @@ void wait_queue_init(wait_queue_t *q)
 {
 	*q = (wait_queue_t)WAIT_QUEUE_INIT;
 }
+EXPORT(wait_queue_init);
 
 /* ── the list, under s->lock ── */
 
@@ -125,12 +127,14 @@ void poll_src_wake_slow(struct poll_src *s, uint32_t events, int nexcl)
 	uint64_t f = spin_lock_irq(&s->lock);
 	poll_src_unlock_wake(s, events, nexcl, f);
 }
+EXPORT(poll_src_wake_slow);
 
 void wake_up(wait_queue_t *q)
 {
 	smp_mb();
 	if (__atomic_load_n(&q->want, __ATOMIC_RELAXED)) poll_src_wake_slow(q, POLL_ANY, 0x7fffffff);
 }
+EXPORT(wake_up);
 
 poll_later_t *volatile poll_later_first;
 
@@ -224,6 +228,7 @@ void sleep_on_locked(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags)
 {
 	sleep_on_locked_until_ns(q, lock, irq_flags, 0);
 }
+EXPORT(sleep_on_locked);
 
 void sleep_on_locked_until(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags, uint64_t deadline)
 {

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/board.h>
 #include <kernel/sync.h>
 #include <kernel/irq.h>
@@ -139,6 +140,55 @@ struct spin_cpu {
 };
 static DEFINE_PER_CPU(struct spin_cpu, spin_cpus);
 
+/* What the holder leaves in owner: its CPU and its ticket. The unlock need not take
+ * it back: with the next ticket served it says nothing any more. So a lock is let go
+ * with one store, and there is no moment at which it is served and nobody's. A lock
+ * of zeros is free. */
+_Static_assert(MAX_CPUS < 0xFFFF, "a CPU's number has 16 bits in spinlock_t.owner");
+static inline uint32_t spin_mark(int cpu, uint32_t ticket)
+{
+	return ((uint32_t)cpu + 1) << 16 | (ticket & 0xFFFF);
+}
+
+/* The CPU that holds l, -1 for none. */
+static inline int spin_owner(const spinlock_t *l)
+{
+	uint32_t o = l->owner;
+	return (o & 0xFFFF) == (l->head & 0xFFFF) ? (int)(o >> 16) - 1 : -1;
+}
+
+static inline int spin_swap(spinlock_t *l, uint64_t was, uint64_t now)
+{
+#if __SIZEOF_POINTER__ == 8
+	return __atomic_compare_exchange_n(&l->word, &was, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+#else
+	return atomic_cmpxchg64(&l->word, was, now) == was;
+#endif
+}
+
+/* Taking and letting go of a lock keep what stands before and after them apart on
+ * every machine as far as x86 does: code written there may count on it. */
+static inline void spin_order(void)
+{
+#ifndef ARCH_STRONG_ORDER
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* The lock seen free is taken with the ticket that comes next, and has its owner in
+ * the same exchange. With CPUs in line it is not free: they come first. head never
+ * passes tail, so a tail that has not moved by the exchange was served all along. */
+static inline int spin_take_free(spinlock_t *l, int self)
+{
+	union { struct { uint32_t tail, owner; }; uint64_t word; } was, now;
+	was.word = l->word;
+	if (__atomic_load_n(&l->head, __ATOMIC_ACQUIRE) != was.tail) return 0;
+	now.tail = was.tail + 1; now.owner = spin_mark(self, was.tail);
+	if (!spin_swap(l, was.word, now.word)) return 0;
+	spin_order();
+	return 1;
+}
+
 /* Interrupt context as the lock checks see it: the common IRQ dispatch
  * (irq_handle) and the timer tick bracket their handlers with these. */
 void irq_ctx_enter(void)
@@ -157,6 +207,7 @@ int in_irq_ctx(void)
 {
 	return spin_diag_on && this_cpu_ptr(&spin_cpus)->irq_depth > 0;
 }
+EXPORT(in_irq_ctx);
 
 /* Lock notes: discipline violations and long waits. kprintf may take the very
  * lock involved, so they are recorded here with the faulty call's address and
@@ -320,7 +371,7 @@ static int spin_ncpus(void)
 	return n < 1 ? 1 : n > MAX_CPUS ? MAX_CPUS : n;
 }
 
-static int lw_owner(const void *l) { return ((const spinlock_t *)l)->owner; }
+static int lw_owner(const void *l) { return spin_owner(l); }
 static uint32_t lw_head(const void *l) { return ((const spinlock_t *)l)->head; }
 static uint32_t lw_tail(const void *l) { return ((const spinlock_t *)l)->tail; }
 static void lw_cpu(int c, struct lockwait_cpu *out)
@@ -357,7 +408,7 @@ spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc, uint64_t ms,
 		kpanic("spinlock deadlock");
 	while (by) { kpanic_stop_check(); nmi_watchdog_touch(); cpu_relax(); }
 	uint32_t head = l->head, tail = l->tail;
-	int owner = l->owner;
+	int owner = spin_owner(l);
 	kprintf(KERN_ERR "smp: cpu%d stuck %lu ms on lock %p (serving=%u next=%u mine=%u) "
 	        "held by cpu%d\n", self, (unsigned long)ms, (void *)l, head, tail, my, owner);
 	spin_print_pc("  waiter at ", pc);
@@ -456,7 +507,7 @@ static void spin_note_off(spinlock_t *l, void *pc, int who, uint64_t ms)
  * moved for long is judged. */
 static void spin_wait_turn(struct spin_watch *w, spinlock_t *l, uint32_t my, int self, void *pc)
 {
-	if (l->owner == self)
+	if (spin_owner(l) == self)
 		kpanic("recursive spinlock (self-deadlock)");
 	/* pause/yield: lets the host's pause-loop exit hand our time to the
 	 * vCPU we are waiting for, and spares the sibling hyperthread. */
@@ -511,15 +562,6 @@ static void spin_wait_line(spinlock_t *l, uint32_t my, int self, void *pc)
 	spin_wait_over(&w, l, pc);
 }
 
-/* The lock seen free is taken with the ticket that comes next: that one, or 0. */
-static inline int spin_take_free(spinlock_t *l, struct spin_cpu *sc)
-{
-	uint32_t my = l->tail;
-	if (l->head != my || atomic_cmpxchg32(&l->tail, my, my + 1) != my) return 0;
-	sc->wait_ticket = my; sc->wait_known = LOCKWAIT_TICKET;
-	return 1;
-}
-
 /* The wait without a line (spin_no_line). What this CPU shows meanwhile is the
  * ticket that came next when it last looked, for the reports: it has none. */
 static void spin_wait_free(spinlock_t *l, struct spin_cpu *sc, int self, void *pc)
@@ -528,8 +570,7 @@ static void spin_wait_free(spinlock_t *l, struct spin_cpu *sc, int self, void *p
 	for (;;) {
 		uint32_t my = l->tail;
 		if (l->head == my) {
-			sc->wait_known = LOCKWAIT_TAKING;   /* seen before it may be ours: the exchange is a barrier */
-			if (spin_take_free(l, sc)) break;
+			if (spin_take_free(l, self)) break;
 			continue;
 		}
 		sc->wait_ticket = my; sc->wait_known = LOCKWAIT_NO_TICKET;
@@ -554,6 +595,7 @@ static void spin_lock_at(spinlock_t *l, void *pc, int irqs_on)
 	}
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
 	struct spin_cpu *sc = this_cpu_ptr(&spin_cpus);
+	if (spin_take_free(l, self)) goto held;   /* nearly always: nobody has it */
 	/* With a ticket: whatever runs on this CPU before our turn and takes the same lock
 	 * lines up behind our own ticket, and our ticket is then served to a CPU
 	 * that is not looking. Catch it here, not seconds later. */
@@ -568,12 +610,14 @@ static void spin_lock_at(spinlock_t *l, void *pc, int irqs_on)
 		uint32_t my = atomic_fetch_add32(&l->tail, 1);   /* take a ticket */
 		sc->wait_ticket = my; sc->wait_known = LOCKWAIT_TICKET;
 		if (l->head != my) spin_wait_line(l, my, self, pc);
-	} else if (!spin_take_free(l, sc)) {
+		l->owner = spin_mark(self, my);   /* owner first: never invisible to a verdict */
+	} else {
+		sc->wait_ticket = l->tail; sc->wait_known = LOCKWAIT_NO_TICKET;
 		spin_wait_free(l, sc, self, pc);
 	}
-	l->owner = self;                 /* owner first: never invisible to a verdict */
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	sc->wait = ow; sc->wait_ticket = ot; sc->wait_pc = op; sc->wait_known = ok;
+held:;
 	int n = sc->nheld++;
 	if (n >= 0 && n < SPIN_HELD_MAX) { sc->held[n] = l; sc->held_pc[n] = pc; }
 	spin_note_use(l, sc, pc, irqs_on);
@@ -591,18 +635,20 @@ void spin_unlock(spinlock_t *l)
 	 * locked instruction. The critical section is visible before it. */
 	uint32_t next = l->head + 1;
 	if (!spin_diag_on) {
-		l->owner = -1;
+		l->owner = 0;
 		__atomic_store_n(&l->head, next, __ATOMIC_RELEASE);
 		return;
 	}
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
 	struct spin_cpu *sc = this_cpu_ptr(&spin_cpus);
-	int owner = l->owner;
-	if (owner != self) {
+	int nh = sc->nheld;
+	if (l->owner != spin_mark(self, next - 1)) {
 		/* the unlock that breaks the lock is named here, at its call */
-		spin_ev_add(SPIN_EV_BAD_UNLOCK, l, __builtin_return_address(0), NULL, owner, 0);
+		spin_ev_add(SPIN_EV_BAD_UNLOCK, l, __builtin_return_address(0), NULL, spin_owner(l), 0);
+	} else if (nh > 0 && nh <= SPIN_HELD_MAX && sc->held[nh - 1] == l) {
+		sc->nheld = nh - 1;   /* the one taken last, nearly always */
 	} else {
-		int nh = sc->nheld < SPIN_HELD_MAX ? sc->nheld : SPIN_HELD_MAX;
+		if (nh > SPIN_HELD_MAX) nh = SPIN_HELD_MAX;
 		for (int i = nh - 1; i >= 0; i--)
 			if (sc->held[i] == l) {
 				for (int j = i; j < nh - 1; j++) {
@@ -612,18 +658,8 @@ void spin_unlock(spinlock_t *l)
 			}
 		if (sc->nheld > 0) sc->nheld--;
 	}
-	/* The owner is cleared before the hand-over, so the next holder's own is
-	 * never written over. In between the lock is nobody's with its ticket
-	 * served, which the wait verdict would take for a lost ticket if this vCPU
-	 * stalled right there: this CPU says it is inside a call on it, as while
-	 * it takes a ticket. */
-	spinlock_t *ow = sc->wait; uint32_t ot = sc->wait_ticket; int ok = sc->wait_known;
-	sc->wait_known = LOCKWAIT_TAKING; sc->wait = l;
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	l->owner = -1;
 	__atomic_store_n(&l->head, next, __ATOMIC_RELEASE);
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	sc->wait = ow; sc->wait_ticket = ot; sc->wait_known = ok;
+	spin_order();
 }
 
 uint64_t spin_lock_irq(spinlock_t *l)
@@ -632,23 +668,19 @@ uint64_t spin_lock_irq(spinlock_t *l)
 	spin_lock_at(l, __builtin_return_address(0), 0);
 	return flags;
 }
+EXPORT(spin_lock_irq);
 
 int spin_trylock_irq(spinlock_t *l, uint64_t *flags)
 {
 	uint64_t f = irq_save();
 	if (spin_alone) { *flags = f; return 1; }
 	struct spin_cpu *sc = spin_diag_on ? this_cpu_ptr(&spin_cpus) : NULL;
-	spinlock_t *ow = NULL; uint32_t ot = 0; int ok = 0;
-	if (sc) {   /* the ticket window, as in spin_lock_at */
-		ow = sc->wait; ot = sc->wait_ticket; ok = sc->wait_known;
-		sc->wait_known = LOCKWAIT_TAKING; sc->wait = l;
-	}
-	uint32_t t = l->tail;
-	int got = l->head == t && __sync_bool_compare_and_swap(&l->tail, t, t + 1);
-	if (got && sc) l->owner = (int)arch_get_cpu_ctx()->cpu_id;
+	int got;
 	if (sc) {
-		__atomic_thread_fence(__ATOMIC_RELEASE);
-		sc->wait = ow; sc->wait_ticket = ot; sc->wait_known = ok;
+		got = spin_take_free(l, (int)arch_get_cpu_ctx()->cpu_id);
+	} else {   /* too early for a CPU of its own (spin_lock_at) */
+		uint32_t t = l->tail;
+		got = l->head == t && __sync_bool_compare_and_swap(&l->tail, t, t + 1);
 	}
 	if (!got) {
 		irq_restore(f);
@@ -669,6 +701,7 @@ void spin_unlock_irq(spinlock_t *l, uint64_t flags)
 	if (l == &sched_lock && arch_get_cpu_ctx()->resched_due) smp_ipi_resched_flush();
 	irq_restore(flags);
 }
+EXPORT(spin_unlock_irq);
 
 /* The lock checks fire at the faulty call (boot self-test, before the other
  * CPUs start): an unlock by a CPU that is not the owner, and a lock taken both
@@ -682,9 +715,9 @@ void spin_selftest(void)
 
 	/* an unlock of a lock another CPU holds (never taken here, so this CPU's
 	 * held list is untouched); the lock's counters are put back after */
-	t.owner = (int)arch_get_cpu_ctx()->cpu_id + 1;
+	t.owner = spin_mark((int)arch_get_cpu_ctx()->cpu_id + 1, 0);
 	spin_unlock(&t);
-	t.head = t.tail = 0; t.owner = -1;
+	t.head = t.tail = t.owner = 0;
 	struct spin_ev *e = &spin_ev[n0 % SPIN_EV_MAX];
 	if (spin_ev_n != n0 + 1 || e->kind != SPIN_EV_BAD_UNLOCK || e->lock != &t) ok = 0;
 
@@ -708,11 +741,11 @@ void spin_selftest(void)
 		uint32_t at = t.head;
 		spin_no_line = i & 1;
 		f = spin_lock_irq(&t);
-		if (t.head != at || t.tail != at + 1 || t.owner != (int)arch_get_cpu_ctx()->cpu_id) ok = 0;
+		if (t.head != at || t.tail != at + 1 || spin_owner(&t) != (int)arch_get_cpu_ctx()->cpu_id) ok = 0;
 		uint64_t g;
 		if (spin_trylock_irq(&t, &g)) ok = 0;
 		spin_unlock_irq(&t, f);
-		if (t.head != at + 1 || t.tail != at + 1 || t.owner != -1) ok = 0;
+		if (t.head != at + 1 || t.tail != at + 1 || spin_owner(&t) != -1) ok = 0;
 	}
 	spin_no_line = line0;
 
@@ -737,22 +770,41 @@ static const char *sym_or_hex(const void *p, char *buf, size_t n)
 	return buf;
 }
 
+/* A free mutex is taken in one exchange and let go with one store: those who wait only
+ * look at it and never keep its holder from letting go. owner is for the reports. */
+static inline int mutex_take(mutex_t *m, void *pc)
+{
+	if (m->locked || __atomic_exchange_n(&m->locked, 1, __ATOMIC_SEQ_CST)) return 0;
+	spin_order();
+	m->owner = task_current();
+	m->owner_at = pc;
+	return 1;
+}
+
+/* Before a wait gives up the CPU it looks at the lock for a while: most holders are
+ * running on another CPU and let go within microseconds, and a yield takes the
+ * scheduler's lock and may send an interrupt, more work than what is waited for. With
+ * eight threads in mmap and munmap the CPUs did little else. Every few rounds it
+ * yields all the same: the holder may be waiting for this CPU. */
+#define MUTEX_LOOKS 400
+static void mutex_wait_turn(const mutex_t *m, int round)
+{
+	if (smp_ncpus > 1 && (round & 7) != 7)
+		for (int i = 0; i < MUTEX_LOOKS; i++) {
+			if (!m->locked) return;
+			cpu_relax();
+		}
+	yield();   /* an unlock wakes nobody, so a sleep here could last for good */
+}
+
 void mutex_lock(mutex_t *m)
 {
 	uint64_t since = 0;
-	int told = 0;
+	int told = 0, round = 0;
 	while (1) {
-		uint64_t f = spin_lock_irq(&m->guard);
-		if (!m->locked) {
-			m->locked = 1;
-			m->owner  = task_current();
-			m->owner_at = __builtin_return_address(0);
-			spin_unlock_irq(&m->guard, f);
-			return;
-		}
+		if (mutex_take(m, __builtin_return_address(0))) return;
 		process_t *o = m->owner;
 		void *at = m->owner_at;
-		spin_unlock_irq(&m->guard, f);
 		if (!since) since = kernel_ticks;
 		else if (!told && kernel_ticks - since > 5 * TIMER_HZ) {
 			told = 1;           /* a lock held this long is a bug: name its holder */
@@ -764,25 +816,18 @@ void mutex_lock(mutex_t *m)
 			        o ? (int)o->pid : -1, o ? o->name : "?", o ? (int)o->state : -1,
 			        sym_or_hex(at, sa, sizeof sa));
 		}
-		yield();   /* an unlock wakes nobody, so a sleep here could last for good */
+		mutex_wait_turn(m, round++);
 	}
 }
+EXPORT(mutex_lock);
 
 int mutex_lock_killable(mutex_t *m)
 {
 	uint64_t since = 0;
-	int told = 0;
+	int told = 0, round = 0;
 	while (1) {
-		uint64_t f = spin_lock_irq(&m->guard);
-		if (!m->locked) {
-			m->locked = 1;
-			m->owner  = task_current();
-			m->owner_at = __builtin_return_address(0);
-			spin_unlock_irq(&m->guard, f);
-			return 0;
-		}
+		if (mutex_take(m, __builtin_return_address(0))) return 0;
 		process_t *o = m->owner;
-		spin_unlock_irq(&m->guard, f);
 		process_t *me = task_current();
 		if (me && me->pid && fatal_signal_pending(me)) return -EINTR;
 		if (!since) since = kernel_ticks;
@@ -792,14 +837,14 @@ int mutex_lock_killable(mutex_t *m)
 			        (void *)m, me ? (int)me->pid : -1, me ? me->name : "?",
 			        o ? (int)o->pid : -1, o ? o->name : "?");
 		}
-		yield();
+		mutex_wait_turn(m, round++);
 	}
 }
 
 void mutex_unlock(mutex_t *m)
 {
-	uint64_t f = spin_lock_irq(&m->guard);
-	m->locked = 0;
-	m->owner  = 0;
-	spin_unlock_irq(&m->guard, f);
+	m->owner = 0;
+	__atomic_store_n(&m->locked, 0, __ATOMIC_RELEASE);
+	spin_order();
 }
+EXPORT(mutex_unlock);

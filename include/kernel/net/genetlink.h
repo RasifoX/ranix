@@ -44,7 +44,7 @@ typedef struct genl_req {
     int      dump;               /* NLM_F_DUMP: answer every object, end with DONE */
 } genl_req_t;
 
-typedef struct { uint8_t cmd; uint8_t flags; } genl_op_t;   /* flags: GENL_ADMIN_PERM, CAP_DO/DUMP */
+typedef struct { uint8_t cmd; uint8_t flags; } genl_op_t;   /* flags: GENL_ADMIN_PERM (CAP_NET_ADMIN of the machine), GENL_UNS_ADMIN_PERM (over the socket's network namespace), CAP_DO/DUMP */
 
 typedef struct genl_family {
     const char *name;
@@ -56,11 +56,13 @@ typedef struct genl_family {
     const char *const *mcgrps;   /* multicast group names, in the family's order */
     int      nmcgrps;
     uint32_t mcgrp_first;        /* id of mcgrps[0], set by genl_register */
+    void   (*gone)(const struct net_namespace *ns, uint32_t port);   /* a socket closed; NULL: of no interest */
     int    (*handle)(genl_req_t *r);   /* 0 or -errno; a dump's DONE is added after 0 */
 } genl_family_t;
 
 int  genl_register(genl_family_t *f);
 /* the request handler, from netlink.c for every NETLINK_GENERIC message */
+void genl_port_gone(const struct socket *s);   /* a generic netlink socket closes: the families forget its port */
 void genl_request(struct socket *s, const genl_nlhdr_t *h, const uint8_t *body, uint32_t blen);
 
 /* building */

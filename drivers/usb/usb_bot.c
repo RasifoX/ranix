@@ -21,6 +21,7 @@
 #include <kernel/block.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
+#include <kernel/lib/kfmt.h>
 #include <asm/arch.h>
 #include <drivers/usb/usb_bot.h>
 #include <drivers/usb/usb_time.h>
@@ -40,7 +41,7 @@ static usb_bot_disk_t g_disk[MAX_DISKS];
 static void bot_delay_ms(uint32_t ms)
 {
 	uint64_t t = usb_now();
-	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
+	while (usb_since(t) < ms * USB_NS_PER_MS) cpu_relax();
 }
 
 /* ---- BOT ---- */
@@ -62,19 +63,59 @@ typedef struct {
 	uint8_t  status;
 } __attribute__((packed)) csw_t;
 
+#define BOT_SENSE     96    /* in the command page, behind the CSW */
+#define BOT_SENSE_LEN 18
+
 #define BOT_OK      0
 #define BOT_CHECK   1       /* the device reports a failure: ask for sense */
 #define BOT_FAIL   (-1)     /* the transport lost its place, recovery has been run */
 
-static void bot_abort(usb_bot_t *b, int in, int rc)
+static const char *bot_name(const usb_bot_t *b)
 {
-	b->ops->recover(b, in, rc == USB_BOT_XFER_STALL);
-	b->ops->reset(b);
+	return b->disk ? b->disk->bd.name : "disk";
 }
 
-/* one SCSI command: the CBW, a data stage in b->data, the CSW */
+/* Every command fails at once from here on, until it is plugged in again. */
+static void bot_dead(usb_bot_t *b)
+{
+	b->dead = 1;
+	kprintf(KERN_ERR "%s: %s: does not answer and is given up; plug it in again, best in another port (USB 2, no hub)\n",
+	        b->ops->name, bot_name(b));
+}
+
+/* The transport lost its place. First the device's own reset; when it does not take
+ * that, or the command after it is lost too, its port's. A line for the log says what
+ * was lost, at most one in 5 s: a stick that hangs is otherwise only a slow machine. */
+static void bot_abort(usb_bot_t *b, int rc)
+{
+	const cbw_t *cbw = (const cbw_t *)b->cmd;
+	uint64_t now = usb_now();
+	b->failed++;
+	if (!b->said || usb_since(b->said) > 5000 * USB_NS_PER_MS) {
+		const uint8_t *c = cbw->cb;
+		b->said = now;
+		char how[40];
+		if (b->lost_code) ksnprintf(how, sizeof how, "transfer error, code %u", b->lost_code);
+		else ksnprintf(how, sizeof how, "no answer in time");
+		kprintf(KERN_WARN "%s: %s, %u Mbit/s: command %02x, block %u, %u bytes: %s, try %u\n", b->ops->name,
+		        bot_name(b), b->mbit, c[0],
+		        (uint32_t)c[2] << 24 | (uint32_t)c[3] << 16 | (uint32_t)c[4] << 8 | c[5], cbw->len,
+		        rc == USB_BOT_XFER_STALL ? "stalled" : rc == USB_BOT_XFER_ERROR ? how : "a wrong status", b->failed);
+	}
+	if (b->ops->reset(b) == 0 && b->failed < 2) return;
+	if (!b->ops->restart) return;
+	int r = b->ops->restart(b);
+	for (uint32_t t = 1; r != 0 && t < 3; t++) {     /* its firmware may be starting again */
+		bot_delay_ms(1000 * t);
+		r = b->ops->restart(b);
+	}
+	if (r != 0) bot_dead(b);
+	else kprintf(KERN_WARN "%s: %s: port reset, the disk is back\n", b->ops->name, bot_name(b));
+}
+
+/* one SCSI command: the CBW, a data stage at phys, the CSW */
 static int bot_scsi(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
-                    uint32_t dlen, int want_all)
+                    uint64_t phys, uint32_t dlen, int want_all)
 {
 	cbw_t *cbw = (cbw_t *)b->cmd;
 	uint32_t tag = ++b->tag;
@@ -88,13 +129,13 @@ static int bot_scsi(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
 	memcpy(cbw->cb, cdb, (size_t)cdblen);
 	uint32_t got = 0;
 	int rc = b->ops->bulk(b, 0, b->cmd_phys, 31, &got);
-	if (rc != USB_BOT_XFER_OK) { bot_abort(b, 0, rc); return BOT_FAIL; }
+	if (rc != USB_BOT_XFER_OK) { bot_abort(b, rc); return BOT_FAIL; }
 
 	uint32_t moved = 0;
 	if (dlen) {
-		rc = b->ops->bulk(b, data_in, b->data_phys, dlen, &moved);
+		rc = b->ops->bulk(b, data_in, phys, dlen, &moved);
 		if (rc == USB_BOT_XFER_STALL) b->ops->recover(b, data_in, 1);   /* the CSW still follows */
-		else if (rc != USB_BOT_XFER_OK) { bot_abort(b, data_in, rc); return BOT_FAIL; }
+		else if (rc != USB_BOT_XFER_OK) { bot_abort(b, rc); return BOT_FAIL; }
 	}
 
 	csw_t *csw = (csw_t *)(b->cmd + 64);
@@ -104,11 +145,12 @@ static int bot_scsi(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
 		b->ops->recover(b, 1, 1);
 		rc = b->ops->bulk(b, 1, b->cmd_phys + 64, 13, &got);
 	}
-	if (rc != USB_BOT_XFER_OK) { bot_abort(b, 1, rc); return BOT_FAIL; }
+	if (rc != USB_BOT_XFER_OK) { bot_abort(b, rc); return BOT_FAIL; }
 	if (got != 13 || csw->sig != 0x53425355 || csw->tag != tag || csw->status > 1) {
-		b->ops->reset(b);
+		bot_abort(b, USB_BOT_XFER_OK);
 		return BOT_FAIL;
 	}
+	b->failed = b->given_up = 0;
 	if (csw->status) return BOT_CHECK;
 	if (want_all && (moved != dlen || csw->residue)) return BOT_FAIL;
 	return BOT_OK;
@@ -122,18 +164,28 @@ static int bot_scsi(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
 static int bot_command(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
                        uint32_t dlen, int want_all)
 {
-	for (int t = 0; t < 8; t++) {
-		int rc = bot_scsi(b, cdb, cdblen, data_in, dlen, want_all);
+	const uint8_t *sense = b->cmd + BOT_SENSE;   /* not in b->data: a write is sent again from there */
+	int lost = 0;
+	for (int t = 0; t < 8 && !b->dead; t++) {
+		int rc = bot_scsi(b, cdb, cdblen, data_in, b->data_phys, dlen, want_all);
 		if (rc == BOT_OK) return 0;
-		if (rc == BOT_FAIL) {
-			if (t >= 2) return -1;
-			continue;
+		if (rc == BOT_CHECK) {
+			static const uint8_t rs[6] = {0x03, 0, 0, 0, BOT_SENSE_LEN, 0};
+			memset(b->cmd + BOT_SENSE, 0, BOT_SENSE_LEN);
+			rc = bot_scsi(b, rs, 6, 1, b->cmd_phys + BOT_SENSE, BOT_SENSE_LEN, 0);
 		}
-		uint8_t rs[6] = {0x03, 0, 0, 0, 18, 0};
-		if (bot_scsi(b, rs, 6, 1, 18, 0) != BOT_OK) return -1;
-		uint8_t key = b->data[2] & 0xF;
-		if (key == 2 && b->data[12] == 0x3A) return BOT_NO_MEDIUM;
-		if (key != 2 && key != 6) return -1;   /* only NOT READY and UNIT ATTENTION pass */
+		if (rc != BOT_OK) {
+			if (++lost < 3) continue;
+			/* two commands given up one after the other, each after resets: the
+			 * others on this lock do not wait for it any longer */
+			if (b->failed && ++b->given_up >= 2) bot_dead(b);
+			return -1;
+		}
+		uint8_t key = sense[2] & 0xF;
+		if (key == 2 && sense[12] == 0x3A) return BOT_NO_MEDIUM;
+		/* NOT READY, UNIT ATTENTION and ABORTED COMMAND pass; so may a medium or
+		 * hardware error, and "no sense" or "recovered" after a failed status */
+		if (key != 2 && key != 6 && key != 0xB && (key > 4 || t >= 3)) return -1;
 		bot_delay_ms(key == 2 ? 200 : 10);
 	}
 	return -1;
@@ -306,7 +358,7 @@ int usb_bot_attach(usb_bot_t *b)
 	uint8_t tur[6] = {0};
 	for (int t = 0; t < 25; t++) {               /* five seconds for a drive to wake */
 		int r = bot_command(b, tur, 6, 0, 0, 0);
-		if (r == 0) break;
+		if (r == 0 || b->dead) break;
 		if (r == BOT_NO_MEDIUM) {
 			kprintf(KERN_INFO "%s: a card reader with no card in it\n", b->ops->name);
 			return USB_BOT_NO_MEDIUM;

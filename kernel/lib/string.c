@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/lib/string.h>
 #include <kernel/hal.h>
 #include <kernel/proc.h>
@@ -30,8 +31,10 @@ int user_pages_mapped(const void *addr, size_t n)
 	uint64_t pg  = (uint64_t)addr & PAGE_MASK;
 	uint64_t end = ((uint64_t)addr + n - 1) & PAGE_MASK;
 	for (; pg <= end; pg += PAGE_SIZE) {
-		if (!arch_vm_get_paddr(p->vm->root, pg) || arch_vm_closed(p->vm, pg))
-			return 0;
+		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+		int in = arch_vm_get_paddr(p->vm->root, pg) && !arch_vm_closed(p->vm, pg);
+		spin_unlock_irq(&p->vm->fault_lock, lf);
+		if (!in) return 0;
 	}
 	return 1;
 }
@@ -59,6 +62,7 @@ long copy_from_user(void *dst, const void *src, size_t n)
 	if (!access_ok(src, n)) return -1;
 	return __copy_user(dst, (void *)src, n) ? -1 : 0;
 }
+EXPORT(copy_from_user);
 
 int user_cas32(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
 {
@@ -74,6 +78,7 @@ long copy_to_user(void *dst, const void *src, size_t n)
 	if (!access_ok(dst, n)) return -1;
 	return __copy_user(dst, (void *)src, n) ? -1 : 0;
 }
+EXPORT(copy_to_user);
 
 long __get_user_n(void *dst, const void *src, size_t n)
 {
@@ -181,6 +186,7 @@ void *memcpy(void *dst, const void *src, size_t n)
 
     return dst;
 }
+EXPORT(memcpy);
 
 void *memmove(void *dst, const void *src, size_t n)
 {
@@ -198,6 +204,7 @@ void *memmove(void *dst, const void *src, size_t n)
 
     return dst;
 }
+EXPORT(memmove);
 
 void *memset(void *dst, int c, size_t n)
 {
@@ -224,6 +231,7 @@ void *memset(void *dst, int c, size_t n)
 
     return dst;
 }
+EXPORT(memset);
 
 int memcmp(const void *a, const void *b, size_t n)
 {
@@ -238,6 +246,7 @@ int memcmp(const void *a, const void *b, size_t n)
     }
     return 0;
 }
+EXPORT(memcmp);
 
 size_t strlen(const char *s)
 {
@@ -245,6 +254,7 @@ size_t strlen(const char *s)
     while (*p) p++;
     return (size_t)(p - s);
 }
+EXPORT(strlen);
 
 char *strcpy(char *dst, const char *src)
 {
@@ -252,6 +262,7 @@ char *strcpy(char *dst, const char *src)
     while ((*d++ = *src++));
     return dst;
 }
+EXPORT(strcpy);
 
 char *strncpy(char *dst, const char *src, size_t n)
 {
@@ -281,6 +292,7 @@ int strcmp(const char *a, const char *b)
     while (*a && *a == *b) { a++; b++; }
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
+EXPORT(strcmp);
 
 int strncmp(const char *a, const char *b, size_t n)
 {
@@ -288,6 +300,7 @@ int strncmp(const char *a, const char *b, size_t n)
     if (!n) return 0;
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
+EXPORT(strncmp);
 
 char *strchr(const char *s, int c)
 {

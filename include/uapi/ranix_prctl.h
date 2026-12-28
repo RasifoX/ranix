@@ -12,7 +12,8 @@
  * between the hangup and the reader wakeup of a pty master close (tests/ranix_test.sh); 4 = the
  * same between a rename's answer and its dentry update; 8 = the same between a create's (open
  * O_CREAT, mkdir, mknod, symlink) answer and caching the new name; 16 = the same in an unlink or
- * rmdir between detaching the name's dentries and asking the filesystem */
+ * rmdir between detaching the name's dentries and asking the filesystem; 128 = no memory at the first
+ * try for a copy of a page table fork shared, where munmap and mprotect may not fail */
 #define PR_RANIX_TEST_HOOK       0x52580020
 /* Test kernels only, as above; ENOSYS where the arch has no domains: run operation arg2 (DOMT_*,
  * uapi/domain.h) with argument arg3 in the self-test's domain. Its result, or a negative errno. */

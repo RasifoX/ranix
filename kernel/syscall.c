@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/binfmt_misc.h>
 #include <kernel/landlock.h>
 #include <kernel/keys.h>
 #include <kernel/kexec.h>
@@ -17,6 +18,9 @@
 #include <kernel/capabilities.h>
 #include <kernel/proc.h>
 #include <kernel/domain.h>
+#include <kernel/mm/vmap.h>
+#include <kernel/module.h>
+#include <kernel/mm/vmalloc.h>
 #include <kernel/tick.h>
 #include <kernel/nsproxy.h>
 #include <kernel/cgroup.h>
@@ -564,6 +568,7 @@ static long struct_from_user(void *dst, size_t ksize, const void *usrc, size_t u
 #include "sys/syscall_ptrace.c"
 #include "sys/syscall_ipc.c"
 #include "sys/syscall_mm.c"
+#include "sys/syscall_mremap.c"
 #include "sys/syscall_numa.c"   /* move_pages, migrate_pages */
 #include "sys/syscall_sig.c"
 #include "sys/syscall_compat.c"
@@ -913,17 +918,23 @@ static long clone_flags_check(uint64_t flags)
 }
 
 /* Run fork(flags) for clone/clone3 with CLONE_PIDFD: the fd first, written to
- * *where before the child exists (a bad address is EFAULT, no child), bound
- * to the child after. */
+ * *where before the child exists (a bad address is EFAULT, no child), bound to
+ * the child as it gets its pid: it may be over before this returns. */
 static long clone_with_pidfd(uint64_t flags, int *where, long (*go)(const void *), const void *arg)
 {
 	if (!(flags & CLONE_PIDFD)) return go(arg);
-	int fd = pidfd_reserve(0);
+	process_t *me = task_current();
+	vfs_file_t *f = NULL;
+	int fd = pidfd_reserve(&f);
 	if (fd < 0) return fd;
-	if (copy_to_user(where, &fd, sizeof(fd)) != 0) { pidfd_unreserve(fd); return -EFAULT; }
-	long pid = go(arg);
-	if (pid <= 0) { pidfd_unreserve(fd); return pid; }
-	pidfd_bind(fd, (pid_t)pid);
+	long pid = -EFAULT;
+	if (copy_to_user(where, &fd, sizeof(fd)) == 0) {
+		me->fork_pidfd = f;
+		pid = go(arg);
+		me->fork_pidfd = NULL;
+	}
+	if (pid <= 0) pidfd_unreserve(fd, f);
+	fput(f);
 	return pid;
 }
 

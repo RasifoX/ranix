@@ -8,6 +8,7 @@
  * cannot be computed again from what is in memory later. The other half is the
  * request's own: the bytes it asked for, or the key of a stream as long as it
  * likes. The lock is held for that one block, whatever the length. */
+#include <kernel/export.h>
 #include <kernel/csprng.h>
 #include <kernel/errno.h>
 #include <kernel/hal.h>
@@ -98,6 +99,7 @@ void csprng_bytes(void *out, size_t len)
 	}
 	ct_wipe(own, sizeof(own));
 }
+EXPORT(csprng_bytes);
 
 /* How many of n bytes reach the caller's buffer. Page by page: one is there or it
  * is not, so the number is exact. */

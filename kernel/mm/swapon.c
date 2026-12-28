@@ -188,7 +188,7 @@ static int area_busy(vfs_file_t *f)
 	return 0;
 }
 
-static long area_open(vfs_file_t *f, const char *kpath, int flags)
+static long area_open(vfs_file_t *f, int flags)
 {
 	if (area_busy(f)) return -EBUSY;
 	int idx = -1;
@@ -207,9 +207,10 @@ static long area_open(vfs_file_t *f, const char *kpath, int flags)
 	n.next = 1;
 	n.inuse++;                         /* the header page is never a slot */
 	n.on = 1;
-	size_t pl = strlen(kpath);
+	const char *name = vfs_file_name(f);
+	size_t pl = strlen(name);
 	if (pl >= sizeof(n.path)) pl = sizeof(n.path) - 1;
-	memcpy(n.path, kpath, pl);
+	memcpy(n.path, name, pl);
 	uint64_t fl = spin_lock_irq(&swap_lock);
 	swap_areas[idx] = n;
 	spin_unlock_irq(&swap_lock, fl);
@@ -244,7 +245,7 @@ long swap_on(const char *kpath, int flags)
 	vfs_file_t *f = open_kernel(kpath, &r);
 	if (!f) return r;
 	mutex_lock(&swapon_lock);
-	r = area_open(f, kpath, flags);
+	r = area_open(f, flags);
 	mutex_unlock(&swapon_lock);
 	if (r) fput(f);
 	return r;
@@ -255,7 +256,8 @@ static int unuse_space(vm_space_t *vs, unsigned idx)
 {
 	uint64_t va = 0;
 	for (;;) {
-		uint64_t e = 0, at = 0, *pte;
+		uint64_t e = 0, at = 0;
+		const uint64_t *pte;
 		int budget = 4096;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		while (budget-- > 0 && (pte = arch_pte_next(vs, &va, USER_END))) {
@@ -397,7 +399,8 @@ int swap_proc_swaps(char *buf, size_t sz)
 
 uint64_t swap_vm_bytes(vm_space_t *vs)
 {
-	uint64_t n = 0, va = 0, *pte;
+	uint64_t n = 0, va = 0;
+	const uint64_t *pte;
 	while (va < USER_END) {
 		int budget = 4096;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);

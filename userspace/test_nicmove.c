@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/klog.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -122,6 +123,16 @@ static void goes_on(const char *what)
 	}
 	for (int i = 0; i < CONNS; i++) { if (c[i].still > worst) worst = c[i].still; c[i].still = 0; }
 	printf("%-46s stood still %6.1f ms\n", what, worst);
+}
+
+/* Is there a line about dev in the kernel's log that says this? */
+static int logged(const char *what)
+{
+	static char b[1 << 18];
+	int n = klogctl(3, b, sizeof b - 1), found = 0;
+	b[n > 0 ? n : 0] = 0;
+	for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) found |= strstr(l, dev) && strstr(l, what);
+	return found;
 }
 
 static int command(const char *what)
@@ -228,6 +239,7 @@ int main(int argc, char **argv)
 		hook_now(N_FAIL_STARTS, 0);
 		if (r == 0 || strcmp(runs(), "inside")) BAD("a move whose starts all fail: it runs %s", runs());
 		goes_on("a move that fails");
+		if (!logged("driver does not run outside the kernel")) BAD("no line in the log about it");
 	}
 	for (int i = 0; i < 20; i++) {
 		const char *to = i & 1 ? "in" : "out";

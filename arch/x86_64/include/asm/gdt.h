@@ -14,12 +14,15 @@
 #define GDT_USER_DS    0x2B   /* index 5: data and stack, for both */
 #define GDT_USER_CS    0x33   /* index 6: 64-bit code. SYSRET counts on this order */
 #define GDT_TSS        0x40   /* index 8 and 9: the 64-bit TSS */
-#define GDT_ENTRIES    16     /* 10-11 an LDT, 12-14 thread-local segments: empty so far */
+#define GDT_TLS_MIN    12     /* index 12-14: the running thread's own (set_thread_area) */
+#define GDT_TLS_ENTRIES 3
+#define GDT_ENTRIES    16     /* 10-11 an LDT: empty so far */
 
 #ifndef __ASSEMBLER__
 #include <uapi/types.h>
 
 void gdt_init(int cpu_id);
+void gdt_tls_load(const uint64_t d[GDT_TLS_ENTRIES]);   /* this CPU's thread-local entries. Interrupts off */
 void gdt_reload(void);        /* gdt.c: the limits a VM exit changed */
 
 void tss_set_rsp0(uint64_t rsp0);

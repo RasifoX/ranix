@@ -43,9 +43,14 @@ variant() {   # name mode mkfs-args...
 	rm -f "$img"
 	if ! mkfs.vfat "$@" -C "$img" "$SIZE" >/dev/null 2>&1; then echo "[$name] skipped: mkfs.vfat $* not supported here"; return 0; fi
 	fsck.vfat -n "$img" >/dev/null 2>&1 || { echo "FAIL: $name: fsck.vfat on the new image"; fails=$((fails + 1)); return 0; }
+	# the state of a volume the last user did not unmount, and a free count gone stale
+	if [ -n "$DIRTY" ]; then printf '\001' | dd of="$img" bs=1 seek=65 conv=notrunc 2>/dev/null; printf '\005\000\000\000' | dd of="$img" bs=1 seek=1000 conv=notrunc 2>/dev/null; fi
 	echo "[$name]"
 	if ! "$O/fatrw" "$img" "$mode"; then fails=$((fails + 1)); return 0; fi
 	fsck.vfat -n "$img" > "$O/fsck.out" 2>&1 && rc=0 || rc=$?
+	if [ -n "$DIRTY" ]; then
+		grep -q "Dirty bit is set" "$O/fsck.out" && ! grep -qi "free cluster" "$O/fsck.out" && rc=0 || rc=9
+	fi
 	if [ $rc -ne 0 ]; then
 		echo "FAIL: $name: fsck.vfat -n exit $rc:"; sed 's/^/  /' "$O/fsck.out"; fails=$((fails + 1)); return 0
 	fi
@@ -56,6 +61,8 @@ SIZE=6000   variant fat12        rw   -F 12 -s 4
 SIZE=40000  variant fat16        rw   -F 16
 SIZE=16384  variant fat16-512    rw   -F 16 -s 1
 SIZE=66000  variant fat32-512    rw   -F 32 -s 1
+DIRTY=1 SIZE=66000 variant fat32-dirty rw -F 32 -s 1
+DIRTY=
 SIZE=300000 variant fat32-4k     rw   -F 32 -s 8
 SIZE=800    variant fat12-full   full -F 12 -s 1
 SIZE=6000   variant fat16-full   full -F 16 -s 1

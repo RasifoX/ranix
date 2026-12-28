@@ -27,6 +27,7 @@ typedef struct {
 void ip_rx(netdev_t *dev, skb_t *skb);
 /* Prepend IP header and send. skb->data/len = payload on entry. */
 int  ip_tx(netdev_t *dev, skb_t *skb, uint32_t dst, uint8_t proto);
+int  ip_tx_from(netdev_t *dev, skb_t *skb, uint32_t src, uint32_t dst, uint8_t proto);   /* src 0: dev's */
 /* Checksums of a datagram as it came off the wire, checked before anything
  * reads it, as Linux's ip_rcv_core and its transports do: the IPv4 header's,
  * and the transport's (TCP and UDP over the pseudo-header, UDP's 0 meaning

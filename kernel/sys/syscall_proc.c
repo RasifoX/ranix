@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/ksyms.h>
 #include <kernel/keys.h>
 #include <kernel/rlimit.h>
@@ -163,6 +164,7 @@ static long sys_unshare(unsigned long flags)
 		mnt_namespace_t *ns = mnt_ns_clone(p->mnt_ns, p->user_ns);
 		if (!ns) return -ENOMEM;
 		ns_switch(p, PROC_NS_MNT, ns);
+		fs_enter_mnt_ns(p->fs, ns);
 	}
 	if (flags & CLONE_NEWNET) {
 		/* moves the caller into a new network namespace (only loopback) */
@@ -200,6 +202,9 @@ static const struct { int flag, kind; } setns_kinds[] = {
 #define SETNS_KINDS ((int)(sizeof setns_kinds / sizeof setns_kinds[0]))
 
 static vfs_fops_t pidfd_fops;
+static int is_pidfd(const vfs_file_t *f);
+static process_t *pidfd_proc(const vfs_file_t *f);
+static int pidfd_ended(const vfs_file_t *f);
 
 /* The namespace an open namespace file names, held, and its kind; NULL for any
  * other file */
@@ -217,13 +222,23 @@ static void *nsfile_get(vfs_file_t *f, int *kind)
 	return NULL;
 }
 
-/* May p join a namespace of this kind: CAP_SYS_ADMIN. A mount namespace moves
+/* CAP_SYS_ADMIN over ns: the machine's, or (network, UTS) that of the user namespace it
+ * was made in, and p's own set has it too, as Linux's netns_install and utsns_install. */
+static int setns_capable(process_t *p, int kind, void *ns)
+{
+	if (capable_task(p, CAP_SYS_ADMIN)) return 1;
+	if (kind != PROC_NS_NET && kind != PROC_NS_UTS) return 0;
+	struct user_namespace *of = kind == PROC_NS_NET ? ((net_namespace_t *)ns)->owner : ((uts_namespace_t *)ns)->user_ns;
+	return capable_own_ns(p, CAP_SYS_ADMIN) && ns_capable_task(p, of, CAP_SYS_ADMIN);
+}
+
+/* May p join ns: CAP_SYS_ADMIN over it. A mount namespace moves
  * the caller's root and cwd to its root, as Linux's mntns_install: that takes
  * CAP_SYS_CHROOT too, and a task whose root and cwd another shares (CLONE_FS,
  * a thread) cannot move them for both, EINVAL. */
-static int setns_may(process_t *p, int kind)
+static int setns_may(process_t *p, int kind, void *ns)
 {
-	if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
+	if (!setns_capable(p, kind, ns)) return -EPERM;
 	if (kind != PROC_NS_MNT) return 0;
 	if (!capable_task(p, CAP_SYS_CHROOT)) return -EPERM;
 	return p->fs && p->fs->users > 1 ? -EINVAL : 0;
@@ -235,13 +250,16 @@ static void setns_commit(process_t *p, int kind, void *ns)
 	/* like unshare(CLONE_NEWPID): the caller's own pid ns is unchanged; the
 	 * joined ns becomes the ns for its future children */
 	void *old = proc_swap_ns(p, kind, ns);
-	if (kind == PROC_NS_MNT) fs_set_root(p->fs, mnt_ns_root_get(ns), "/");   /* "/" takes no memory: 0 */
+	if (kind == PROC_NS_MNT) {
+		fs_set_root(p->fs, mnt_ns_root_get(ns), NULL, NULL, "/");   /* takes no memory: 0 */
+		fs_settle(p->fs);
+	}
 	if (old) ns_put_kind(kind, old);
 }
 
 static long setns_one(process_t *p, int kind, void *ns)
 {
-	int r = setns_may(p, kind);
+	int r = setns_may(p, kind, ns);
 	if (r) { ns_put_kind(kind, ns); return r; }
 	setns_commit(p, kind, ns);
 	return 0;
@@ -254,17 +272,15 @@ static long setns_pidfd(process_t *p, vfs_file_t *f, int nstype)
 	for (int i = 0; i < SETNS_KINDS; i++) all |= setns_kinds[i].flag;
 	if (!nstype || (nstype & ~all)) return -EINVAL;
 	pid_t pid = (pid_t)(uint64_t)f->inode->priv;
-	process_t *t = pid > 0 ? proc_get(pid) : NULL;
-	int gone = !t || t->start_tick > f->inode->ino || proc_group_exited(pid);
-	if (t) proc_put(t);
-	if (gone) return -ESRCH;
+	if (pidfd_ended(f)) return -ESRCH;
 	void *ns[SETNS_KINDS] = { 0 };
 	long r = 0;
 	for (int i = 0; i < SETNS_KINDS && !r; i++) {
 		if (!(nstype & setns_kinds[i].flag)) continue;
 		ns[i] = proc_get_ns(pid, setns_kinds[i].kind);
-		r = !ns[i] ? -ESRCH : setns_may(p, setns_kinds[i].kind);
+		r = !ns[i] ? -ESRCH : setns_may(p, setns_kinds[i].kind, ns[i]);
 	}
+	if (!r && pidfd_ended(f)) r = -ESRCH;   /* these may be the next owner's of the pid */
 	for (int i = 0; i < SETNS_KINDS; i++) {
 		if (!ns[i]) continue;
 		if (r) ns_put_kind(setns_kinds[i].kind, ns[i]);
@@ -286,7 +302,7 @@ static long sys_setns(int fd, int nstype)
 		for (int i = 0; i < SETNS_KINDS; i++) if (setns_kinds[i].kind == kind) flag = setns_kinds[i].flag;
 		if (nstype != 0 && nstype != flag) ns_put_kind(kind, ns);
 		else r = setns_one(p, kind, ns);
-	} else if (f->inode && f->inode->fops == &pidfd_fops) {
+	} else if (is_pidfd(f)) {
 		r = setns_pidfd(p, f, nstype);
 	}
 	fput(f);
@@ -1043,6 +1059,7 @@ uint64_t mono_ns(void)
 	mono_time(&s, &n);
 	return (uint64_t)s * 1000000000ULL + (uint64_t)n;
 }
+EXPORT(mono_ns);
 
 #define CLOCK_REALTIME   0
 #define CLOCK_MONOTONIC  1
@@ -1183,6 +1200,7 @@ void rtc_init(void)
 
 /* filesystem timestamps: real wall-clock once the RTC set it, else uptime. */
 void ranix_walltime(int64_t *sec, int64_t *nsec) { real_time(sec, nsec); }
+EXPORT(ranix_walltime);
 void ranix_monotime(int64_t *sec, int64_t *nsec) { mono_time(sec, nsec); }
 void ranix_times_at(uint64_t ns, int64_t *msec, int64_t *mnsec, int64_t *rsec, int64_t *rnsec)
 {
@@ -1747,8 +1765,8 @@ static long sys_sysinfo(void *info)
 static long sys_execve(const char *path, char * const argv[], char * const envp[]);
 
 /* What execve was asked to run: a path, or with src the file src has open, which the
- * path only names. src_fd: the name is /dev/fd/src_fd (else -1). nofollow: a link at
- * the path's end is refused (ELOOP). */
+ * path only names. src_fd: the name is /dev/fd/src_fd, or a name in that directory
+ * (else -1). nofollow: a link at the path's end is refused (ELOOP). */
 typedef struct {
 	vfs_file_t *src;
 	int         src_fd;
@@ -1757,8 +1775,9 @@ typedef struct {
 static long do_execve(char *kpath, char * const argv[], char * const envp[], exec_what_t what);
 
 /* ── pidfd (glibc 2.36+) ─────────────────────────────────────────────────────
- * A file descriptor referring to a process: the pid lives in the inode and
- * pidfd_send_signal translates into the normal kill path. As on Linux it polls
+ * A file descriptor referring to a process: the inode has its pid in priv and
+ * in ino the serial it was born with (ino.h), which no later owner of the pid
+ * has. Every use asks pidfd_proc for the process. As on Linux it polls
  * readable once the process has exited. Python's asyncio waits for a child that
  * way and then calls a blocking waitpid: with no poll the fd was always
  * readable, so asyncio stopped reading the child's output to wait for it, and a
@@ -1768,17 +1787,53 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[], exe
  * frees the inode — otherwise fd_table_put would kfree a bogus pointer */
 static int pidfd_close_vfs(vfs_file_t *f) { if (f->inode) f->inode->priv = NULL; return 0; }
 
-/* POLLIN once every task of the process has exited, it is reaped, or its pid
- * was taken by a later one (the inode's ino holds the tick the fd was opened
- * at). task_exit tells proc_exit_src when the group's last task goes. */
-static int pidfd_poll(vfs_file_t *f)
+/* One that names a process (not before pidfd_bind) */
+static int is_pidfd(const vfs_file_t *f)
 {
-	pid_t pid = f->inode ? (pid_t)(uint64_t)f->inode->priv : 0;
-	process_t *t = pid > 0 ? proc_get(pid) : NULL;
-	int gone = !t || t->start_tick > f->inode->ino || proc_group_exited(pid);
-	if (t) proc_put(t);
-	return gone ? POLLIN_SET : 0;
+	return f && f->inode && f->inode->fops == &pidfd_fops && __atomic_load_n(&f->inode->priv, __ATOMIC_ACQUIRE);
 }
+
+/* The process the pidfd f names, held (proc_put): alive, or a zombie not reaped
+ * yet. NULL once it is reaped, whoever has its pid now. */
+static process_t *pidfd_proc(const vfs_file_t *f)
+{
+	process_t *t = is_pidfd(f) ? proc_get((pid_t)(uint64_t)f->inode->priv) : NULL;
+	if (t && t->born != f->inode->ino) {
+		proc_put(t);
+		t = NULL;
+	}
+	return t;
+}
+
+/* Has every task of it exited? The pid is asked first: if it is still the same
+ * process afterwards, that was the answer about it. */
+static int pidfd_ended(const vfs_file_t *f)
+{
+	int ended = !is_pidfd(f) || proc_group_exited((pid_t)(uint64_t)f->inode->priv);
+	process_t *t = pidfd_proc(f);
+	if (!t) return 1;
+	proc_put(t);
+	return ended;
+}
+
+/* The process fd names, as pidfd_proc: 0, *t NULL when it is gone; -EBADF for no
+ * fd and for one that is no pidfd (Linux's pidfd_get_pid) */
+static int pidfd_get(int fd, process_t **t, int *nonblock)
+{
+	*t = NULL;
+	vfs_file_t *f = fget(task_current()->fds, fd);
+	int r = is_pidfd(f) ? 0 : -EBADF;
+	if (!r) {
+		*t = pidfd_proc(f);
+		if (nonblock) *nonblock = (f->flags & O_NONBLOCK) != 0;
+	}
+	if (f) fput(f);
+	return r;
+}
+
+/* POLLIN once every task of the process has exited, for ever: task_exit tells
+ * proc_exit_src when the group's last task goes. */
+static int pidfd_poll(vfs_file_t *f) { return pidfd_ended(f) ? POLLIN_SET : 0; }
 static struct poll_src *pidfd_poll_src(vfs_file_t *f)
 {
 	return proc_exit_src(f->inode ? (pid_t)(uint64_t)f->inode->priv : 0);
@@ -1795,9 +1850,7 @@ static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .
 int pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz)
 {
 	if (!f || !f->inode || f->inode->fops != &pidfd_fops || sz < 64) return 0;
-	pid_t pid = (pid_t)(uint64_t)f->inode->priv;
-	process_t *t = pid > 0 ? proc_get(pid) : NULL;
-	if (t && t->start_tick > f->inode->ino) { proc_put(t); t = NULL; }   /* the pid was taken again */
+	process_t *t = pidfd_proc(f);
 	size_t n = 0;
 	#define PUT(s) do { for (const char *q_ = (s); *q_ && n + 1 < sz; q_++) buf[n++] = *q_; } while (0)
 	#define NUM(v) do { char d_[24]; int k_ = 0; uint64_t x_ = (v); \
@@ -1833,28 +1886,29 @@ static long sys_pidfd_open(pid_t pid, unsigned int flags)
 	process_t *t = proc_get_user(pid);
 	if (!t) return -ESRCH;
 	pid_t global = (pid_t)t->pid;   /* the fd can reach another pid namespace */
+	uint64_t born = t->born;
 	proc_put(t);
-	return pidfd_open_since(global, kernel_ticks, flags);
+	return pidfd_open_since(global, born, flags);
 }
 
 /* A pidfd for the process with global pid `global`, which must have been
- * running at tick `since`: one started later under the same pid is another
+ * born by the serial `since`: one born later under the same pid is another
  * process, and that is ESRCH, as Linux's pidfd_prepare for a struct pid with
- * no task left. SO_PEERPIDFD and SCM_PIDFD use it with the tick the peer's
- * credentials were taken at. */
+ * no task left. SO_PEERPIDFD and SCM_PIDFD use it with the last serial given
+ * when the peer's credentials were taken. */
 int pidfd_open_since(pid_t global, uint64_t since, unsigned int flags)
 {
 	process_t *t = global > 0 ? proc_get(global) : NULL;
 	if (!t) return -ESRCH;
-	int gone = t->start_tick > since;
+	uint64_t born = t->born;
 	proc_put(t);
-	if (gone) return -ESRCH;
+	if (born > since) return -ESRCH;
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return -ENOMEM;
 	memset(in, 0, sizeof(*in));
 	in->fops     = &pidfd_fops;
 	in->priv     = (void *)(uint64_t)global;
-	in->ino      = since;   /* a process started after this is another one */
+	in->ino      = born;
 	in->refcount = 1;
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }
@@ -1868,7 +1922,7 @@ int pidfd_open_since(pid_t global, uint64_t since, unsigned int flags)
 /* CLONE_PIDFD: the fd is made before the child, so a full table fails the
  * clone instead of leaving a child nobody was told of (Linux copy_process).
  * Until pidfd_bind it names no process: signals give EBADF, poll says gone. */
-int pidfd_reserve(unsigned int flags)
+int pidfd_reserve(vfs_file_t **held)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return -ENOMEM;
@@ -1878,44 +1932,25 @@ int pidfd_reserve(unsigned int flags)
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
-	f->flags = O_RDWR | (flags & O_NONBLOCK);
+	f->flags = O_RDWR;
+	f->refcount = 1;   /* the caller's, before another thread can close the number */
 	int fd = fd_alloc_own(f, in, 1);
 	if (fd < 0) { kfree(f); kfree(in); }
+	else *held = f;
 	return fd;
 }
 
-void pidfd_bind(int fd, pid_t pid)
+/* The new child t is in the task table and does not run yet; sched_lock held */
+void pidfd_bind(vfs_file_t *f, const process_t *t)
 {
-	process_t *t = pid > 0 ? proc_get_user(pid) : NULL;
-	vfs_file_t *f = fget(task_current()->fds, fd);
-	if (f && f->inode && f->inode->fops == &pidfd_fops && t) {
-		f->inode->ino  = t->start_tick;   /* this process, not one started later */
-		f->inode->priv = (void *)(uint64_t)t->pid;
-	}
-	if (f) fput(f);
-	if (t) proc_put(t);
+	f->inode->ino = t->born;
+	__atomic_store_n(&f->inode->priv, (void *)(uint64_t)t->pid, __ATOMIC_RELEASE);
 }
 
-void pidfd_unreserve(int fd)
+void pidfd_unreserve(int fd, const vfs_file_t *f)
 {
-	sys_close(fd);
-}
-
-/* waitid(P_PIDFD, fd): the process fd names, as the caller numbers it, and
- * whether the fd is O_NONBLOCK. -EBADF for no fd and for one that is no pidfd
- * (Linux's pidfd_get_pid). */
-static int pidfd_target(int fd, pid_t *pid, int *nonblock)
-{
-	vfs_file_t *f = fget(task_current()->fds, fd);
-	if (!f) return -EBADF;
-	int r = 0;
-	if (!f->inode || f->inode->fops != &pidfd_fops || !f->inode->priv) r = -EBADF;
-	else {
-		*pid = pid_to_user((pid_t)(uint64_t)f->inode->priv);
-		*nonblock = (f->flags & O_NONBLOCK) != 0;
-	}
-	fput(f);
-	return r;
+	vfs_file_t *was = fd_remove_same(task_current()->fds, fd, f);
+	if (was) fput(was);
 }
 
 static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int flags)
@@ -1924,12 +1959,12 @@ static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int f
 	vfs_file_t *f = fget(task_current()->fds, pidfd);
 	if (!f) return -EBADF;
 	/* a pidfd, or a /proc/<pid> directory: Linux takes both */
-	pid_t pid = !f->inode ? 0
-	          : f->inode->fops == &pidfd_fops ? (pid_t)(uint64_t)f->inode->priv
-	          : (pid_t)procfs_dir_pid(f->inode);
+	process_t *t = NULL;
+	int is = is_pidfd(f);
+	if (is) t = pidfd_proc(f);
+	else is = procfs_dir_task(f->inode, &t);
 	fput(f);
-	if (pid <= 0) return -EBADF;
-	process_t *t = proc_get(pid);
+	if (!is) return -EBADF;
 	long r = (t && task_pid_nr_ns(t, current_pid_ns())) ? pidfd_signal_task(t, sig, info) : -3;
 	proc_put(t);
 	return r;
@@ -1941,21 +1976,22 @@ static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int f
 static long sys_pidfd_getfd(int pidfd, int targetfd, unsigned int flags)
 {
 	if (flags) return -EINVAL;
-	vfs_file_t *pf = fget(task_current()->fds, pidfd);
-	if (!pf) return -EBADF;
-	pid_t pid = (pf->inode && pf->inode->fops == &pidfd_fops)
-	          ? (pid_t)(uint64_t)pf->inode->priv : 0;
-	fput(pf);
-	if (pid <= 0) return -EBADF;
-	process_t *t = proc_get(pid);
+	process_t *t = NULL;
+	int r = pidfd_get(pidfd, &t, NULL);
+	if (r) return r;
 	if (!t || !task_pid_nr_ns(t, current_pid_ns())) { proc_put(t); return -ESRCH; }
+	/* asked and taken under the target's cred_guard, as Linux's __pidfd_fget
+	 * under exec_update_lock: the file is not one that a program with more
+	 * rights opened after the question */
+	if (mutex_lock_killable(&t->cred_guard)) { proc_put(t); return -EINTR; }
 	int may = ptrace_may_access(t);
 	fd_table_t *tfds = may ? task_get_fds(t) : NULL;
+	vfs_file_t *f = tfds ? fget_raw(tfds, targetfd) : NULL;
+	if (tfds) fd_table_put(tfds);
+	mutex_unlock(&t->cred_guard);
 	proc_put(t);
 	if (!may) return -EPERM;
 	if (!tfds) return -ESRCH;
-	vfs_file_t *f = fget_raw(tfds, targetfd);
-	fd_table_put(tfds);
 	if (!f) return -EBADF;
 	int fd = fd_alloc_from(task_current()->fds, f, 0, 1);   /* takes its own reference */
 	fput(f);
@@ -2155,11 +2191,9 @@ out:
 static long sys_process_mrelease(int pidfd, unsigned int flags)
 {
 	if (flags) return -EINVAL;
-	vfs_file_t *f = fget(task_current()->fds, pidfd);
-	if (!f) return -EBADF;
-	if (!f->inode || f->inode->fops != &pidfd_fops) { fput(f); return -EBADF; }
-	process_t *t = proc_get((pid_t)(uint64_t)f->inode->priv);
-	fput(f);
+	process_t *t = NULL;
+	int e = pidfd_get(pidfd, &t, NULL);
+	if (e) return e;
 	if (!t) return -ESRCH;
 	long r = (t->sig_pending & SIG_BIT(SIGKILL)) || t->state == PROC_ZOMBIE || t->state == PROC_DEAD ? 0 : -22;
 	proc_put(t);
@@ -2241,7 +2275,8 @@ static long sys_execveat(int dirfd, const char *path, char * const argv[],
 	int r = resolve_path(kp, dirfd, path);
 	if (r) { kfree(kp); return r; }
 	/* Linux do_open_execat: no LOOKUP_FOLLOW, so a final symlink is ELOOP */
-	return do_execve(kp, argv, envp, (exec_what_t){ .src_fd = -1, .nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0 });
+	return do_execve(kp, argv, envp, (exec_what_t){ .src_fd = first == '/' || dirfd == AT_FDCWD ? -1 : dirfd,
+	                                                .nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0 });
 }
 
 #define SHEBANG_MAX_DEPTH 4
@@ -2255,6 +2290,7 @@ static long sys_execve(const char *path, char * const argv[], char * const envp[
 	size_t n = r ? 0 : strlen(kp);
 	/* "prog/": nothing, no directory, or one, which does not run */
 	if (n > 1 && kp[n - 1] == '/' && !(r = resolve_path(kp, AT_FDCWD, path))) r = -EACCES;
+	if (!r) r = n ? vfs_path_given(kp) : -ENOENT;
 	if (r) { kfree(kp); return r; }
 	return do_execve(kp, argv, envp, (exec_what_t){ .src_fd = -1 });
 }
@@ -2318,49 +2354,114 @@ static void exec_args_free(exec_args_t *a)
 	kfree(a->kstrs); kfree(a->kargv); kfree(a->kenvp);
 }
 
-/* The VFS walks absolute paths only: put the working directory in front of a
- * relative path. -ENAMETOOLONG if it does not fit. */
-static int exec_make_absolute(process_t *p, char *kpath)
+/* What leads to the program that execve starts in the end */
+typedef struct {
+	char *pre[SHEBANG_MAX_DEPTH * 3 + 1];   /* the words before the caller's argv, kmalloc'd */
+	int   n;
+	int   argv0;             /* the caller's argv[0] follows them too */
+	int   preserved;         /* AT_FLAGS_PRESERVE_ARGV0: binfmt_misc kept an argv[0] */
+	int   creds;             /* the new ids are prog's to give */
+	vfs_file_t *prog;        /* the file the program finds open (AT_EXECFD), or NULL */
+} exec_lead_t;
+
+static void exec_lead_free(exec_lead_t *l)
 {
-	int i = strlen(kpath);
-	if (i && kpath[0] != '/') {
-		fs_path_t *cwd = fs_cwd_get(p->fs);
-		int bl = strlen(cwd->s);
-		if (bl + 1 + i >= PATH_MAX) { fs_path_put(cwd); return -ENAMETOOLONG; }
-		memmove(kpath + bl + 1, kpath, i + 1);
-		memcpy(kpath, cwd->s, bl);
-		kpath[bl] = '/';
-		fs_path_put(cwd);
-	}
-	return 0;
+	while (l->n) kfree(l->pre[--l->n]);
+	if (l->prog) fput(l->prog);
+	l->prog = NULL;
 }
 
-/* Open the image, #! interpreters resolved. Each script level prepends
- * [interp, optarg?, scriptpath] to pre[] and the original argv[0] is dropped. The
+/* interp, opt (if there is one) and name go before the argv so far, whose first
+ * word goes: a script's interpreter gets the script's name in its place. keep: it
+ * stays, after the name. */
+static void exec_prepend(exec_lead_t *l, char *interp, char *opt, char *name, int keep)
+{
+	int add = opt ? 3 : 2, drop = l->n > 0 && !keep;
+	if (!l->n) l->argv0 = keep;
+	if (drop) kfree(l->pre[0]);
+	memmove(l->pre + add, l->pre + drop, (size_t)(l->n - drop) * sizeof(*l->pre));
+	l->pre[0] = interp;
+	if (opt) l->pre[1] = opt;
+	l->pre[add - 1] = name;
+	l->n += add - drop;
+}
+
+/* The interpreter of the file f, called name, by a rule of binfmt_misc: 1 and *next
+ * says what to run instead, with *interp its path (a word of l), 0 when there is none,
+ * or -errno. head: f's first bytes. */
+static long exec_misc(process_t *p, exec_lead_t *l, vfs_file_t *f, const char *name, const char *head,
+                      exec_what_t what, exec_what_t *next, const char **interp)
+{
+	binfmt_misc_t m;
+	if (!binfmt_misc_find(head, name, &m)) return 0;
+	size_t in = strlen(m.interp) + 1, nl = strlen(name) + 1;
+	long r = 0;
+	if (what.src_fd >= 0 && fd_is_cloexec(p->fds, what.src_fd)) r = -ENOENT;   /* as for a script */
+	/* one file is handed over open, not two */
+	else if ((m.flags & BINFMT_MISC_OPEN) && l->prog) r = -ENOEXEC;
+	char *path = r ? NULL : kmalloc(in), *file = r ? NULL : kmalloc(nl);
+	if (!r && (!path || !file)) r = -ENOMEM;
+	if (r) {
+		kfree(path);
+		kfree(file);
+		if (m.file) fput(m.file);
+		return r;
+	}
+	memcpy(path, m.interp, in);
+	memcpy(file, name, nl);
+	if (m.flags & BINFMT_MISC_OPEN) {
+		__atomic_add_fetch(&f->refcount, 1, __ATOMIC_RELAXED);   /* nobody writes to it while it is open so */
+		l->prog = f;
+		l->creds = !!(m.flags & BINFMT_MISC_CREDS);
+	}
+	if (m.flags & BINFMT_MISC_ARGV0) l->preserved = 1;
+	exec_prepend(l, path, NULL, file, !!(m.flags & BINFMT_MISC_ARGV0));
+	*next = (exec_what_t){ .src = m.file, .src_fd = -1 };
+	*interp = path;
+	return 1;
+}
+
+/* Open the image, interpreters resolved: those of binfmt_misc's rules first, as on
+ * Linux, then #!. Each level puts its words before the argv so far (*l). The
  * shebang line is truncated at 127 bytes; nested up to SHEBANG_MAX_DEPTH levels.
- * pre[] entries are kmalloc'd kernel strings. On success *kpathp is the path of
- * the image to load and *img its file, held; on failure everything is freed. */
-static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *pre_n,
+ * On success kpath is the path of the image to load and *img its file, held; on
+ * failure *l is freed. */
+static long exec_resolve_shebang(process_t *p, char *kpath, const char *name, exec_lead_t *l,
                                  exec_what_t what, vfs_file_t **img)
 {
-	char *kpath = *kpathp;
-	int shebang_n = 0;
-#define SHEBANG_FAIL(code) do { \
-		for (int _k = 0; _k < shebang_n; _k++) kfree(pre[_k]); \
-		kfree(kpath); return (code); } while (0)
+	vfs_file_t *held = NULL;   /* what.src, when a rule brought it */
+	long r;
 	for (int depth = 0; ; depth++) {
 		vfs_file_t *f;
-		long r = vfs_open_exec(kpath, what.src, what.nofollow, &f);
-		if (r) SHEBANG_FAIL(r);
+		r = vfs_open_exec(kpath, what.src, what.nofollow, &f);
+		if (held) fput(held);
+		held = NULL;
+		if (r) goto fail;
 		char hdr[SHEBANG_LINE_MAX + 1];
 		long got = vfs_file_kread(f, hdr, sizeof(hdr) - 1);
-		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') { *img = f; break; }   /* not a script */
+		if (__atomic_load_n(&binfmt_misc_active, __ATOMIC_RELAXED) && got > 0) {
+			memset(hdr + got, 0, sizeof(hdr) - (size_t)got);
+			r = exec_misc(p, l, f, name, hdr, what, &what, &name);
+			if (r) fput(f);
+			if (r < 0) goto fail;
+			if (r) {
+				held = what.src;
+				r = -ELOOP;
+				if (depth + 1 >= SHEBANG_MAX_DEPTH) goto fail;
+				memcpy(kpath, name, strlen(name) + 1);
+				if ((r = vfs_path_given(kpath))) goto fail;
+				continue;
+			}
+		}
+		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') { *img = f; return 0; }   /* not a script */
 		fput(f);
-		/* a script run from a file: the interpreter reads it as /dev/fd/N, which
-		 * a close-on-exec descriptor does not outlive (Linux: ENOENT) */
-		if (what.src_fd >= 0 && fd_is_cloexec(p->fds, what.src_fd)) SHEBANG_FAIL(-2);
+		/* a script run from a descriptor: the interpreter finds it at /dev/fd/N,
+		 * which a close-on-exec one does not outlive (Linux: ENOENT) */
+		r = -ENOENT;
+		if (what.src_fd >= 0 && fd_is_cloexec(p->fds, what.src_fd)) goto fail;
 		what = (exec_what_t){ .src_fd = -1 };   /* from here on the interpreter is a path */
-		if (depth + 1 >= SHEBANG_MAX_DEPTH) SHEBANG_FAIL(-40);   /* ELOOP */
+		r = -ELOOP;
+		if (depth + 1 >= SHEBANG_MAX_DEPTH) goto fail;
 
 		int hn = (int)got;
 		hdr[hn] = '\0';
@@ -2368,48 +2469,42 @@ static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *p
 
 		int s2 = 2; while (hdr[s2] == ' ' || hdr[s2] == '\t') s2++;
 		int ie = s2; while (hdr[ie] && hdr[ie] != ' ' && hdr[ie] != '\t') ie++;
-		if (ie == s2) SHEBANG_FAIL(-8);   /* ENOEXEC: empty interpreter */
+		r = -ENOEXEC;
+		if (ie == s2) goto fail;   /* empty interpreter */
 
-		int as = ie, ae = ie;
+		int as = ie, ae;
 		while (hdr[as] == ' ' || hdr[as] == '\t') as++;
 		ae = as; while (hdr[ae]) ae++;
 		int has_arg = (ae > as);
 		hdr[ie] = '\0';   /* terminate interpreter (must come after scanning past it) */
 
-		char *interp = kmalloc(PATH_MAX);
-		if (!interp) SHEBANG_FAIL(-12);
-		int c = 0; for (; hdr[s2 + c]; c++) interp[c] = hdr[s2 + c];
-		interp[c] = '\0';
-		pre[shebang_n++] = interp;
-
-		if (has_arg) {
-			char *opt = kmalloc((size_t)(ae - as) + 1);
-			if (!opt) { kfree(interp); shebang_n--; SHEBANG_FAIL(-12); }
-			int oc = 0; for (; as + oc < ae; oc++) opt[oc] = hdr[as + oc];
-			opt[oc] = '\0';
-			pre[shebang_n++] = opt;
+		size_t in = (size_t)(ie - s2) + 1, on = (size_t)(ae - as) + 1, nl = strlen(name) + 1;
+		char *interp = kmalloc(in), *opt = has_arg ? kmalloc(on) : NULL, *script = kmalloc(nl);
+		if (!interp || !script || (has_arg && !opt)) {
+			kfree(interp); kfree(opt); kfree(script);
+			r = -ENOMEM;
+			goto fail;
 		}
-		pre[shebang_n++] = kpath;   /* script path becomes next positional */
+		memcpy(interp, hdr + s2, in);
+		if (opt) memcpy(opt, hdr + as, on);
+		memcpy(script, name, nl);
+		exec_prepend(l, interp, opt, script, 0);   /* its name becomes the next positional */
 
-		kpath = kmalloc(PATH_MAX);
-		if (!kpath) { /* interp string still freeable via pre */
-			for (int _k = 0; _k < shebang_n; _k++) kfree(pre[_k]);
-			return -ENOMEM;
-		}
-		c = 0; for (; interp[c] && c < PATH_MAX - 1; c++) kpath[c] = interp[c];
-		kpath[c] = '\0';
+		memcpy(kpath, interp, in);
+		name = interp;
+		if ((r = vfs_path_given(kpath))) goto fail;
 	}
-#undef SHEBANG_FAIL
-	*kpathp = kpath;
-	*pre_n = shebang_n;
-	return 0;
+fail:
+	if (held) fput(held);
+	exec_lead_free(l);
+	return r;
 }
 
-/* One try at staging into cap bytes of strings: pre[] then the caller's argv,
- * skipping its argv[0] when a #! prefix replaces it, then envp. -E2BIG when
- * they do not fit. On failure nothing is left allocated in *a; pre[] stays the
+/* One try at staging into cap bytes of strings: l's words then the caller's argv,
+ * skipping its argv[0] when they replace it, then envp. -E2BIG when
+ * they do not fit. On failure nothing is left allocated in *a; l stays the
  * caller's. */
-static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
+static long exec_stage_try(exec_args_t *a, const exec_lead_t *l,
                            char * const argv[], char * const envp[], int cap)
 {
 	memset(a, 0, sizeof(*a));
@@ -2418,8 +2513,8 @@ static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
 
 	/* count args/env (bounded so an unterminated user array can't loop forever) */
 	int max_ptrs = (int)(ARG_WIN_BYTES / sizeof(uint64_t));
-	/* a shebang prefix replaces argv[0]; skip the caller's argv[0] in that case */
-	int user_skip = shebang_n ? 1 : 0;
+	const int shebang_n = l->n;
+	int user_skip = shebang_n && !l->argv0;
 	long user_argc = exec_count_uvec(argv, max_ptrs);
 	long ucount_env = exec_count_uvec(envp, max_ptrs);
 	if (user_argc < 0 || ucount_env < 0) { exec_args_free(a); return -EFAULT; }
@@ -2445,9 +2540,9 @@ static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
 		if (empty_argv) {
 			if (koff + 1 <= cap) { kstrs[koff++] = 0; sr = 0; }
 		} else if (i < shebang_n) {
-			int n = strlen(pre[i]);
+			int n = strlen(l->pre[i]);
 			if (koff + n + 1 <= cap) {
-				memcpy(kstrs + koff, pre[i], (size_t)n + 1);
+				memcpy(kstrs + koff, l->pre[i], (size_t)n + 1);
 				koff += n + 1;
 				sr = 0;
 			}
@@ -2481,16 +2576,16 @@ static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
  * strings take what they need, from a page up to ARG_STR_MAX: one 128 KB block
  * per exec failed on a modem whose 57 MB were in pieces, and then no program
  * started at all (busybox: Out of memory). */
-static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
+static long exec_stage_args(exec_args_t *a, exec_lead_t *l,
                             char * const argv[], char * const envp[])
 {
 	long r;
 	for (int cap = PAGE_SIZE; ; cap *= 2) {
 		if (cap > ARG_STR_MAX) cap = ARG_STR_MAX;
-		r = exec_stage_try(a, pre, shebang_n, argv, envp, cap);
+		r = exec_stage_try(a, l, argv, envp, cap);
 		if (r != -E2BIG || cap == ARG_STR_MAX) break;
 	}
-	for (int k = 0; k < shebang_n; k++) kfree(pre[k]);
+	while (l->n) kfree(l->pre[--l->n]);
 	return r;
 }
 
@@ -2554,6 +2649,9 @@ typedef struct {
 	uint64_t at_base;                 /* AT_BASE: dynamic linker load base */
 	uint64_t interp_lo, interp_hi;
 	uint64_t mmap_base;
+	int has_execfd, execfd;           /* AT_EXECFD: the program's file is open there */
+	int preserve_argv0;               /* AT_FLAGS_PRESERVE_ARGV0 */
+	int guarded;                      /* its user may run that file but not read it: no core, no ptrace */
 } exec_entry_t;
 
 /* Dynamically linked: load the interpreter (ld.so) too and enter it instead of
@@ -2565,30 +2663,18 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 {
 	/* A relative PT_INTERP is relative to the working directory, as on
 	 * Linux: VS Code's C/C++ server ships its own musl as "./libc.so" and
-	 * is started from its directory. The VFS walks absolute paths only. */
-	const char *ipath = ei->interp;
-	char *iabs = NULL;
-	if (ei->interp[0] != '/') {
-		fs_path_t *cwd = fs_cwd_get(p->fs);
-		size_t rl = strlen(ei->interp), cl = strlen(cwd->s);
-		int slash = cl && cwd->s[cl - 1] != '/';
-		iabs = cl + (size_t)slash + rl + 1 > PATH_MAX ? NULL : kmalloc(PATH_MAX);
-		if (iabs) {
-			memcpy(iabs, cwd->s, cl);
-			if (slash) iabs[cl] = '/';
-			memcpy(iabs + cl + slash, ei->interp, rl + 1);
-		}
-		fs_path_put(cwd);
-		if (!iabs) return cl + (size_t)slash + rl + 1 > PATH_MAX ? -36 : -12;
-		ipath = iabs;
-	}
+	 * is started from its directory. */
+	PATHBUF(ipath);
+	if (!ipath) return -ENOMEM;
+	memcpy(ipath, ei->interp, strlen(ei->interp) + 1);
+	long r = vfs_path_given(ipath);
+	if (r) return r;
 	/* why it cannot be opened is why the program does not run, as Linux's open_exec
 	 * of it: ENOENT for a missing one (a glibc program on a system without glibc),
 	 * EACCES for a 0644 one or Landlock without EXECUTE on it. An empty one has no
 	 * header to read, EIO (Linux 5.15 measured). */
 	vfs_file_t *f;
-	long r = vfs_open_exec(ipath, NULL, 0, &f);
-	kfree(iabs);
+	r = vfs_open_exec(ipath, NULL, 0, &f);
 	if (r) return r;
 	vfs_stat_t ist = {0};
 	elf_info_t ii = {0};
@@ -2668,7 +2754,7 @@ static void exec_set_names(process_t *p, const char *execfn, const char *kpath, 
 	proc_set_comm(p, last_slash);
 
 	/* remember the full path for /proc/<pid>/exe */
-	const char *exe_src = exe_real[0] ? exe_real : kpath;
+	const char *exe_src = exe_real[0] ? exe_real : vfs_path_text(kpath);
 	int el = 0;
 	while (exe_src[el] && el < PROC_NAME_MAX - 1) { p->exe_path[el] = exe_src[el]; el++; }
 	p->exe_path[el] = '\0';
@@ -2681,7 +2767,7 @@ static void exec_set_names(process_t *p, const char *execfn, const char *kpath, 
 static void exec_close_cloexec(process_t *p)
 {
 	if (!p->fds) return;
-	for (int i = 0; i < p->fds->cap; i++) {
+	for (int i = 0; i < fd_table_cap(p->fds); i++) {
 		if (!fd_is_cloexec(p->fds, i)) continue;
 		vfs_file_t *xf = fd_remove(p->fds, i);   /* atomic detach + clears cloexec */
 		if (xf) fput(xf);
@@ -2782,7 +2868,8 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	PUSH_AUX(12, from_kuid(ns, p->euid));
 	PUSH_AUX(11, from_kuid(ns, p->uid));
 	PUSH_AUX(9,  ei->entry);
-	PUSH_AUX(8,  0);         /* AT_FLAGS */
+	PUSH_AUX(8,  en->preserve_argv0);   /* AT_FLAGS: AT_FLAGS_PRESERVE_ARGV0 is 1 */
+	if (en->has_execfd) PUSH_AUX(2, en->execfd);   /* AT_EXECFD */
 	PUSH_AUX(7,  en->at_base);
 	PUSH_AUX(6,  PAGE_SIZE);
 	PUSH_AUX(5,  ei->phnum);
@@ -2912,7 +2999,7 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	/* Linux begin_new_exec + commit_creds: an image that changed the ids, or
 	 * runs with euid != ruid (or egid != rgid), gets suid_dumpable. Set on the
 	 * new space before the task runs in it. */
-	int d = (secure_exec || p->euid != p->uid || p->egid != p->gid) ? suid_dumpable : 1;
+	int d = (secure_exec || en->guarded || p->euid != p->uid || p->egid != p->gid) ? suid_dumpable : 1;
 	new_vm->dumpable_x = (uint8_t)(d ^ 1);
 	new_vm->brk       = ei->load_end;
 	new_vm->start_brk = ei->load_end;
@@ -2929,7 +3016,7 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	p->self_exec_id++;
 	ptrace_exec_done(p);
 	vfork_release(p);
-	arch_vm_switch((uint64_t)new_vm->root, new_vm->asid);
+	vm_space_load(new_vm);
 	if (old_vm) {
 		filecopy_sync(old_vm, 0, (uint64_t)-1);   /* written before anyone waits on the exec: see exit */
 		vm_destroy(old_vm);
@@ -2989,11 +3076,20 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 static long do_execve(char *kpath, char * const argv[], char * const envp[], exec_what_t what)
 {
 	process_t *p = task_current();
-	if (exec_make_absolute(p, kpath)) { kfree(kpath); return -ENAMETOOLONG; }
-	size_t fnlen = strlen(kpath) + 1;
-	char *execfn = kmalloc(fnlen);
+	fs_settle(p->fs);   /* for a task put into a new root by name only */
+	/* what was asked for as it was written, from a directory's descriptor on as Linux
+	 * names it: /dev/fd/N/name */
+	const char *names = vfs_path_names(kpath);
+	char at[24] = "";
+	if (what.src_fd >= 0 && !what.src) {
+		exec_fd_name(at, what.src_fd);
+		strcat(at, "/");
+	}
+	size_t al = strlen(at), nl = strlen(names) + 1;
+	char *execfn = kmalloc(al + nl);
 	if (!execfn) { kfree(kpath); return -ENOMEM; }
-	memcpy(execfn, kpath, fnlen);
+	memcpy(execfn, at, al);
+	memcpy(execfn + al, names, nl);
 	if (mutex_lock_killable(&p->cred_guard)) { kfree(execfn); kfree(kpath); return -EINTR; }
 	/* a set*uid left its user past RLIMIT_NPROC: EAGAIN while it still is */
 	long r = -EAGAIN;
@@ -3007,24 +3103,23 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[], exe
 static long exec_image(process_t *p, char *kpath, const char *execfn, char * const argv[],
                        char * const envp[], exec_what_t what)
 {
-	char *shebang_pre[SHEBANG_MAX_DEPTH * 3];
-	int   shebang_n = 0;
+	exec_lead_t lead = { .n = 0 };
 	vfs_file_t *img;   /* the program: every byte and every id comes from this file */
-	long r = exec_resolve_shebang(p, &kpath, shebang_pre, &shebang_n, what, &img);
-	if (r) return r;
+	long r = exec_resolve_shebang(p, kpath, execfn, &lead, what, &img);
+	if (r) { kfree(kpath); return r; }
 
 	exec_args_t a;
-	r = exec_stage_args(&a, shebang_pre, shebang_n, argv, envp);
-	if (r) { fput(img); kfree(kpath); return r; }
+	r = exec_stage_args(&a, &lead, argv, envp);
+	if (r) { fput(img); kfree(kpath); exec_lead_free(&lead); return r; }
 
 	/* free the heap staging that is no longer needed once a pre-switch step fails
 	 * (the args survive until the user stack is built; kpath until the exe path
 	 * is recorded). */
-#define EXEC_STAGE_FREE() do { kfree(kpath); exec_args_free(&a); } while (0)
+#define EXEC_STAGE_FREE() do { kfree(kpath); exec_args_free(&a); exec_lead_free(&lead); } while (0)
 
 	char exe_real[PROC_NAME_MAX];
 	exec_real_path(img, exe_real);
-	const unsigned long mnt_flags = img->mnt_flags;
+	const unsigned long mnt_flags = lead.creds ? lead.prog->mnt_flags : img->mnt_flags;
 
 	/* build new address space; an empty file is no program (ENOEXEC) */
 	vfs_stat_t st = {0};
@@ -3036,6 +3131,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	/* the ids once its bytes are in: a write takes the setuid bits away before it
 	 * changes any, so what was read is what had them */
 	if (!load_rc && vfs_inode_getattr(img->inode, &st) != 0) load_rc = -ENOENT;
+	if (!load_rc && lead.creds && vfs_inode_getattr(lead.prog->inode, &st) != 0) load_rc = -ENOENT;
 	if (new_vm) new_vm->exe_file = img;   /* /proc/PID/exe leads to it as long as the space lives */
 	else fput(img);
 	if (load_rc != 0) {
@@ -3052,7 +3148,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	if (secure_exec) a.envc = exec_scrub_env(a.kenvp, a.envc);
 
 	/* entry point and aux values; overridden for dynamic executables */
-	exec_entry_t en = { .jump_entry = ei.entry };
+	exec_entry_t en = { .jump_entry = ei.entry, .preserve_argv0 = lead.preserved };
 	/* ASLR mmap base; the dynamic linker (if any) loads at its bottom.
 	 * personality ADDR_NO_RANDOMIZE (0x0040000) pins it (setarch -R, debuggers).
 	 * 24 page-bits of entropy → base in [1 GB, ~65 GB), leaving the rest of the
@@ -3078,23 +3174,35 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 		vm_destroy(new_vm); EXEC_STAGE_FREE(); return r;
 	}
 
-	if ((r = exec_end_threads(p)) != 0) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return r; }   /* their fd refs go with them */
+	/* all the memory the rest takes: once the task's descriptors, signals and ids
+	 * change below, nothing may fail any more */
+	uint64_t *uargv = kmalloc((size_t)(a.argc + 1) * sizeof(uint64_t));
+	uint64_t *uenvp = kmalloc((size_t)(a.envc + 1) * sizeof(uint64_t));
+	uint8_t  *kwin  = NULL, *kbuf = exec_stack_buf(top, &kwin);
+	r = uargv && uenvp && kbuf ? 0 : -ENOMEM;
+	if (!r) r = exec_end_threads(p);   /* their fd refs go with them */
 	/* a table shared with another process (CLONE_FILES) becomes this one's
 	 * before close-on-exec runs, or the new image would close the other's
-	 * descriptors; before the point of no return, so no memory fails the exec */
-	if ((r = fd_table_unshare(&p->fds)) != 0) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return r; }
+	 * descriptors */
+	if (!r) r = fd_table_unshare(&p->fds);
+	if (!r && lead.prog) {   /* the table is this thread's alone now */
+		en.guarded = vfs_may_open(lead.prog->inode, O_RDONLY) != 0;
+		lead.prog->flags &= ~O_KEXEC;
+		en.has_execfd = 1;
+		en.execfd = fd_alloc(p->fds, lead.prog);
+		if (en.execfd < 0) r = en.execfd;
+	}
+	if (r) {
+		kfree(uargv); kfree(uenvp); kfree(kbuf);
+		vm_destroy(new_vm);
+		EXEC_STAGE_FREE();
+		return r;
+	}
 
 	exec_set_names(p, execfn, kpath, exe_real, &a);
 	exec_close_cloexec(p);
 	exec_reset_signals(p);
 	exec_apply_creds(p, new_euid, new_egid);
-
-	uint64_t *uargv = kmalloc((size_t)(a.argc + 1) * sizeof(uint64_t));
-	uint64_t *uenvp = kmalloc((size_t)(a.envc + 1) * sizeof(uint64_t));
-	uint8_t  *kwin  = NULL, *kbuf = exec_stack_buf(top, &kwin);
-	if (!uargv || !uenvp || !kbuf) {
-		kfree(uargv); kfree(uenvp); kfree(kbuf); EXEC_STAGE_FREE(); return -ENOMEM;
-	}
 
 	exec_switch_vm(p, new_vm, &ei, &en, secure_exec);
 
@@ -3112,6 +3220,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	kfree(uargv);
 	kfree(uenvp);
 	kfree(kpath);
+	exec_lead_free(&lead);   /* prog's descriptor has its own hold */
 #undef EXEC_STAGE_FREE
 
 	exec_start_context(p, en.jump_entry, sp);
@@ -3124,32 +3233,52 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 
 /* Linux's envp_init */
 static const char *const first_envp[] = { "HOME=/", "TERM=linux" };
-#define FIRST_ENVC ((int)(sizeof(first_envp) / sizeof(first_envp[0])))
+#define FIRST_ENVC  ((int)(sizeof(first_envp) / sizeof(first_envp[0])))
+#define FIRST_WORDS 32   /* of each kind from the command line, as Linux */
 
-/* argv and envp of kernel strings, staged as exec_stage_args leaves a user's */
+/* str, of n bytes, one more string of the staged list */
+static char *stage_str(exec_args_t *a, const char *str, size_t n)
+{
+	char *at = a->kstrs + a->koff;
+	memcpy(at, str, n);
+	at[n] = '\0';
+	a->koff += (int)n + 1;
+	return at;
+}
+
+/* KEY=value of n bytes for the first program: in place of the one it has by that name */
+static void stage_env(exec_args_t *a, const char *str, size_t n)
+{
+	size_t key = 0;
+	while (str[key] != '=') key++;
+	int i = 0;
+	while (i < a->envc && strncmp(a->kenvp[i], str, key + 1) != 0) i++;
+	a->kenvp[i] = stage_str(a, str, n);
+	if (i == a->envc) a->envc++;
+}
+
+/* argv and envp of kernel strings, staged as exec_stage_args leaves a user's, and with
+ * them what the command line has for init */
 static long exec_stage_kernel(exec_args_t *a, const char *const *argv, int argc)
 {
 	memset(a, 0, sizeof *a);
-	size_t len = 0;
+	size_t len = CMDLINE_MAX + 2 * FIRST_WORDS, n;
 	for (int i = 0; i < argc; i++) len += strlen(argv[i]) + 1;
 	for (int i = 0; i < FIRST_ENVC; i++) len += strlen(first_envp[i]) + 1;
 	if (len > ARG_STR_MAX) return -E2BIG;
 	a->kstrs = kmalloc(len);
-	a->kargv = kmalloc((size_t)(argc + 1) * sizeof(char *));
-	a->kenvp = kmalloc((size_t)(FIRST_ENVC + 1) * sizeof(char *));
+	a->kargv = kmalloc((size_t)(argc + FIRST_WORDS + 1) * sizeof(char *));
+	a->kenvp = kmalloc((size_t)(FIRST_ENVC + FIRST_WORDS + 1) * sizeof(char *));
 	if (!a->kstrs || !a->kargv || !a->kenvp) { exec_args_free(a); return -ENOMEM; }
-	for (int i = 0; i < argc + FIRST_ENVC; i++) {
-		const char *str = i < argc ? argv[i] : first_envp[i - argc];
-		size_t n = strlen(str) + 1;
-		char *at = a->kstrs + a->koff;
-		memcpy(at, str, n);
-		if (i < argc) a->kargv[i] = at;
-		else          a->kenvp[i - argc] = at;
-		a->koff += (int)n;
-		if (i == argc - 1) a->argv_bytes = a->koff;
-	}
-	a->argc = argc;
-	a->envc = FIRST_ENVC;
+	const char *at = NULL, *w;
+	int env;
+	for (int i = 0; i < argc; i++) a->kargv[a->argc++] = stage_str(a, argv[i], strlen(argv[i]));
+	while ((w = cmdline_for_init(&at, &n, &env)))
+		if (!env && a->argc < argc + FIRST_WORDS) a->kargv[a->argc++] = stage_str(a, w, n);
+	a->argv_bytes = a->koff;
+	for (int i = 0; i < FIRST_ENVC; i++) a->kenvp[a->envc++] = stage_str(a, first_envp[i], strlen(first_envp[i]));
+	for (at = NULL; (w = cmdline_for_init(&at, &n, &env)); )
+		if (env && a->envc < FIRST_ENVC + FIRST_WORDS) stage_env(a, w, n);
 	return 0;
 }
 
@@ -3267,54 +3396,46 @@ static long sys_process_vm(pid_t pid, const iovec_t *uliov, unsigned long lcnt,
 	if (!e) e = pvm_check(uriov, rcnt);
 	if (e) return e;
 	process_t *target = proc_get_user(pid);
-	vm_space_t *tvm = target ? proc_get_vm((pid_t)target->pid) : NULL;   /* pinned; vm_destroy to release */
-	/* Linux PTRACE_MODE_ATTACH_REALCREDS, as ptrace and /proc/<pid>/mem: every
-	 * uid and gid of the target, and it dumpable, or CAP_SYS_PTRACE. Only the
-	 * euid was compared here: a same-euid task that is not dumpable (it dropped
-	 * root, or said so with prctl) or a setuid program that lowered only its
-	 * euid (its saved uid still root) was open to read and write. The vm is
-	 * pinned before the check: a setuid exec after it gives the target a new vm,
-	 * not this one. */
-	int may = target && ptrace_may_access(target);
+	if (!target) return -ESRCH;
+	/* Linux PTRACE_MODE_ATTACH_REALCREDS, as ptrace and /proc/<pid>/mem. Asked
+	 * and pinned in one hold of the target's cred_guard: neither the image an
+	 * exec is about to install nor the one it leaves goes by the other's ids. */
+	int verr = 0;
+	vm_space_t *tvm = task_access_vm(target, &verr);
 	proc_put(target);
-	if (!tvm) return -ESRCH;
-	long ret;
+	if (!tvm) return verr;
 
-	if (!may) {
-		ret = -1;                                      /* EPERM */
-	} else {
-		char tmp[256];
-		long total = 0;
-		unsigned long li = 0, ri = 0;
-		size_t lo = 0, ro = 0;
-		iovec_t lv = {0}, rv = {0};
-		int faulted = 0;
-		unsigned steps = 0;
-		int lok = lcnt && !pvm_iov(uliov, 0, &lv), rok = rcnt && !pvm_iov(uriov, 0, &rv);
-		while (lok && rok) {
-			if (lo >= lv.iov_len) { lo = 0; lok = ++li < lcnt && !pvm_iov(uliov, li, &lv); continue; }
-			if (ro >= rv.iov_len) { ro = 0; rok = ++ri < rcnt && !pvm_iov(uriov, ri, &rv); continue; }
-			size_t n = lv.iov_len - lo;
-			size_t rrem = rv.iov_len - ro;
-			if (rrem < n) n = rrem;
-			if (n > sizeof(tmp)) n = sizeof(tmp);
-			uint64_t lva = (uint64_t)lv.iov_base + lo;
-			uint64_t rva = (uint64_t)rv.iov_base + ro;
-			size_t got;
-			if (write) {
-				if (copy_from_user(tmp, (void *)lva, n) != 0) { faulted = 1; break; }
-				got = vm_access_remote(tvm, rva, tmp, n, VM_REMOTE_WRITE | VM_REMOTE_PLAIN);
-			} else {
-				got = vm_access_remote(tvm, rva, tmp, n, VM_REMOTE_PLAIN);
-				if (got && copy_to_user((void *)lva, tmp, got) != 0) { faulted = 1; break; }
-			}
-			lo += got; ro += got; total += (long)got;
-			if (got < n) { faulted = 1; break; }
-			if ((++steps & 255) == 0) cond_resched();   /* a big copy yields */
+	char tmp[256];
+	long total = 0;
+	unsigned long li = 0, ri = 0;
+	size_t lo = 0, ro = 0;
+	iovec_t lv = {0}, rv = {0};
+	int faulted = 0;
+	unsigned steps = 0;
+	int lok = lcnt && !pvm_iov(uliov, 0, &lv), rok = rcnt && !pvm_iov(uriov, 0, &rv);
+	while (lok && rok) {
+		if (lo >= lv.iov_len) { lo = 0; lok = ++li < lcnt && !pvm_iov(uliov, li, &lv); continue; }
+		if (ro >= rv.iov_len) { ro = 0; rok = ++ri < rcnt && !pvm_iov(uriov, ri, &rv); continue; }
+		size_t n = lv.iov_len - lo;
+		size_t rrem = rv.iov_len - ro;
+		if (rrem < n) n = rrem;
+		if (n > sizeof(tmp)) n = sizeof(tmp);
+		uint64_t lva = (uint64_t)lv.iov_base + lo;
+		uint64_t rva = (uint64_t)rv.iov_base + ro;
+		size_t got;
+		if (write) {
+			if (copy_from_user(tmp, (void *)lva, n) != 0) { faulted = 1; break; }
+			got = vm_access_remote(tvm, rva, tmp, n, VM_REMOTE_WRITE | VM_REMOTE_PLAIN);
+		} else {
+			got = vm_access_remote(tvm, rva, tmp, n, VM_REMOTE_PLAIN);
+			if (got && copy_to_user((void *)lva, tmp, got) != 0) { faulted = 1; break; }
 		}
-		/* what was copied, else EFAULT if a page could not be; nothing to copy is 0 */
-		ret = total ? total : (faulted ? -EFAULT : 0);
+		lo += got; ro += got; total += (long)got;
+		if (got < n) { faulted = 1; break; }
+		if ((++steps & 255) == 0) cond_resched();   /* a big copy yields */
 	}
+	/* what was copied, else EFAULT if a page could not be; nothing to copy is 0 */
+	long ret = total ? total : (faulted ? -EFAULT : 0);
 	vm_destroy(tvm);
 	return ret;
 }
@@ -3396,6 +3517,11 @@ static long wait_one_child(process_t *p, process_t *child, pid_t pid, wait_snap_
 		int r = proc_check_or_sleep(child, p, !wnohang && !intr, flags, ws);
 		if (r < 0) return -ECHILD;   /* reaped by another wait, or exits not asked for */
 		if (r == 1) break;           /* zombie, now ours */
+		if (r == WAIT_HANDED) {      /* a tracee that is someone else's child: they reap it */
+			fill_wait_rusage(rusage, child);
+			proc_put(child);
+			return (long)pid;
+		}
 		if (r && r != WAIT_ENDING) return (long)pid;   /* ptrace stop, job stop, continued */
 		/* WNOHANG: a child mid-exit has sent its SIGCHLD already; it is
 		 * waitable once off its CPU, a few microseconds away. Saying "nothing"
@@ -3410,13 +3536,6 @@ static long wait_one_child(process_t *p, process_t *child, pid_t pid, wait_snap_
 
 	if (flags & WNOWAIT) return (long)pid;
 	fill_wait_rusage(rusage, child);
-	if (child->pid == child->tgid && child->ppid != p->tgid) {
-		/* a tracee that is someone else's child: they reap it */
-		child->tracer = 0;
-		child->reaped = 0;
-		proc_wake_waiters(child->ppid);
-		return (long)pid;
-	}
 	proc_reap(child);
 	return (long)pid;
 }
@@ -3440,14 +3559,12 @@ static long do_waitpid(pid_t pid, wait_snap_t *ws, int flags, void *rusage)
 			proc_find_zombie_or_sleep(p->tgid, p, pgrp, !wnohang && !intr, flags, &child, &any_alive, &event, ws);
 			if (child && event == 1 && !(flags & WNOWAIT)) {
 				fill_wait_rusage(rusage, child);
-				if (child->pid == child->tgid && child->ppid != p->tgid) {
-					/* a tracee that is someone else's child: they reap it */
-					child->tracer = 0;
-					child->reaped = 0;
-					proc_wake_waiters(child->ppid);
-					return (long)ws->nr;
-				}
 				proc_reap(child);
+				return (long)ws->nr;
+			}
+			if (child && event == WAIT_HANDED) {   /* a tracee that is someone else's child: they reap it */
+				fill_wait_rusage(rusage, child);
+				proc_put(child);
 				return (long)ws->nr;
 			}
 			/* a stop, a continue, a ptrace stop, or an exit left waitable */
@@ -3467,6 +3584,18 @@ static long do_waitpid(pid_t pid, wait_snap_t *ws, int flags, void *rusage)
 	if (!child) return -ECHILD;
 	long ret = wait_one_child(p, child, pid, ws, flags, rusage);
 	proc_put(child);   /* proc_find_child's pin; a reaped child is freed here */
+	return ret;
+}
+
+/* The same for the one process t, which the caller holds and no other gets into the
+ * place of. -ECHILD: it is no child of the caller, or none any more. */
+static long do_wait_task(process_t *t, wait_snap_t *ws, int flags, void *rusage)
+{
+	process_t *p = task_current();
+	int nr = task_pid_nr_ns(t, current_pid_ns());
+	process_t *child = nr > 0 ? proc_find_child(p->tgid, current_pid_ns(), nr) : NULL;
+	long ret = child == t ? wait_one_child(p, child, nr, ws, flags, rusage) : -ECHILD;
+	if (child) proc_put(child);
 	return ret;
 }
 

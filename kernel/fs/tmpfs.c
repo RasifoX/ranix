@@ -157,6 +157,7 @@ static vfs_fops_t tmpfs_fops = {
 	.write = pagefile_write,
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,   /* mappings fault pages in, holding the file */
+	.mmap_pages = pagefile_mmap_pages,
 	.punch_hole = pagefile_punch,
 	.fallocate = pagefile_fallocate,
 	.seek_data = pagefile_seek_data,
@@ -221,6 +222,7 @@ static int tmpfs_create_open_locked(vfs_inode_t *dir, const char *name, mode_t m
 	pagefile_t *pf = pagefile_new(&sb_limit, dir->i_sb);
 	if (!pf) { tmpfs_inode_drop(in); return -ENOMEM; }
 	in->priv = pf;
+	in->turn = pagefile_turn(pf);
 	in->fops = &tmpfs_fops;
 	in->iops = &tmpfs_iops;
 
@@ -239,6 +241,7 @@ static int tmpfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out
 	pagefile_t *pf = pagefile_new(&sb_limit, dir->i_sb);
 	if (!pf) { tmpfs_inode_drop(in); return -ENOMEM; }
 	in->priv = pf;
+	in->turn = pagefile_turn(pf);
 	in->fops = &tmpfs_fops;
 	in->iops = &tmpfs_iops;
 	in->nlink = 0;
@@ -392,7 +395,10 @@ static int tmpfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
 	tmpfs_dir_t *rd = old_dir->priv, *nrd = new_dir->priv;
 	if (!rd || !nrd) return -ENOENT;
 	if (name_too_long(new_name)) return -ENAMETOOLONG;
-	if (!tmpfs_lookup_locked(rd, old_name)) return -ENOENT;
+	tmpfs_entry_t *src = tmpfs_lookup_locked(rd, old_name), *dst = tmpfs_lookup_locked(nrd, new_name);
+	if (!src) return -ENOENT;
+	/* the target may have been made since the caller looked */
+	if (dst && !S_ISDIR(dst->inode->mode) != !S_ISDIR(src->inode->mode)) return S_ISDIR(src->inode->mode) ? -ENOTDIR : -EISDIR;
 	if (tmpfs_unlink_locked(new_dir, new_name) == -39) return -ENOTEMPTY;
 
 	/* found again: the unlink may have changed this very list */

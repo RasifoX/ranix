@@ -21,6 +21,7 @@
  * Xorg ties card0 to its PCI function and opens the card once. The tree is
  * generated on lookup, like the rest of sysfs.
  */
+#include <kernel/ino.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
@@ -146,14 +147,12 @@ static vfs_inode_t *mk_link(int dir, int node)
 
 static vfs_iops_t dir_iops;
 static vfs_fops_t file_fops, dir_fops;
-static uint64_t ino_next = 0xd2000000ULL;
 
 static vfs_inode_t *mk(int node)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino = ino_next++;
 	in->refcount = 1;
 	in->priv = (void *)(uintptr_t)node;
 	in->priv_static = 1;
@@ -194,7 +193,7 @@ static int dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	if ((int)idx >= n) return -1;
 	const char *nm = child_name(&c[idx]);
 	int node = c[idx].node;
-	out->ino = 0xd2f00000ULL + (uint64_t)node;
+	out->ino = 0;
 	out->mode = node_mode(node);
 	out->next_off = idx + 1;
 	size_t l = strlen(nm);
@@ -378,7 +377,7 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	return r < 0 ? r : (ssize_t)len;
 }
 
-static vfs_iops_t dir_iops  = { .lookup = dir_lookup, .readdir = dir_readdir };
+INO_DIR_IOPS(dir_iops, dir_lookup, dir_readdir);
 static vfs_fops_t file_fops = { .read = file_read, .write = file_write };
 static vfs_fops_t dir_fops  = { 0 };
 

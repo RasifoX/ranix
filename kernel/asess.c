@@ -285,11 +285,8 @@ int asess_prepare_child(process_t *c, asess_t *s)
 
 	mnt_ns_put(c->mnt_ns);
 	c->mnt_ns = mnt_ns_get(s->mnt_ns);
-	vfs_dentry_t *old_root = c->fs->root;   /* the fork gave it a private copy (no CLONE_FS) */
 	vfs_root_dup(s->root);
-	c->fs->root = s->root;
-	vfs_root_put(old_root);
-	fs_set_cwd(c->fs, "/");
+	fs_set_root(c->fs, s->root, NULL, NULL, "/");   /* the fork gave it a private fs (no CLONE_FS); takes no memory: 0 */
 	c->ctty = NULL; c->ctty_fops = NULL;
 	return 0;
 }
@@ -536,7 +533,7 @@ static int view_bind(asess_t *s, const char *root, const char *dir, const char *
 	if (vfs_follow_in(s->mnt_ns, mp) != mp) return -EBUSY;   /* the view has a mount there */
 	if (src && mp == s->root) return -EBUSY;   /* staging the whole root is not supported */
 	return vfs_bind(s->mnt_ns, mp == d && !src ? NULL : mp, d, rel[0] ? rel - 1 : "/",
-	                MS_NOSUID | MS_NODEV);
+	                MS_NOSUID | MS_NODEV, 0, 1);
 }
 
 static int view_build(asess_t *s, unsigned tmp_mib)
@@ -559,7 +556,7 @@ static int view_build(asess_t *s, unsigned tmp_mib)
 	}
 	/* no noexec: a link in proc counts for both mounts, and /proc/self/exe has to run */
 	if (!err) view_mount(s, "/proc", "proc", ASESS_MOUNT_OPT, MS_RDONLY | hard, &err);
-	if (!err) view_mount(s, "/dev", "devfs", ASESS_MOUNT_OPT, MS_NOSUID | MS_NOEXEC, &err);
+	if (!err) view_mount(s, "/dev", "devtmpfs", ASESS_MOUNT_OPT, MS_NOSUID | MS_NOEXEC, &err);
 	return err;
 }
 

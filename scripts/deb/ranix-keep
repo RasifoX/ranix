@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# Make Ranix the system that starts by itself, or stop that (--off).
+set -e
+. /usr/lib/ranix-kernel/common.sh
+
+case ${1-} in
+-h|--help)
+	cat <<'EOF'
+Usage: ranix-keep         start Ranix by default from now on
+       ranix-keep --off   start Linux by default again
+
+ranix-keep works only after a start of this very kernel reached the login
+(ranix-try); a new version, or a new build of it, needs a try of its own. After a start that does not end well, Linux comes once and writes
+/var/log/ranix-kernel/report.txt; if that start did not reach the login, Linux
+also stays the default.
+EOF
+	exit 0 ;;
+--off)
+	need_root
+	env_unset ranix_default
+	sync
+	say "GRUB's own default (GRUB_DEFAULT) holds again."
+	exit 0 ;;
+'') ;;
+*) die "unknown option $1 (see --help)" ;;
+esac
+
+need_root
+check_startable
+build_is_good ||
+	die "This Ranix $version has not reached the login on this computer yet. Try it first: ranix-try"
+env_set "ranix_default=ranix-$version"
+sync
+say "Ranix $version is the default now. To go back: ranix-keep --off"

@@ -124,6 +124,8 @@ static void acct_write(process_t *p, vfs_file_t *f, const acct_v3_t *a)
 	uint64_t lim = p->rlim_cur[RLIMIT_FSIZE];
 	p->rlim_cur[RLIMIT_FSIZE] = RLIM_INFINITY;
 	int k = fop_kbuf_enter();   /* the record is kernel memory */
+	VFS_TURN(turn);
+	vfs_turn_wait(f->inode, &turn);   /* a killed task's record waits its turn too */
 	vfs_file_write(f, a, sizeof(*a), NULL);
 	fop_kbuf_leave(k);
 	p->rlim_cur[RLIMIT_FSIZE] = lim;

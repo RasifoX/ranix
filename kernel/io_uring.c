@@ -405,7 +405,14 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		 * generic_write_checks): at the file's position for off -1 or a SEND */
 		off_t at = (off_t)s->off;
 		int here = s->opcode == IORING_OP_SEND || s->off == (uint64_t)-1;
-		int32_t res = (int32_t)vfs_file_write(f, buf, rw_count(s->len), here ? NULL : &at);
+		int rwf = s->opcode == IORING_OP_SEND ? 0 : (int)s->rw_flags;   /* a SEND has MSG_ flags there */
+		int32_t res = vfs_rwf_refused(f, rwf);
+		if (!res) {
+			vfs_file_t c, *w = vfs_rwf_file(f, rwf, &c);
+			res = (int32_t)vfs_file_write(w, buf, rw_count(s->len), here ? NULL : &at);
+			if (w != f && here) f->pos = w->pos;
+			res = (int32_t)vfs_rwf_synced(f, res, rwf);
+		}
 		fput(f);
 		return res;
 	}
@@ -425,10 +432,14 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		int32_t total = 0, res = 0;
 		if (!fo || (is_write ? !fo->write : !fo->read)) { fput(f); return -EINVAL; }
 		if (sqe_badmode(f, is_write ? O_RDONLY : O_WRONLY)) { fput(f); return -EBADF; }
-		vfs_file_t tmp = *f;
+		int rwf = is_write ? (int)s->rw_flags : 0;
+		if ((res = vfs_rwf_refused(f, rwf))) { fput(f); return res; }
+		vfs_file_t tmp = *f, *w = vfs_rwf_file(f, rwf, &tmp);
 		int here = s->off == (uint64_t)-1;   /* at and moving the file's position */
 		off_t at = here ? f->pos : (off_t)s->off;
 		tmp.pos = at;
+		vfs_turn_t *turn = NULL;   /* the pieces are one write */
+		if (is_write && vfs_write_turn(w, at, MAX_RW_COUNT, &turn)) { fput(f); return -EINTR; }
 		for (uint32_t i = 0; i < s->len; i++) {
 			struct { void *base; size_t len; } iov;
 			if (copy_from_user(&iov, &uiov[i], sizeof(iov)) != 0) { res = -14; break; }
@@ -436,13 +447,15 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 			size_t n = iov.len < (size_t)(MAX_RW_COUNT - total) ? iov.len : (size_t)(MAX_RW_COUNT - total);
 			if (!n) { if (iov.len) break; continue; }
 			if (!access_ok(iov.base, n)) { res = -14; break; }
-			ssize_t r = is_write ? vfs_file_write(f, iov.base, n, here ? NULL : &at)
+			ssize_t r = is_write ? vfs_file_write(w, iov.base, n, here ? NULL : &at)
 			                     : fo->read(&tmp, iov.base, n);
 			if (r < 0) { res = (int32_t)r; break; }
 			total += (int32_t)r;
 			if (r == 0 || (size_t)r < iov.len) break;
 		}
-		if (!is_write && here && total > 0) f->pos = tmp.pos;
+		vfs_turn_end(&turn);
+		if ((!is_write || w != f) && here && total > 0) f->pos = tmp.pos;
+		if (total > 0) total = (int32_t)vfs_rwf_synced(f, total, rwf);
 		fput(f);
 		return total ? total : res;
 	}
@@ -472,56 +485,76 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 	}
 }
 
-/* Drain SQEs that userspace published (sq_tail advanced past our local head),
- * execute each and post its CQE. Returns the number submitted. */
-static uint32_t submit_sqes(io_ring_t *r, uint32_t to_submit)
+/* Take the entries of one io_uring_enter off the queue: up to nr of those
+ * userspace has published, copied to batch, and the head moved past them. All
+ * of it in one hold of the lock: an entry belongs to one call and a linked
+ * chain to one call whole, whoever else submits to the ring. An invalid index
+ * is dropped (sq_dropped) and ends the call, as Linux's io_get_sqe; its slot is
+ * consumed. Returns how many were taken. */
+static uint32_t sqes_take(io_ring_t *r, struct io_uring_sqe *batch, uint32_t nr)
 {
+	uint32_t n = 0;
 	uint64_t lf = spin_lock_irq(&r->lock);
-	uint32_t tail = *r->sq_tail;
+	uint32_t ready = *r->sq_tail - r->sq_local_head;
 	__sync_synchronize();   /* read the SQEs userspace wrote before the tail */
-	uint32_t submitted = 0;
-	/* A failed SQE of an IOSQE_IO_LINK chain cancels the rest of the chain
-	 * (-ECANCELED, up to and with its last SQE, the first without a link
-	 * flag); IO_HARDLINK does not break on failure. Ops run one after another
-	 * in submission order, so IO_DRAIN and ASYNC hold as they are. */
-	int cancel = 0;
-	/* At most sq_entries slots a call, as Linux's io_submit_sqes and
-	 * io_sqring_entries: the tail is the user's to write, and one far ahead of
-	 * the head over slots of invalid indices had this loop spin up to 2^32
-	 * times with interrupts off. An invalid index is dropped (sq_dropped) and
-	 * ends the call, as Linux's io_get_sqe; its slot is consumed. */
-	uint32_t nr = tail - r->sq_local_head;
-	if (nr > r->sq_entries) nr = r->sq_entries;
-	if (nr > to_submit) nr = to_submit;
-	for (uint32_t n = 0; n < nr; n++) {
+	if (nr > ready) nr = ready;
+	while (n < nr) {
 		uint32_t idx = r->sq_array[r->sq_local_head & r->sq_mask];
 		r->sq_local_head++;
 		if (idx >= r->sq_entries) { (*r->sq_dropped)++; break; }
-		struct io_uring_sqe s = r->sqes[idx];   /* snapshot out of the shared page */
-		submitted++;
-		int chained = (s.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
+		batch[n++] = r->sqes[idx];
+	}
+	__sync_synchronize();   /* the copies are made before the slots are given back */
+	*r->sq_head = r->sq_local_head;
+	spin_unlock_irq(&r->lock, lf);
+	return n;
+}
+
+#define SQES_ON_STACK 4
+
+/* Execute up to to_submit SQEs that userspace published and post their CQEs.
+ * Returns the number submitted, or -ENOMEM with the queue as it was. */
+static long submit_sqes(io_ring_t *r, uint32_t to_submit)
+{
+	/* At most sq_entries slots a call, as Linux's io_submit_sqes and
+	 * io_sqring_entries: the tail is the user's to write, and may be far ahead
+	 * of the head over slots of invalid indices. */
+	uint32_t nr = *r->sq_tail - *(volatile uint32_t *)&r->sq_local_head;
+	if (nr > r->sq_entries) nr = r->sq_entries;
+	if (nr > to_submit) nr = to_submit;
+	if (!nr) return 0;
+	struct io_uring_sqe few[SQES_ON_STACK], *batch = few;
+	if (nr > SQES_ON_STACK && !(batch = kmalloc(nr * sizeof(*batch)))) return -ENOMEM;
+	nr = sqes_take(r, batch, nr);
+
+	/* A failed SQE of an IOSQE_IO_LINK chain cancels the rest of the chain
+	 * (-ECANCELED, up to and with its last SQE, the first without a link
+	 * flag); IO_HARDLINK does not break on failure. Ops run one after another
+	 * in submission order, so IO_DRAIN and ASYNC hold as they are. No lock is
+	 * held: a read or write can sleep, fault and close, and what it waits for
+	 * may be another thread's submission to this ring. */
+	int cancel = 0;
+	for (uint32_t n = 0; n < nr; n++) {
+		const struct io_uring_sqe *s = &batch[n];
+		int chained = (s->flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
 		int32_t res;
 		if (cancel) {
 			res = -ECANCELED;
-		} else if (s.flags & ~(IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK |
-		                       IOSQE_ASYNC | IOSQE_CQE_SKIP_SUCCESS)) {
+		} else if (s->flags & ~(IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK |
+		                        IOSQE_ASYNC | IOSQE_CQE_SKIP_SUCCESS)) {
 			res = -EINVAL;   /* BUFFER_SELECT (no provided buffers here) or unknown */
 		} else {
-			/* An SQE is a read or write on any file: it can sleep, fault and
-			 * close. Doing that under this IRQ-off lock took the CPU's timer
-			 * with it and switched tasks with the lock held. */
-			spin_unlock_irq(&r->lock, lf);
-			res = sqe_execute(r, &s);
-			lf = spin_lock_irq(&r->lock);
+			res = sqe_execute(r, s);
 		}
-		if (!cancel && res < 0 && chained && !(s.flags & IOSQE_IO_HARDLINK && res != -EINVAL)) cancel = 1;
+		if (!cancel && res < 0 && chained && !(s->flags & IOSQE_IO_HARDLINK && res != -EINVAL)) cancel = 1;
 		else if (cancel && !chained) cancel = 0;
-		if (res >= 0 && (s.flags & IOSQE_CQE_SKIP_SUCCESS)) continue;   /* no completion wanted */
-		cqe_post(r, s.user_data, res);
+		if (res >= 0 && (s->flags & IOSQE_CQE_SKIP_SUCCESS)) continue;   /* no completion wanted */
+		uint64_t lf = spin_lock_irq(&r->lock);
+		cqe_post(r, s->user_data, res);
+		spin_unlock_irq(&r->lock, lf);
 	}
-	*r->sq_head = r->sq_local_head;   /* publish consumption to userspace */
-	spin_unlock_irq(&r->lock, lf);
-	return submitted;
+	if (batch != few) kfree(batch);
+	return nr;
 }
 
 long io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete,
@@ -534,7 +567,8 @@ long io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete,
 	if (f->inode->fops != &io_ring_fops) { fput(f); return -EINVAL; }
 	io_ring_t *r = (io_ring_t *)f->priv;
 
-	uint32_t submitted = submit_sqes(r, to_submit);
+	long submitted = submit_sqes(r, to_submit);
+	if (submitted < 0) { fput(f); return submitted; }
 	if (submitted) wake_up(&r->cq_wait);   /* let a sibling enter()-waiter re-check */
 
 	/* Submission is synchronous, so completions are already posted; GETEVENTS

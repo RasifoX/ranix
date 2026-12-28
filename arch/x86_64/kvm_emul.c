@@ -251,8 +251,9 @@ static int decode(kvm_vcpu_t *v, const uint8_t *b, int n, kvm_mmio_t *d)
  * it to the destination, guest RAM or device memory by one more exit. 1: an
  * MMIO write is in run; 4: an MMIO read is in run; 2: nothing to store (REP
  * with CX 0), back to the guest; 3: map v->prefault and run it again; 0: not
- * one of these. */
-static int mmio_string(kvm_vcpu_t *v, const uint8_t *b, int n, uint64_t gpa)
+ * one of these. A store's bytes and size are also given in *sval and *ssize:
+ * the run page is the VMM's too, so nothing put there is read back. */
+static int mmio_string(kvm_vcpu_t *v, const uint8_t *b, int n, uint64_t gpa, uint64_t *sval, uint32_t *ssize)
 {
 	uint32_t cs_ar = (uint32_t)vmread(GUEST_ES_AR + 2 * SEG_CS);
 	int long64 = (v->efer & EFER_LMA) && (cs_ar & (1U << 13));
@@ -330,6 +331,8 @@ static int mmio_string(kvm_vcpu_t *v, const uint8_t *b, int n, uint64_t gpa)
 		return 4;
 	}
 	memcpy(run->mmio.data, &val, (size_t)size);
+	*sval = size == 8 ? val : val & ((1ULL << (8 * size)) - 1);
+	*ssize = (uint32_t)size;
 	return 1;
 }
 
@@ -350,15 +353,13 @@ int kvm_mmio_exit(kvm_vcpu_t *v, uint64_t gpa)
 	if (r == -EAGAIN) return KVM_MMIO_RETRY;   /* map the code page, run the access again */
 	struct kvm_run *run = v->run;
 	kvm_mmio_t d;
-	int st = r ? 0 : mmio_string(v, b, n, gpa);
+	uint64_t sval = 0;
+	uint32_t ssize = 0;
+	int st = r ? 0 : mmio_string(v, b, n, gpa, &sval, &ssize);
 	if (st == 2) return KVM_MMIO_GUEST;
 	if (st == 3) return KVM_MMIO_RETRY;
 	if (st == 4) return KVM_MMIO_USER;
-	if (st == 1) {
-		uint64_t val = 0;
-		memcpy(&val, run->mmio.data, run->mmio.len);
-		return kvm_ioeventfd_hit(v->vm, 0, gpa, run->mmio.len, val) ? KVM_MMIO_GUEST : KVM_MMIO_USER;
-	}
+	if (st == 1) return kvm_ioeventfd_hit(v->vm, 0, gpa, ssize, sval) ? KVM_MMIO_GUEST : KVM_MMIO_USER;
 	if (r || decode(v, b, n, &d)) {
 		run->exit_reason = KVM_EXIT_INTERNAL_ERROR;
 		run->internal.suberror = KVM_INTERNAL_ERROR_EMULATION;

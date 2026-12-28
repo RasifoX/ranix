@@ -139,6 +139,49 @@ static void as_user(void)
 	want("another's can be read", rd("/proc/1/sessionid"), NONE);
 }
 
+/* pam_loginuid's own steps: read the old one, back to the start, cut, write */
+static void as_pam(void)
+{
+	char b[32];
+	want_err("cleared", wr("/proc/self/loginuid", NONE, 0), 0);
+	int fd = open("/proc/self/loginuid", O_NOFOLLOW | O_RDWR);
+	if (fd < 0) { FAIL("open to read and write: %s", strerror(errno)); return; }
+	if (read(fd, b, sizeof b) <= 0) FAIL("read: %s", strerror(errno));
+	if (lseek(fd, 0, SEEK_SET) != 0) FAIL("lseek: %s", strerror(errno));
+	if (ftruncate(fd, 0)) FAIL("ftruncate: %s", strerror(errno));
+	if (write(fd, "1000", 4) != 4) FAIL("write: %s", strerror(errno));
+	close(fd);
+	want("as pam_loginuid writes it", rd("/proc/self/loginuid"), "1000");
+}
+
+/* Files without a length to set take one and stay as they are; what may not be
+ * written, or is no regular file, still says so. */
+static void lengths(void)
+{
+	static const char *const f[] = { "/proc/sys/kernel/hostname", "/proc/self/comm", "/sys/fs/cgroup/cgroup.subtree_control",
+	                                 "/sys/class/net/lo/mtu" };
+	for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+		char was[256];
+		int fd = open(f[i], O_RDWR);
+		if (fd < 0) { printf("note: %s: %s\n", f[i], strerror(errno)); continue; }
+		snprintf(was, sizeof was, "%s", rd(f[i]));
+		if (ftruncate(fd, 0)) FAIL("ftruncate of %s: %s", f[i], strerror(errno));
+		if (truncate(f[i], 0)) FAIL("truncate of %s: %s", f[i], strerror(errno));
+		want(f[i], rd(f[i]), was);
+		close(fd);
+		if ((fd = open(f[i], O_RDONLY)) >= 0) {
+			if (ftruncate(fd, 0) != -1 || errno != EINVAL) FAIL("%s cut through a file open for reading", f[i]);
+			close(fd);
+		}
+	}
+	int p[2], n = open("/dev/null", O_RDWR);
+	if (pipe(p)) FAIL("pipe: %s", strerror(errno));
+	else if (ftruncate(p[1], 0) != -1 || errno != EINVAL) FAIL("a pipe was cut");
+	if (n >= 0 && (ftruncate(n, 0) != -1 || errno != EINVAL)) FAIL("/dev/null was cut");
+	if (truncate("/dev/null", 0) != -1 || errno != EINVAL) FAIL("/dev/null was cut by its name");
+	if (truncate("/proc/self", 0) != -1 || errno != EISDIR) FAIL("a directory of /proc was cut");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) {                                 /* after exec */
@@ -150,6 +193,8 @@ int main(int argc, char **argv)
 	if (stat("/proc/self/sessionid", &st) || (st.st_mode & 07777) != 0444) FAIL("sessionid's mode is %o", st.st_mode & 07777);
 	IN_CHILD("as root", as_root());
 	IN_CHILD("as a user", as_user());
+	IN_CHILD("as pam_loginuid", as_pam());
+	IN_CHILD("lengths", lengths());
 	IN_CHILD("exec", {
 		want_err("before exec", wr("/proc/self/loginuid", "42", 0), 0);
 		execl("/proc/self/exe", "test_loginuid", "42", (char *)NULL);

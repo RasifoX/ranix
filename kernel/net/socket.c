@@ -2,7 +2,9 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/ino.h>
 #include <kernel/net/socket.h>
+#include <kernel/net/genetlink.h>
 #include <kernel/net/net.h>
 #include <kernel/net/icmpv6.h>
 #include <kernel/lib/string.h>
@@ -26,6 +28,33 @@ spinlock_t gsock_lock = SPINLOCK_INIT;
 
 int gsock_count(void) { return gsock_cnt; }
 
+void sock_forget_dev(netdev_t *dev, net_namespace_t *ns, int ifindex)
+{
+    enum { BATCH = 16 };
+    socket_t *told[BATCH];
+    for (int next = 0, n = BATCH; n == BATCH; ) {
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < BATCH; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->net_ns != ns) continue;
+            if (s->dev == dev) s->dev = &ns->lo;
+            if (s->bound_dev == dev) s->bound_dev = &net_no_dev;
+            if (s->domain != AF_PACKET || s->pk_ifindex != ifindex) continue;
+            s->pk_ifindex = -1;
+            s->so_error = ENETDOWN;
+            sock_hold(s);
+            told[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        for (int i = 0; i < n; i++) {
+            wq_wake(&told[i]->recv_wait);
+            sock_notify(told[i]);
+            sock_put(told[i]);
+        }
+    }
+}
+
 static void gsock_ensure(void)
 {
     if (gsock_cnt < gsock_cap) return;
@@ -41,6 +70,13 @@ static void gsock_ensure(void)
  * made every packet pay for every connection closed in the last seconds. */
 #define CONN_BUCKETS 4096
 static socket_t *conn_hash[CONN_BUCKETS];
+/* A chain changes under gsock_lock and its own lock, so either will do to read it: a
+ * segment takes the second, and CPUs with other connections do not meet there. */
+#define CONN_LOCKS 64
+static struct { spinlock_t l; } __attribute__((aligned(64))) conn_locks[CONN_LOCKS] = { [0 ... CONN_LOCKS - 1] = { SPINLOCK_INIT } };
+/* A datagram asks by its port alone: the sockets bound to it. */
+#define DGRAM_BUCKETS 1024
+static socket_t *dgram_hash[DGRAM_BUCKETS];
 static int gsock_low;   /* no free slot below this one */
 
 static socket_t **conn_bucket(uint16_t local_port, uint16_t remote_port)
@@ -54,36 +90,54 @@ socket_t *sock_conn_chain(uint16_t local_port, uint16_t remote_port)
     return *conn_bucket(local_port, remote_port);
 }
 
+spinlock_t *sock_conn_lock(uint16_t local_port, uint16_t remote_port)
+{
+    return &conn_locks[(conn_bucket(local_port, remote_port) - conn_hash) % CONN_LOCKS].l;
+}
+
 static void conn_unhash(socket_t *s)
 {
     if (!s->conn_at) return;
+    uint64_t f = spin_lock_irq(&conn_locks[s->conn_lk].l);
     *s->conn_at = s->conn_next;
     if (s->conn_next) s->conn_next->conn_at = s->conn_at;
     s->conn_next = NULL;
     s->conn_at = NULL;
+    spin_unlock_irq(&conn_locks[s->conn_lk].l, f);
 }
 
 static void conn_rehash(socket_t *s)
 {
     conn_unhash(s);
-    if (s->type != SOCK_STREAM || !s->local_port) return;
-    socket_t **pp = conn_bucket(s->local_port, s->tcp_state == TCP_LISTEN ? 0 : s->remote_port);
+    if ((s->type != SOCK_STREAM && s->type != SOCK_DGRAM) || !s->local_port) return;
+    s->hash_port = s->local_port;
+    socket_t **pp = s->type == SOCK_DGRAM ? &dgram_hash[s->local_port % DGRAM_BUCKETS] : conn_bucket(s->local_port, s->tcp_state == TCP_LISTEN ? 0 : s->remote_port);
+    s->conn_lk = s->type == SOCK_DGRAM ? 0 : (uint8_t)((pp - conn_hash) % CONN_LOCKS);
+    uint64_t f = spin_lock_irq(&conn_locks[s->conn_lk].l);
     while (*pp) pp = &(*pp)->conn_next;
     *pp = s;
     s->conn_at = pp;
+    spin_unlock_irq(&conn_locks[s->conn_lk].l, f);
 }
 
 /* Into the table, if it is not there yet. connect and listen call it with the
  * ports they settled on, which is when a stream socket can be found by them. */
-void sock_register(socket_t *s)
+void sock_register_locked(socket_t *s)   /* gsock_lock */
 {
-    uint64_t f = spin_lock_irq(&gsock_lock);
     if (!s->gslot) {
         gsock_ensure();
         while (gsock_low < gsock_cap && gsock[gsock_low]) gsock_low++;
         if (gsock_low < gsock_cap) { gsock[gsock_low] = s; s->gslot = ++gsock_low; gsock_cnt++; }
     }
     if (s->gslot) conn_rehash(s);
+}
+
+void sock_register(socket_t *s)
+{
+    /* each datagram sent comes by here, and nearly always finds this so */
+    if (s->type == SOCK_DGRAM && s->gslot && s->conn_at && s->hash_port == s->local_port) return;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    sock_register_locked(s);
     spin_unlock_irq(&gsock_lock, f);
 }
 
@@ -124,12 +178,14 @@ socket_t *sock_alloc(int domain, int type, int proto)
     wait_queue_init(&s->accept_wq);
     wait_queue_init(&s->conn_wait);
     poll_src_init(&s->src);
+    wait_queue_init(&s->recv_wait);
     s->refcount = 1;
     s->domain = domain;
     s->type   = type;
     s->proto  = proto;
     s->tcp_state = TCP_CLOSED;
     s->recv_lock = (spinlock_t)SPINLOCK_INIT;
+    s->tcp_lk = (spinlock_t)SPINLOCK_INIT;
     s->udp_cork_lock = (mutex_t)MUTEX_INIT;
     s->net_ns    = net_ns_get(current_net_ns());   /* the fd may outlive every process in it */
     s->so_rcvbuf = SOCK_RCVBUF_DEFAULT;
@@ -173,6 +229,7 @@ void sock_free(socket_t *s)
 {
     if (!s) return;
     sock_unregister(s);
+    if (s->domain == AF_NETLINK && s->proto == 16 /* NETLINK_GENERIC */ && s->nl_pid) genl_port_gone(s);
     sock_put(s);   /* drop the alive reference; frees once no lookup holds it */
 }
 
@@ -257,24 +314,21 @@ int sock_charge_skb(socket_t *s, skb_t *skb)
 
 /* skb to the end of s's queue (recv_lock held); returns the reader to wake once
  * the lock is dropped, or NULL */
-static process_t *recvq_add_locked(socket_t *s, skb_t *skb)
+static void recvq_add_locked(socket_t *s, skb_t *skb)
 {
     skb->next = NULL;
     if (s->recv_tail) s->recv_tail->next = skb;
     else              s->recv_head = skb;
     s->recv_tail = skb;
-    process_t *w = s->recv_waiter;
-    s->recv_waiter = NULL;
-    return w;
 }
 
 void sock_queue_skb(socket_t *s, skb_t *skb)
 {
     uint64_t f = spin_lock_irq(&s->recv_lock);
     s->rcv_buffered += skb->len;
-    process_t *w = recvq_add_locked(s, skb);
+    recvq_add_locked(s, skb);
     spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
+    wq_wake(&s->recv_wait);
     sock_ready(s, POLLIN_SET);
 }
 
@@ -285,17 +339,15 @@ void sock_queue_skb(socket_t *s, skb_t *skb)
 static int sock_queue_dgram(socket_t *s, skb_t *skb)
 {
     uint64_t f = spin_lock_irq(&s->recv_lock);
-    long held = 0;
-    for (skb_t *q = s->recv_head; q && held <= (long)s->so_rcvbuf; q = q->next)
-        held += SKB_TRUESIZE(q);
-    if (held > (long)s->so_rcvbuf) {
+    if (s->dgram_held > (long)s->so_rcvbuf) {
         spin_unlock_irq(&s->recv_lock, f);
         skb_free(skb);
         return -1;
     }
-    process_t *w = recvq_add_locked(s, skb);
+    s->dgram_held += SKB_TRUESIZE(skb);
+    recvq_add_locked(s, skb);
     spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
+    wq_wake(&s->recv_wait);
     sock_ready(s, POLLIN_SET);
     return 0;
 }
@@ -322,10 +374,8 @@ int unix_link(socket_t *s, socket_t *fresh)
 void unix_wake_reader(socket_t *s)
 {
     uint64_t f = spin_lock_irq(&s->recv_lock);
-    process_t *w = s->recv_waiter;
-    s->recv_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
+    wq_wake(&s->recv_wait);
 }
 
 /* The last of s as an open socket: its file is gone, or it never got one. From
@@ -362,7 +412,7 @@ static void unix_skb_cred(skb_t *skb)
     skb->cred_pid = p ? (int32_t)p->tgid : 0;
     skb->cred_uid = p ? p->uid : 0;
     skb->cred_gid = p ? p->gid : 0;
-    skb->cred_tick = kernel_ticks;
+    skb->cred_since = ino_serial_last();
 }
 
 /* The sender pays, not the receiver: a session must not be able to fill a host
@@ -421,9 +471,9 @@ static int unix_queue_skb(socket_t *s, socket_t *t, skb_t *skb)
         return -ECONNREFUSED;
     }
     t->rcv_buffered += skb->len;
-    process_t *w = recvq_add_locked(t, skb);
+    recvq_add_locked(t, skb);
     spin_unlock_irq(&t->recv_lock, f);
-    if (w) task_wake(w);
+    wq_wake(&t->recv_wait);
     sock_ready(t, POLLIN_SET);
     return 0;
 }
@@ -744,6 +794,7 @@ static void icmp_queue(socket_t *s, uint32_t src_ip, const void *data, uint16_t 
         total = len;
     }
     skb->len = total;
+    skb->src_ip = src_ip;   /* recvfrom's address; its port stays 0, as Linux */
     if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
     sock_queue_dgram(s, skb);
 }
@@ -856,35 +907,78 @@ int sock_mc6_joined(struct net_namespace *ns, int ifindex, const in6_addr_t *gro
     return hit;
 }
 
+/* Does s take what comes from src:sport for the address dst (its port already
+ * matches), and how well: -1 not at all, else the more of it s named itself the
+ * higher, as Linux's compute_score. A socket bound to an address takes only
+ * what is for that address; one bound to none takes all; a datagram socket that
+ * is connected hears its peer alone. IPv4 also reaches an IPv6 socket on "::"
+ * unless it asked for IPv6 only. */
+int sock_fit4(const socket_t *s, uint32_t dst, uint32_t src, uint16_t sport)
+{
+    uint32_t mine = s->local_ip;
+    int fit = 1;
+    if (s->domain == AF_INET6) {
+        if (s->v6only) return -1;
+        mine = 0;
+        fit = 0;
+        if (!in6_is_unspec(&s->local_ip6) && !in6_v4mapped(&s->local_ip6, &mine)) return -1;
+    } else if (s->domain != AF_INET) {
+        return -1;
+    }
+    if (mine) {
+        if (mine != dst) return -1;
+        fit += 2;
+    }
+    if (s->type == SOCK_DGRAM && s->remote_port) {
+        if (s->remote_ip != src || s->remote_port != sport) return -1;
+        fit += 4;
+    }
+    return fit;
+}
+
+int sock_fit6(const socket_t *s, const in6_addr_t *dst, const in6_addr_t *src, uint16_t sport)
+{
+    int fit = 1;
+    if (s->domain != AF_INET6) return -1;
+    if (!in6_is_unspec(&s->local_ip6)) {
+        if (!in6_eq(&s->local_ip6, dst)) return -1;
+        fit += 2;
+    }
+    if (s->type == SOCK_DGRAM && s->remote_port) {
+        if (!in6_eq(&s->remote_ip6, src) || s->remote_port != sport) return -1;
+        fit += 4;
+    }
+    return fit;
+}
+
+
 /* ── UDP delivery ────────────────────────────────────────── */
+
+/* skb holds the payload alone and is taken: the packet that came is what is queued,
+ * not a copy of it. */
 
 /* dev, dst and hops: where it came in, for IPV6_PKTINFO and IPV6_HOPLIMIT
  * (RFC 3542 6). avahi asserts it gets IPV6_PKTINFO on every mDNS datagram,
  * and aborted on Ranix when the UDP path gave none. */
 void sock_udp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst,
-                       uint8_t hops, uint16_t src_port, uint16_t dst_port,
-                       const void *data, uint16_t len)
+                       uint8_t hops, uint16_t src_port, uint16_t dst_port, skb_t *skb)
 {
     struct net_namespace *ns = dev->net_ns;
     uint64_t f = spin_lock_irq(&gsock_lock);
     socket_t *found = NULL;
-    for (int i = 0; i < gsock_cap; i++) {
-        socket_t *s = gsock[i];
-        if (!s) continue;
+    int best = -1;
+    for (socket_t *s = dgram_hash[dst_port % DGRAM_BUCKETS]; s; s = s->conn_next) {
         if (s->net_ns != ns) continue;
-        if (s->domain != AF_INET6 || s->type != SOCK_DGRAM) continue;
+        if (s->type != SOCK_DGRAM || s->proto == IPPROTO_ICMPV6) continue;
         if (s->local_port != dst_port) continue;
-        found = s;
-        sock_hold(s);
-        break;
+        int fit = sock_fit6(s, dst, src, src_port);
+        /* of equals, the one that has been in the table longest */
+        if (fit > best || (fit == best && fit >= 0 && s->gslot < found->gslot)) { best = fit; found = s; }
     }
+    if (found) sock_hold(found);
     spin_unlock_irq(&gsock_lock, f);
-    if (!found) return;
+    if (!found) { skb_free(skb); return; }
 
-    skb_t *skb = skb_alloc_big(len);
-    if (!skb) { sock_put(found); return; }
-    memcpy(skb->data, data, len);
-    skb->len      = len;
     skb->src_ip6  = *src;
     skb->src_port = src_port;
     skb->dst_ip6  = *dst;
@@ -897,38 +991,39 @@ void sock_udp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *d
     sock_put(found);
 }
 
-void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_port,
-                      uint16_t dst_port, const void *data, uint16_t len)
+void sock_udp_deliver(netdev_t *dev, uint32_t src_ip, uint32_t dst_ip, uint8_t ttl,
+                      uint16_t src_port, uint16_t dst_port, skb_t *skb)
 {
     uint64_t f = spin_lock_irq(&gsock_lock);
     socket_t *found = NULL;
-    for (int i = 0; i < gsock_cap; i++) {
-        socket_t *s = gsock[i];
-        if (!s) continue;
-        if (s->net_ns != ns) continue;
-        if (s->type != SOCK_DGRAM || s->domain == AF_NETLINK) continue;
+    int best = -1;
+    for (socket_t *s = dgram_hash[dst_port % DGRAM_BUCKETS]; s; s = s->conn_next) {
+        if (s->net_ns != dev->net_ns) continue;
+        if (s->type != SOCK_DGRAM || s->proto == IP_PROTO_ICMP) continue;
         if (s->local_port != dst_port) continue;
-        found = s;
-        sock_hold(s);
-        break;
+        int fit = sock_fit4(s, dst_ip, src_ip, src_port);
+        /* of equals, the one that has been in the table longest */
+        if (fit > best || (fit == best && fit >= 0 && s->gslot < found->gslot)) { best = fit; found = s; }
     }
+    if (found) sock_hold(found);
     spin_unlock_irq(&gsock_lock, f);
 
-    if (!found) return;
+    if (!found) { skb_free(skb); return; }
 
     if (found->filter) {   /* SO_ATTACH_FILTER: kernel/net/packet.c */
         uint64_t lf = spin_lock_irq(&found->recv_lock);
-        uint32_t keep = udp_filter_run(found, src_port, dst_port, (const uint8_t *)data, len);
+        uint32_t keep = udp_filter_run(found, src_port, dst_port, skb->data, skb->len);
         spin_unlock_irq(&found->recv_lock, lf);
-        if (keep == UDP_FILTER_DROP) { sock_put(found); return; }
-        len = (uint16_t)keep;
+        if (keep == UDP_FILTER_DROP) { skb_free(skb); sock_put(found); return; }
+        skb->len = (uint16_t)keep;
     }
-    skb_t *skb = skb_alloc_big(len);
-    if (!skb) { sock_put(found); return; }
-    memcpy(skb->data, data, len);
-    skb->len = len;
     skb->src_ip   = src_ip;
     skb->src_port = src_port;
+    if (found->domain == AF_INET6) in6_set_v4mapped(&skb->src_ip6, src_ip);   /* RFC 3493 3.7 */
+    in6_set_v4mapped(&skb->dst_ip6, dst_ip);
+    skb->hop_limit = ttl;
+    skb->ll_ifindex = dev->ifindex;
+    skb->ip6_info = 1;
 
     if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
     sock_queue_dgram(found, skb);

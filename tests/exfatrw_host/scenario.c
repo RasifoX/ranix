@@ -658,7 +658,7 @@ static int remount(void)
 	boot_checksum("after unmount");
 	memset(&mnt, 0, sizeof mnt);
 	if (exfat_mount(&mnt, &dev)) { host_say("FAIL: remount\n"); return 1; }
-	EXPECT((boot_dirty() & 2) != 0, "mounting sets the dirty bit", boot_dirty());
+	EXPECT((boot_dirty() & 2) == 0, "mounting alone writes nothing", boot_dirty());
 	R = mnt.root->inode;
 	W = look(R, "work");
 	D2 = look(R, "other");
@@ -718,7 +718,7 @@ int exfatrw_scenario(uint64_t sectors, int mode)
 	int dirty0 = boot_dirty();
 	if (exfat_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
 	R = mnt.root->inode;
-	EXPECT((boot_dirty() & 2) != 0 && (dirty0 & 2) == 0, "mounting sets the dirty bit", boot_dirty());
+	EXPECT(boot_dirty() == dirty0 && !(dirty0 & 2), "mounting alone writes nothing", boot_dirty());
 	EXPECT(R->mode == (S_IFDIR | 0755), "root mode", R->mode);
 	if (mode & 1) {
 		mode_full(mode == 3);
@@ -731,6 +731,7 @@ int exfatrw_scenario(uint64_t sectors, int mode)
 
 	int mk = R->iops->mkdir(R, "work", 0755);
 	EXPECT(mk == 0, "mkdir work", mk);
+	EXPECT((boot_dirty() & 2) != 0, "the first write sets the dirty bit", boot_dirty());
 	EXPECT(R->iops->mkdir(R, "other", 0755) == 0, "mkdir other", 0);
 	W = look(R, "work");
 	D2 = look(R, "other");

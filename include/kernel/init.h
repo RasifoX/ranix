@@ -39,6 +39,7 @@ int  pty_sysctl_set_max(int v);
 void virtio_net_init(void);                      /* on a memory-mapped transport the device tree lists */
 void virtio_net_pci_init(void);
 void nic_init(void);                             /* drivers that can move out of the kernel (drivers/net/nic.c) */
+void disk_movable_init(void);                    /* the same for disks (drivers/block/disk.c) */
 void ahci_init(void);
 void nvme_init(void);
 void xhci_init(void);
@@ -46,6 +47,7 @@ void rtl8168_init(void);
 void e1000_init(void);
 void rtw8723_init(void);
 void mt7922_init(void);           /* MediaTek MT7922 Wi-Fi: probe and register bring-up */
+void iwx_init(void);              /* Intel AX211 Wi-Fi */
 void bcmgenet_init(void);                        /* Pi 4 built-in gigabit ethernet */
 
 #endif

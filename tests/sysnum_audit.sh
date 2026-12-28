@@ -15,6 +15,7 @@
 # such lists, came back ENOSYS, and a fork bomb's children spun on it until the
 # modem stopped answering. A define with no number of its own says so:
 # "unnumbered" in its comment. Prints the missing ones per arch; exit 1 if any.
+export LC_ALL=C   # [A-Z] has no I in a Turkish locale
 cd "$(dirname "$0")/.." || exit 2
 fail=0
 tmp=${TMPDIR:-/tmp}/sysnum_audit.$$

@@ -10,6 +10,14 @@
 void devfs_register(void);
 void devfs_register_device(const char *name, mode_t mode, dev_t rdev, vfs_fops_t *fops);
 void devfs_register_device_priv(const char *name, mode_t mode, dev_t rdev, vfs_fops_t *fops, void *priv);
+/* The node of a device that can go (one named at the top of /dev) leaves, and
+ * comes back as a new one: root's, with the mode given. A path that was looked up
+ * before finds nothing in between, and the new node after. */
+void devfs_node_can_go(const char *name);   /* said once, after registering it */
+void devfs_node_leave(const char *name);
+void devfs_node_return(const char *name, mode_t mode);
+/* Every node in turn: fn(arg, name, mode, rdev) until it says other than 0 */
+int  devfs_each(int (*fn)(void *arg, const char *name, mode_t mode, dev_t rdev), void *arg);
 /* Groups that own device nodes, as in the image's /etc/group. A person's
  * session is a member; agent sessions and other users are not. */
 #define DEVFS_GID_AUDIO 18

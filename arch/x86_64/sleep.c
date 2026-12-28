@@ -197,6 +197,12 @@ void sleep_park_handler(void)
 	cpu_unwatch();
 	lapic_timer_mask();
 	lapic_eoi();
+	if (park_kind == SLEEP_KEXEC) {
+		vmx_cpu_leave(cpu);
+		__asm__ volatile("wbinvd" ::: "memory");
+		park_state[cpu] = 1;
+		for (;;) __asm__ volatile("cli; hlt");
+	}
 	if (park_kind == SLEEP_DEEP) {
 		arch_save_tls(task_current());
 		if (sleep_save_cpu(&cpu_save[cpu]) == 0) {

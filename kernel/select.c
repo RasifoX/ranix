@@ -440,7 +440,8 @@ static long select_until(int nfds, void *const uset[SEL_SETS], uint64_t end)
 	end = wait_end_resume(end);
 	if (nfds < 0) return -EINVAL;
 	fd_table_t *t = task_current()->fds;
-	if (nfds > t->cap) nfds = t->cap;   /* past the table nothing can be open */
+	int cap = fd_table_cap(t);
+	if (nfds > cap) nfds = cap;   /* past the table nothing can be open */
 	unsigned long few[2 * SEL_SETS * SEL_FEW];
 	struct sel s = { .n = (unsigned)nfds, .words = ((unsigned)nfds + SEL_BITS - 1) / SEL_BITS, .in = few };
 	size_t bytes = s.words * sizeof(unsigned long);

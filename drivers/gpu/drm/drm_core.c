@@ -407,11 +407,11 @@ static int map_close(vfs_file_t *f)
 	return 0;
 }
 
-static vfs_fops_t map_fops = { .mmap_page = map_page, .close = map_close };
+static vfs_fops_t map_fops = { .mmap_page = map_page, .mmap_mode = 1, .close = map_close };
 
-vfs_file_t *drm_gem_file(drm_gem_t *o, uint64_t ino)
+vfs_file_t *drm_gem_file(drm_gem_t *o, uint64_t ino, int mode)
 {
-	vfs_file_t *f = anon_file(&map_fops, o, ino, O_RDWR);
+	vfs_file_t *f = anon_file(&map_fops, o, ino, mode);
 	if (!f) return NULL;
 	f->refcount = 1;
 	drm_gem_get(o);
@@ -429,7 +429,7 @@ static vfs_file_t *drm_mmap_file(vfs_file_t *card, uint64_t off, int *err)
 		o = fp->handles[i];
 		if (o && (!o->mmap_off || off < o->mmap_off || off - o->mmap_off >= o->size)) o = NULL;
 	}
-	vfs_file_t *f = o ? drm_gem_file(o, card->inode->ino) : NULL;
+	vfs_file_t *f = o ? drm_gem_file(o, card->inode->ino, (int)(card->flags & 3)) : NULL;
 	mutex_unlock(&drm_lock);
 	*err = o ? -ENOMEM_ : 0;
 	if (!f) return NULL;
@@ -582,6 +582,7 @@ static int dmabuf_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 
 static vfs_fops_t dmabuf_fops = {
 	.mmap_page = dmabuf_mmap_page,
+	.mmap_mode = 1,
 	.seek      = dmabuf_seek,
 	.close     = dmabuf_close,
 	.ioctl     = dmabuf_ioctl,

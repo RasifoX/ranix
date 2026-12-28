@@ -58,6 +58,10 @@ SECTIONS
     __kernel_rodata_phys = ADDR(.rodata) - VIRT_OFFSET;
     .rodata : AT(ADDR(.rodata) - VIRT_OFFSET) {
         *(.rodata*)
+        . = ALIGN(8);
+        __start_ranix_export = .;      /* kernel/export.h */
+        KEEP(*(.ranix_export))
+        __stop_ranix_export = .;
     }
     __kernel_rodata_phys_end = . - VIRT_OFFSET;
 

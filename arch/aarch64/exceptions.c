@@ -80,7 +80,8 @@ static int abort_resolve(arch_context_t *tf, uint64_t esr, uint64_t far)
 	int is_write = (esr & ESR_WNR) && !(esr & ESR_CM) && ESR_EC(esr) != EC_IABT_EL0;
 	if (!FSC_IS_TRANSLATION(esr) && !(FSC_IS_PERMISSION(esr) && is_write)) return -1;
 	uint64_t t0 = slowsys_on > 0 ? slowsys_ns() : 0;
-	int r = vm_handle_fault_irq(far, is_write, (tf->spsr & PSTATE_I) == 0);
+	int irqs_on = (tf->spsr & PSTATE_I) == 0;
+	int r = (tf->spsr & 0xF) == 0 ? vm_user_fault(far, is_write, irqs_on) : vm_handle_fault_irq(far, is_write, irqs_on);   /* 0: from EL0 */
 	if (t0) { process_t *p = task_current(); if (p) { p->ss_faults++; p->ss_fault_ns += slowsys_ns() - t0; } }
 	return r;
 }

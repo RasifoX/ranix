@@ -30,7 +30,7 @@
 #define UN_MAX    2
 #define UN_RXN    8
 #define UN_RXSZ   4096          /* also RNDIS's maximum transfer to us */
-#define UN_TXN    8
+#define UN_TXN    32            /* usbd queues them once a tick; a power of two */
 #define UN_TXSZ   2048
 #define UN_TXOFF  (UN_RXN * UN_RXSZ)   /* in d->data, after the RX buffers */
 
@@ -174,15 +174,13 @@ static int un_event(usb_dev_t *d, uint32_t dci, const event_t *ev)
 static void un_recover(usb_dev_t *d)
 {
 	usbnet_t *u = d->net;
-	d->net_reset = 0;
-	if (++d->net_resets > 8) return;
+	if (++d->net_resets > 8) { d->net_reset = 0; return; }
 	for (int in = 0; in <= 1; in++) {
-		ring_t *r = in ? &d->ep_in : &d->ep_out;
-		uint32_t ids = (uint32_t)d->slot << 24 | (uint32_t)(in ? d->dci_in : d->dci_out) << 16;
-		cmd_exec(d->x, 0, TRB_TYPE(TRB_STOP_EP) | ids, 0);
-		cmd_exec(d->x, 0, TRB_TYPE(TRB_RESET_EP) | ids, 0);
-		cmd_exec(d->x, (r->phys + (uint64_t)r->idx * sizeof(trb_t)) | r->cycle, TRB_TYPE(TRB_SET_TR_DEQ) | ids, 0);
+		ep_quiesce(d, (uint32_t)(in ? d->dci_in : d->dci_out), in ? &d->ep_in : &d->ep_out);
+		ctrl_xfer(d, 0x02, 1, 0, in ? d->addr_in : d->addr_out, 0, 0);
 	}
+	bulk_restart(d, BULK_BOTH);
+	d->net_reset = 0;                     /* stopping them may have set it again */
 	uint64_t f = spin_lock_irq(&u->lock);
 	u->tx_done = u->tx_queued;            /* what was on the ring is gone */
 	spin_unlock_irq(&u->lock, f);

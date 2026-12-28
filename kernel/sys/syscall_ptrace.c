@@ -140,8 +140,9 @@ void ptrace_apply_singlestep(arch_context_t *c)
 {
 	process_t *p = task_current();
 	if (!p || !CTX_FROM_USER(c)) return;   /* only on user returns */
-	arch_ptrace_single_step(c, p->single_step);
-	if (p->single_step) p->single_step = STEP_BEGUN;
+	int on = p->tracer && p->single_step;
+	arch_ptrace_single_step(c, on);
+	if (on) p->single_step = STEP_BEGUN;
 }
 
 static void ptrace_report(process_t *p, int status, int kind)
@@ -174,11 +175,18 @@ void ptrace_event_stop(process_t *p)
 
 static void ptrace_stop_check(arch_context_t *ctx, int is_exit)
 {
-	(void)ctx;
 	process_t *p = task_current();
 	if (!p->tracer) return;
+	/* what the tracer reads is the program's flags, not the step it asked for */
+	int stepped = p->single_step;
+	if (stepped) arch_ptrace_single_step(ctx, 0);
 	if (is_exit) ptrace_event_stop(p);
-	if (p->ptrace_opts != 1) return;
+	if (p->ptrace_opts != 1) {
+		/* the call was the instruction stepped over: no trap comes from the CPU,
+		 * which left user mode by it, before the next one is done as well */
+		if (is_exit && stepped && p->single_step) ptrace_trap(2 /* TRAP_TRACE */);
+		return;
+	}
 	ptrace_report(p, SIGTRAP | ((p->ptrace_options & PTRACE_O_TRACESYSGOOD) ? 0x80 : 0), is_exit ? 2 : 1);
 }
 
@@ -192,7 +200,7 @@ void ptrace_follow(process_t *parent, process_t *child, int kind, int event)
 		event = PTRACE_EVENT_VFORK;
 	}
 	if (!(parent->ptrace_options & kind)) return;
-	child->tracer         = parent->tracer;
+	task_set_tracer_locked(child, parent->tracer);
 	child->ptrace_options = parent->ptrace_options;
 	child->ptrace_opts    = parent->ptrace_opts;
 	child->sig_pending   |= SIG_BIT(SIGSTOP);
@@ -294,10 +302,26 @@ int ptrace_signal_stop(arch_context_t *tf, int sig, sigqueue_t *si)
 	return p->ptrace_inject;
 }
 
+/* May p, by its capabilities, trace t (Linux cap_ptrace_access_check and
+ * cap_ptrace_traceme)? In one user namespace t's permitted set must be among
+ * p's; otherwise p must hold CAP_SYS_PTRACE over t's namespace, as whoever made
+ * it does. sched_lock keeps both namespaces: a task lets go of its own under it. */
+static int ptrace_caps_within(process_t *p, process_t *t)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	user_namespace_t *mine = p->user_ns ? p->user_ns : &init_user_ns;
+	user_namespace_t *its  = t->user_ns ? t->user_ns : &init_user_ns;
+	int ok = (mine == its && !(t->cap_permitted & ~p->cap_permitted)) ||
+	         ns_capable_task(p, its, CAP_SYS_PTRACE);
+	spin_unlock_irq(&sched_lock, f);
+	return ok;
+}
+
 /* Linux ptrace_may_access (ATTACH/REALCREDS mode). The caller may access the
  * target only if its euid matches the target's real, effective and saved uid
  * and its egid matches all three gids, and the target is dumpable — or it holds
- * CAP_SYS_PTRACE. Accessing oneself, or another thread of one's own process, is
+ * CAP_SYS_PTRACE. Same ids are not enough where the target has been given
+ * capabilities: they must be among the caller's own. Accessing oneself, or another thread of one's own process, is
  * always allowed (Linux same_thread_group): a thread of a task that is not
  * dumpable still reads its own /proc/self/{mem,maps,auxv}. PTRACE_ATTACH
  * refuses its own thread group before it gets here. */
@@ -310,7 +334,8 @@ int ptrace_may_access(process_t *t)
 	if (p->euid != t->uid || p->euid != t->euid || p->euid != t->suid ||
 	    p->egid != t->gid || p->egid != t->egid || p->egid != t->sgid)
 		return 0;
-	return task_dumpable(t) == 1;   /* SUID_DUMP_USER: 2 ("as root") is no more open than 0 */
+	if (task_dumpable(t) != 1) return 0;   /* SUID_DUMP_USER: 2 ("as root") is no more open than 0 */
+	return ptrace_caps_within(p, t);
 }
 
 /* A stopped tracee's registers are all in its task once it has left its CPU.
@@ -582,7 +607,7 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 			mutex_unlock(&tracee->cred_guard);
 			return -EPERM;
 		}
-		tracee->tracer      = p->pid;
+		task_set_tracer(tracee, p->pid);
 		tracee->ptrace_opts = 0;
 		tracee->ptrace_options = 0;
 		mutex_unlock(&tracee->cred_guard);
@@ -593,10 +618,10 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 		if (tracee->tracer != (pid_t)p->pid)
 			return -ESRCH;
 		if (data > NSIG) return -EIO;   /* it indexes the signal actions on delivery */
-		tracee->tracer              = 0;
+		tracee->ptrace_inject       = (int)data;   /* first: with no tracer it goes on, and takes this */
+		task_set_tracer(tracee, 0);
 		tracee->ptrace_opts         = 0;
 		tracee->ptrace_options      = 0;
-		tracee->ptrace_inject       = (int)data;
 		tracee->ptrace_stop         = 0;
 		tracee->ptrace_stop_reported = 0;
 		if (tracee->ptrace_in_syscall) {
@@ -740,7 +765,12 @@ static long sys_ptrace(long request, pid_t pid, uint64_t addr, uint64_t data)
 
 	if (request == PTRACE_TRACEME) {
 		if (p->tracer) return -EPERM;   /* traced already, as Linux's ptrace_traceme (LTP ptrace03) */
-		p->tracer    = p->ppid;
+		/* asking to be traced gives the parent no more than attaching would */
+		process_t *parent = proc_get(p->ppid);
+		int may = !parent || ptrace_caps_within(parent, p);
+		proc_put(parent);
+		if (!may) return -EPERM;
+		task_set_tracer(p, p->ppid);
 		p->ptrace_opts = 0;
 		p->ptrace_options = 0;
 		return 0;

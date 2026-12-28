@@ -107,6 +107,10 @@ static void rx_fill(vnet_t *v)
 	vq_kick(&v->rx);
 }
 
+/* The device was never asked to filter (VIRTIO_NET_F_CTRL_RX is not taken): it hands
+ * over whatever reaches it, which is what a bridge's port needs. */
+static int vnet_promisc(netdev_t *net, int on) { (void)net; (void)on; return 0; }
+
 /* net_poll's: one runner at a time. A frame is taken only with a new buffer to
  * put in its place; without memory it is dropped and its own goes back. */
 static void vnet_poll(netdev_t *net)
@@ -158,6 +162,7 @@ int virtio_net_attach(virtio_dev_t *d)
 	for (unsigned k = 0; k < 6; k++) n->mac[k] = (uint8_t)virtio_config(d, C_MAC + k, 1);
 	n->tx      = vnet_tx;
 	n->tx_tell = vnet_tx_tell;
+	n->promisc = vnet_promisc;
 	n->poll    = vnet_poll;      /* every 10 ms too, if an interrupt is lost */
 	n->priv    = v;
 	n->rx_lock = (spinlock_t)SPINLOCK_INIT;

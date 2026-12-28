@@ -47,6 +47,7 @@ struct process  *pid_ns_init_get(pid_namespace_t *ns);         /* its nr 1, pinn
 /* attach p to namespace ns and all ancestors, assigning a nr in each; pidnrs[0]
  * uses the already-assigned global pid. Returns 0 on success. */
 int  pidns_attach(struct process *p, pid_namespace_t *ns, int global_pid);
+void pidns_note_parent(struct process *p);   /* after a change of p->ppid; sched_lock held */
 void pidns_detach(struct process *p);  /* remove from each ns's map */
 
 int  task_pid_nr_ns(struct process *p, pid_namespace_t *ns); /* 0 if not visible */

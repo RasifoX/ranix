@@ -149,7 +149,7 @@ static char *rbuf;                     /* serialized by net_poll's single runner
 
 static void send_raw(netdev_t *dev, uint32_t ip, uint16_t port, const char *s, size_t n)
 {
-	udp_tx(dev, ip, RESCUE_PORT, port, s, (uint16_t)n);
+	udp_tx(dev, 0, ip, RESCUE_PORT, port, s, (uint16_t)n);
 }
 
 static void send_err(netdev_t *dev, uint32_t ip, uint16_t port, const char *why)

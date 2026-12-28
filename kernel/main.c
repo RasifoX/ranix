@@ -13,6 +13,7 @@
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/mm/heap.h>
+#include <kernel/mm/vmap.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/bootmem.h>
@@ -24,6 +25,7 @@
 #include <kernel/pstore.h>
 #include <kernel/watchdog.h>
 #include <kernel/block.h>
+#include <kernel/dm.h>
 
 #include <kernel/tty/fb_tty.h>
 #include <kernel/tty/splash.h>
@@ -104,7 +106,7 @@ static void mount_early_filesystems(void)
 	}
 	vfs_mkdir("/mnt",  0755);
 	vfs_mount("/proc", "proc",  NULL);
-	vfs_mount("/dev",  "devfs", NULL);
+	vfs_mount("/dev",  "devtmpfs", NULL);
 	vfs_mkdir("/sys",  0555);
 	vfs_mount("/sys",  "sysfs", NULL);
 	vfs_mkdir("/run",  0755);
@@ -291,10 +293,16 @@ static void init_tried_note(const char *path, const char *where, int r)
  *  4. /sbin/init, /etc/init, /bin/init, /bin/sh, the first that runs. */
 static void start_init(void)
 {
+	/* the kernel's words whether it uses them this time or not; what no one asked for is
+	 * init's (cmdline_for_init) */
+	static const char *const mine[] = { "root", "ro", "rw", "rootfstype", "rootflags", "rootwait", "rootdelay",
+	                                    "init", "rdinit", "initrd", "console", "quiet", "debug", "loglevel",
+	                                    "earlycon", "panic", "BOOT_IMAGE" };
 	static const char *const defaults[] = { "/sbin/init", "/etc/init", "/bin/init", "/bin/sh" };
 	static char msg[300];
 	char path[256];
 	futex_init(smp_ncpus);
+	for (size_t i = 0; i < sizeof mine / sizeof mine[0]; i++) cmdline_has(mine[i]);
 	if (!cmdline_get("rdinit", path, sizeof path) || !path[0])
 		memcpy(path, "/init", 6);
 	vfs_stat_t st;
@@ -396,9 +404,12 @@ void kernel_main(void)
 	keymap_from_cmdline();
 	pstore_attach();
 	heap_init();
+	vmap_init();
 
 	/* framebuffer TTY needs kmalloc — init after heap */
 	if (global_fb_phys) {
+		fb_ask_display(&global_fb, global_fb_phys);
+		fb_sz = global_fb.fb_size;
 		/* write-combining (x86 PAT 1, set by arch_cpu_init above; Normal-NC on
 		 * aarch64; uncached on mips32): it was uncached, every pixel a bus
 		 * write, so a line of text took ~22 ms and a scroll ~160 ms, with
@@ -470,6 +481,7 @@ void kernel_main(void)
 
 	mount_first_disk();
 	zram_init();                    /* /dev/zram0, empty until sized (drivers/block/zram.c) */
+	dm_init();                      /* /dev/mapper/control (drivers/block/dm.c) */
 	loop_init();                    /* /dev/loop0-7 and /dev/loop-control (drivers/block/loop.c) */
 
 	disk_selftest_if_asked();

@@ -778,11 +778,19 @@ static pm_ops_t hda_pm = { .name = "hda", .suspend = hda_suspend, .resume = hda_
 void hda_init(void)
 {
 	static const uint8_t progs[] = { 0x00, 0x80 };
+	/* 0403 is HD audio. Intel laptops with a DSP say 0401 for the same controller;
+	 * after its reset it drives the codecs like any other, the DSP stays off. Their old
+	 * AC'97 parts say 0401 too: those have I/O ports there and are left alone. */
+	static const uint8_t subs[] = { 3, 1 };
 	uint8_t bus, dev, fn;
+	if (cmdline_has("ranix.nohda")) return;
 	pm_register(&hda_pm);                        /* before the core does, with the first card: snd_core.c */
-	for (int p = 0; p < 2; p++)
-		for (int n = 0; pci_find_class_nth(4, 3, progs[p], n, &bus, &dev, &fn) == 0; n++)
-			if (hda_try(bus, dev, fn) == 0) pci_set_driver(bus, dev, fn, "snd_hda_intel");
+	for (int s = 0; s < 2; s++)
+		for (int p = 0; p < 2; p++)
+			for (int n = 0; pci_find_class_nth(4, subs[s], progs[p], n, &bus, &dev, &fn) == 0; n++) {
+				if (subs[s] != 3 && pci_read16(bus, dev, fn, 0) != 0x8086) continue;
+				if (hda_try(bus, dev, fn) == 0) pci_set_driver(bus, dev, fn, "snd_hda_intel");
+			}
 	int ticked = 0;
 	for (int i = 0; i < nctls; i++) ticked |= ctls[i]->irq == NEVER_IRQ;
 	if (ticked) tick_register(hda_tick);

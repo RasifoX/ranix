@@ -398,6 +398,7 @@ static int pipe_poll(vfs_file_t *file)
     uint64_t f = spin_lock_irq(&pipe->lock);
     uint32_t avail = pipe->count;
     int room = pipe_writable(pipe);
+    int gone = pipe->writers == 0 && file->hup_gen != pipe->w_opens + 1;
     spin_unlock_irq(&pipe->lock, f);
     int acc = file->flags & 3;
     int r = 0;
@@ -405,8 +406,9 @@ static int pipe_poll(vfs_file_t *file)
         if (avail > 0) r |= POLLIN_SET;
         /* no writer: POLLHUP, and POLLIN only while data is left, as Linux's
          * pipe_poll (LTP poll03). poll and epoll report POLLHUP unasked and
-         * select counts it readable, so a reader still sees its EOF. */
-        if (pipe->writers == 0) r |= POLLHUP;
+         * select counts it readable, so a reader still sees its EOF. A reader that
+         * did not wait for the first writer waits for it here: nobody hung up yet. */
+        if (gone) r |= POLLHUP;
     }
     if (acc != O_RDONLY) {
         /* writable with a page free, as Linux's page-sized slots give (and
@@ -575,6 +577,7 @@ static int fifo_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
     if (acc == O_RDONLY) {
         for (;;) {
             f = spin_lock_irq(&pipe->lock);
+            if (pipe->writers == 0 && pipe->w_opens == w_seen && (file->flags & O_NONBLOCK)) file->hup_gen = w_seen + 1;
             if (pipe->writers > 0 || pipe->w_opens != w_seen || (file->flags & O_NONBLOCK)) { spin_unlock_irq(&pipe->lock, f); break; }
             if (task_has_actionable_signal()) return fifo_open_fail(file, &pipe->readers, f, -EINTR);
             sleep_on_locked(&pipe->open_wait, &pipe->lock, f);

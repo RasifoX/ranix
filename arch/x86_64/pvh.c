@@ -34,6 +34,7 @@ void pvh_parse(uint64_t info, uint64_t *mem_size)
 	for (uint32_t i = 0; i < p.nmap; i++) {
 		struct { uint64_t addr, size; uint32_t type, zero; } e;
 		memcpy(&e, at(p.map + (uint64_t)i * sizeof e), sizeof e);
+		boot_map_add(e.addr, e.size, e.type);
 		if (e.type == 1) boot_ram_add(e.addr, e.size, &top);
 	}
 	if (top) *mem_size = top;

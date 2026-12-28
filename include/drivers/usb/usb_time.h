@@ -23,4 +23,13 @@ static inline uint64_t usb_now(void)
 	return ns ? ns : (uint64_t)kernel_ticks * (1000000000ULL / TIMER_HZ);
 }
 
+/* The time since t. None when the clock is before t: a wait that moved to a CPU whose
+ * counter was behind took the difference for hundreds of years, and a good transfer
+ * for a lost one. */
+static inline uint64_t usb_since(uint64_t t)
+{
+	uint64_t now = usb_now();
+	return now > t ? now - t : 0;
+}
+
 #endif

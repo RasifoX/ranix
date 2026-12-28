@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/pci.h>
 #include <kernel/kprintf.h>
 #include <asm/arch.h>
@@ -16,16 +17,19 @@ uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
 	return arch_pci_cfg_read32(bus, dev, fn, reg);
 }
+EXPORT(pci_read32);
 
 uint16_t pci_read16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
 	return (uint16_t)(arch_pci_cfg_read32(bus, dev, fn, reg) >> ((reg & 2) * 8));
 }
+EXPORT(pci_read16);
 
 void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v)
 {
 	arch_pci_cfg_write32(bus, dev, fn, reg, v);
 }
+EXPORT(pci_write32);
 
 void pci_write16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint16_t v)
 {
@@ -34,12 +38,14 @@ void pci_write16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint16_t v)
 	cur = (cur & ~(0xFFFFu << shift)) | ((uint32_t)v << shift);
 	arch_pci_cfg_write32(bus, dev, fn, reg, cur);
 }
+EXPORT(pci_write16);
 
 /* a byte alone: the neighbours may be write-1-to-clear */
 void pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
 {
 	arch_pci_cfg_write8(bus, dev, fn, reg, v);
 }
+EXPORT(pci_write8);
 
 /* The functions on the buses, read once, as Linux enumerates the bus once
  * (pci_scan_slot: functions 1-7 only when function 0 says multifunction).
@@ -194,6 +200,19 @@ static int pci_room(int n)
 	return 1;
 }
 
+/* MSI and MSI-X off. A kernel started by another one (kexec) finds them as the
+ * other left them, and a legacy virtio device moves its registers when MSI-X is
+ * on: its disk's size was read from the wrong place. */
+void pci_msgs_off(uint8_t b, uint8_t d, uint8_t f)
+{
+	uint8_t cap = pci_find_cap(b, d, f, PCI_CAP_MSI);
+	uint16_t v = cap ? pci_read16(b, d, f, (uint8_t)(cap + 2)) : 0;
+	if (v & 1) pci_write16(b, d, f, (uint8_t)(cap + 2), v & (uint16_t)~1u);
+	cap = pci_find_cap(b, d, f, PCI_CAP_MSIX);
+	v = cap ? pci_read16(b, d, f, (uint8_t)(cap + 2)) : 0;
+	if (v & 0x8000) pci_write16(b, d, f, (uint8_t)(cap + 2), v & 0x7fff);
+}
+
 static void pci_scan(void)
 {
 	int n = 0;
@@ -210,6 +229,7 @@ static void pci_scan(void)
 				pci_funcs[n].b = (uint8_t)b; pci_funcs[n].d = (uint8_t)d; pci_funcs[n].f = (uint8_t)f;
 				pci_funcs[n].id = id;
 				pci_funcs[n].cls = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, 0x08);
+				pci_msgs_off((uint8_t)b, (uint8_t)d, (uint8_t)f);
 				pci_size_bars(&pci_funcs[n]);
 				n++;
 			}
@@ -231,6 +251,7 @@ static void pci_ensure(void)
 }
 
 int pci_func_count(void) { pci_ensure(); return pci_nfuncs; }
+EXPORT(pci_func_count);
 
 int pci_func_index(uint8_t b, uint8_t d, uint8_t f)
 {
@@ -239,6 +260,7 @@ int pci_func_index(uint8_t b, uint8_t d, uint8_t f)
 		if (pci_funcs[i].b == b && pci_funcs[i].d == d && pci_funcs[i].f == f) return i;
 	return -1;
 }
+EXPORT(pci_func_index);
 
 int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *flags)
 {
@@ -247,6 +269,7 @@ int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *f
 	*start = pci_funcs[i].res[r].start; *size = pci_funcs[i].res[r].size; *flags = pci_funcs[i].res[r].flags;
 	return 0;
 }
+EXPORT(pci_func_resource);
 
 int pci_func_parent(int i)
 {
@@ -259,12 +282,14 @@ void pci_set_driver(uint8_t b, uint8_t d, uint8_t f, const char *name)
 	int i = pci_func_index(b, d, f);
 	if (i >= 0) __atomic_store_n(&pci_funcs[i].driver, name, __ATOMIC_RELEASE);
 }
+EXPORT_STAY(pci_set_driver);
 
 const char *pci_func_driver(int i)
 {
 	pci_ensure();
 	return i < 0 || i >= pci_nfuncs ? NULL : __atomic_load_n(&pci_funcs[i].driver, __ATOMIC_ACQUIRE);
 }
+EXPORT(pci_func_driver);
 
 int pci_func_at(int i, uint8_t *b, uint8_t *d, uint8_t *f, uint32_t *id, uint32_t *cls)
 {
@@ -275,6 +300,7 @@ int pci_func_at(int i, uint8_t *b, uint8_t *d, uint8_t *f, uint32_t *id, uint32_
 	if (cls) *cls = pci_funcs[i].cls;
 	return 0;
 }
+EXPORT(pci_func_at);
 
 int pci_register_driver(const pci_driver_t *drv)
 {
@@ -377,6 +403,7 @@ uint8_t pci_find_cap(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap_id)
 	}
 	return 0;
 }
+EXPORT(pci_find_cap);
 
 /* The MSI capability (PCI Local Bus Specification 3.0, 6.8.1): its address
  * takes one or two words, by a bit of its control, and the data follows. */

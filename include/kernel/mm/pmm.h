@@ -21,6 +21,8 @@ typedef struct page {
 	union {
 		struct { uint32_t free_next, free_prev; };   /* free-list links, page numbers: the buddy's while the page
 		                                              * is free, else its owner's (a slab page's list) */
+		struct { uint32_t table_rss, table_used; };   /* a user leaf page table: its entries that count in the
+		                                               * resident size, and all that are not zero */
 		uint64_t swap;        /* PG_SWAPCACHE: the swap entry of its slot (kernel/mm/swap.c) */
 	};
 } page_t;
@@ -42,6 +44,7 @@ _Static_assert(sizeof(page_t) == 16, "page_t is paid for every page of memory");
                                   * holds it too (vm_pin_user_page). Off when it is shared, or goes to swap */
 
 extern page_t *mem_map;
+extern uint64_t mem_map_pages;
 
 uint64_t pmm_map_size(uint64_t mem_limit);   /* of mem_map, whole pages */
 void pmm_init(uint64_t map, uint64_t mem_limit);
@@ -68,6 +71,27 @@ int  pmm_must_stay(uint64_t paddr);
 long pmm_free_block(uint64_t phys, int order);
 
 page_t *paddr_to_page(uint64_t paddr);
+
+/* For the loops of fork and exit, which count every page a task has: paddr_to_page,
+ * pmm_hold and pmm_free without a call for each. */
+static inline page_t *pmm_page(uint64_t pa)
+{
+	uint64_t i = pa >> PAGE_SHIFT;
+	return i < mem_map_pages ? &mem_map[i] : NULL;
+}
+static inline void pmm_page_hold(page_t *pg)
+{
+	if (pg && (pg->flags & PG_MANAGED)) __atomic_add_fetch(&pg->refcount, 1, __ATOMIC_RELAXED);
+}
+static inline int pmm_page_free(page_t *pg, uint64_t pa)
+{
+	if (!pg || !(pg->flags & PG_MANAGED)) return 0;
+	uint32_t v = __atomic_load_n(&pg->refcount, __ATOMIC_RELAXED);
+	while (v > 1)
+		if (__atomic_compare_exchange_n(&pg->refcount, &v, v - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return 0;
+	return pmm_free((void *)(uintptr_t)pa);   /* the last one, or one too many */
+}
 uint64_t page_to_paddr(page_t *page);
 
 uint64_t pmm_free_pages(void);

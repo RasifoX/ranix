@@ -24,6 +24,7 @@
  * Everything is generated on lookup; a device that left is not found.
  */
 #include <kernel/vfs.h>
+#include <kernel/ino.h>
 #include <kernel/input_dev.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
@@ -59,7 +60,6 @@ enum {
 
 static vfs_iops_t dir_iops, link_iops;
 static vfs_fops_t file_fops, dir_fops;
-static uint64_t ino_next = 0xd3000000ULL;
 
 static uint32_t kind_mode(int k)
 {
@@ -75,7 +75,6 @@ static vfs_inode_t *mk(uint64_t priv)
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
 	int k = P_KIND(priv);
-	in->ino = ino_next++;
 	in->refcount = 1;
 	in->priv = (void *)(uintptr_t)priv;
 	in->priv_static = 1;
@@ -249,7 +248,7 @@ static int dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 		return 0;
 	}
 	if (entry(p, idx, nm, &cp) != 0) return -1;
-	out->ino = 0xd3f00000ULL + idx;
+	out->ino = 0;
 	out->mode = kind_mode(P_KIND(cp));
 	out->next_off = idx + 1;
 	memcpy(out->name, nm, strlen(nm) + 1);
@@ -391,7 +390,7 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	return r;
 }
 
-static vfs_iops_t dir_iops  = { .lookup = dir_lookup, .readdir = dir_readdir };
+INO_DIR_IOPS(dir_iops, dir_lookup, dir_readdir);
 static vfs_iops_t link_iops = { .readlink = link_readlink };
 static vfs_fops_t file_fops = { .read = file_read, .write = file_write };
 static vfs_fops_t dir_fops  = { 0 };
@@ -417,7 +416,7 @@ int input_sysfs_devchar_readdir(uint32_t idx, vfs_dirent_t *out)
 	char nm[32];
 	uint64_t cp;
 	if (dev_entry(K_DEV, idx, nm, &cp) != 0) return -1;
-	out->ino = 0xd3e00000ULL + idx;
+	out->ino = 0;
 	out->mode = S_IFLNK | 0777;
 	memcpy(out->name, nm, strlen(nm) + 1);
 	return 0;

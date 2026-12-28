@@ -164,6 +164,44 @@ void filecopy_drop(vm_space_t *vs, uint64_t va, uint64_t len)
 	fc_range(vs, va, len, 1);
 }
 
+/* An entry that holds at inside it becomes two that meet there. fc_lock held. */
+static int fc_split_at(vm_space_t *vs, uint64_t at)
+{
+	filecopy_t *e = fc_list;
+	while (e && !(e->vs == vs && at > e->va && at < e->va + e->len)) e = e->next;
+	if (!e) return 0;
+	uint64_t keep = (at - e->va) / PAGE_SIZE, n = e->len / PAGE_SIZE - keep;
+	filecopy_t *p = kmalloc(sizeof(*p));
+	uint64_t *o = kmalloc((size_t)n * sizeof(uint64_t));
+	if (!p || !o) { kfree(p); kfree(o); return -ENOMEM; }
+	memcpy(o, e->orig + keep, (size_t)n * sizeof(uint64_t));
+	*p = *e;
+	p->va   = at;
+	p->len  = n * PAGE_SIZE;
+	p->off  = e->off + keep * PAGE_SIZE;
+	p->orig = o;
+	atomic_fetch_add32((volatile uint32_t *)&e->f->refcount, 1);
+	e->len  = keep * PAGE_SIZE;
+	e->next = p;
+	return 0;
+}
+
+int filecopy_move_begin(vm_space_t *vs, uint64_t va, uint64_t len)
+{
+	mutex_lock(&fc_lock);
+	if (!fc_split_at(vs, va) && !fc_split_at(vs, va + len)) return 0;
+	mutex_unlock(&fc_lock);
+	return -ENOMEM;
+}
+
+void filecopy_moved(vm_space_t *vs, uint64_t va, uint64_t len, uint64_t to)
+{
+	for (filecopy_t *e = fc_list; e; e = e->next)
+		if (e->vs == vs && e->va >= va && e->va < va + len) e->va += to - va;
+}
+
+void filecopy_move_end(void) { mutex_unlock(&fc_lock); }
+
 vfs_file_t *filecopy_file_at(vm_space_t *vs, uint64_t va, uint64_t *off)
 {
 	vfs_file_t *f = NULL;
@@ -221,19 +259,34 @@ void filecopy_isize_extended(vfs_inode_t *in, uint64_t was)
 {
 	if (!__atomic_load_n(&fc_list, __ATOMIC_ACQUIRE) || !(was & (PAGE_SIZE - 1))) return;
 	uint64_t pg = was & ~(uint64_t)(PAGE_SIZE - 1);
+	uint64_t room = 0;   /* waited for without fc_lock: a task that is exiting to give memory back takes it */
+again:
 	mutex_lock(&fc_lock);
 	for (filecopy_t *e = fc_list; e; e = e->next) {
 		if (e->f->inode != in || pg < e->off || pg >= e->off + e->len) continue;
 		uint64_t va = e->va + (pg - e->off);
-		uint64_t lf = spin_lock_irq(&e->vs->fault_lock);
-		uint64_t pa = arch_vm_get_paddr(e->vs->root, va);
-		vma_t *v = vma_find_locked(e->vs, va);
-		int done = pa && v && (v->flags & VMA_MKWRITE);
-		if (done) vm_protect_page(e->vs, va);   /* its region's rights, less the write (VMA_MKWRITE) */
-		spin_unlock_irq(&e->vs->fault_lock, lf);
+		int done, r;
+		do {
+			uint64_t lf = spin_lock_irq(&e->vs->fault_lock);
+			uint64_t pa = arch_vm_get_paddr(e->vs->root, va);
+			vma_t *v = vma_find_locked(e->vs, va);
+			done = pa && v && (v->flags & VMA_MKWRITE);
+			r = done ? vm_protect_page(e->vs, va) : 0;   /* its region's rights, less the write (VMA_MKWRITE) */
+			spin_unlock_irq(&e->vs->fault_lock, lf);
+			vm_tables_settle(e->vs);
+			if (r >= 0) continue;
+			if (!room) {
+				mutex_unlock(&fc_lock);
+				room = vm_table_page();
+				goto again;
+			}
+			vm_table_give(e->vs, room);
+			room = 0;
+		} while (r < 0);
 		if (done) arch_tlb_flush_range(e->vs, va, va + PAGE_SIZE);   /* other CPUs drop the writable entry */
 	}
 	mutex_unlock(&fc_lock);
+	if (room) buddy_free(room, 0);
 }
 
 int filecopy_add(vm_space_t *vs, uint64_t va, uint64_t len, vfs_file_t *f, uint64_t off)

@@ -18,9 +18,34 @@ _Static_assert(sizeof(process_t) <= (PAGE_SIZE << PCB_ORDER),
 
 static spinlock_t sighand_lock;
 
+/* p->cmdline and its length change together, under this lock: an exec replaces
+ * them while /proc/<pid>/cmdline is read or another thread forks. */
+static spinlock_t cmdline_lock = SPINLOCK_INIT;
+
+static void proc_cmdline_swap(process_t *p, char *text, uint32_t len)
+{
+	uint64_t f = spin_lock_irq(&cmdline_lock);
+	char *old = p->cmdline;
+	p->cmdline = text;
+	p->cmdline_len = len;
+	spin_unlock_irq(&cmdline_lock, f);
+	kfree(old);
+}
+
 static void proc_cmdline_free(process_t *p)
 {
-	if (p->cmdline) { kfree(p->cmdline); p->cmdline = NULL; p->cmdline_len = 0; }
+	proc_cmdline_swap(p, NULL, 0);
+}
+
+/* p's argv block, at most sz bytes of it in buf: its length, 0 when there is none */
+uint32_t proc_get_cmdline(process_t *p, char *buf, size_t sz)
+{
+	uint64_t f = spin_lock_irq(&cmdline_lock);
+	uint32_t n = p->cmdline ? p->cmdline_len : 0;
+	if (n > sz) n = (uint32_t)sz;
+	if (n) memcpy(buf, p->cmdline, n);
+	spin_unlock_irq(&cmdline_lock, f);
+	return n;
 }
 
 /* what a PCB still owns when it is freed, with no /proc reader left on it */
@@ -35,14 +60,10 @@ static void proc_free_parts(process_t *p)
 
 void proc_set_cmdline(process_t *p, const char *block, uint32_t len)
 {
-	proc_cmdline_free(p);
-	if (!block || !len) return;
 	if (len > PROC_CMDLINE_MAX) len = PROC_CMDLINE_MAX;
-	char *copy = kmalloc(len);
-	if (!copy) return;
-	memcpy(copy, block, len);
-	p->cmdline = copy;
-	p->cmdline_len = len;
+	char *copy = block && len ? kmalloc(len) : NULL;
+	if (copy) memcpy(copy, block, len);
+	proc_cmdline_swap(p, copy, copy ? len : 0);
 }
 
 sighand_t *sighand_alloc(sighand_t *copy_from)
@@ -126,8 +147,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	p->pid  = pid;
 	p->tgid = pid;
 	p->pgrp = pid;
-	p->next = proctab[0]->next;
-	proctab[0]->next = p;
+	task_enlist(p);
 	runqueue_add(p);
 	proctab_set(pid, p);
 	pidns_attach(p, &init_pid_ns, pid);
@@ -281,10 +301,10 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 		vfs_open_fds(p->fds, p->euid, p->egid, um, "/dev/console", O_WRONLY, 0);
 		vfs_open_fds(p->fds, p->euid, p->egid, um, "/dev/console", O_WRONLY, 0);
 	}
-	/* the creator's root (chroot survives exec), cwd and umask; a cwd is
-	 * always absolute (fs_struct starts at "/") */
+	/* the creator's root (chroot survives exec), cwd and umask */
 	p->fs = fs_copy(current->fs);
 	if (!p->fs) goto fail;
+	fs_settle(p->fs);
 
 	{
 		uint64_t f = spin_lock_irq(&sched_lock);
@@ -298,8 +318,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 		p->pid  = pid;
 		p->tgid = pid;
 		p->pgrp = pid;
-		p->next = proctab[0]->next;
-		proctab[0]->next = p;
+		task_enlist(p);
 		runqueue_add(p);
 		proctab_set(pid, p);
 		vm_space_add(p->vm);
@@ -352,12 +371,10 @@ static void copy_task_state(process_t *child, process_t *parent, uint64_t clone_
 
 	/* a new task runs the same image: inherit the parent's argv so
 	 * /proc/<pid>/cmdline (ps full command) reflects the real command line. */
-	if (parent->cmdline && parent->cmdline_len) {
-		child->cmdline = kmalloc(parent->cmdline_len);
-		if (child->cmdline) {
-			memcpy(child->cmdline, parent->cmdline, parent->cmdline_len);
-			child->cmdline_len = parent->cmdline_len;
-		}
+	uint32_t cl = parent->cmdline_len;
+	if (cl) {
+		child->cmdline = kmalloc(cl);
+		if (child->cmdline) child->cmdline_len = proc_get_cmdline(parent, child->cmdline, cl);
 	}
 	child->oom_score_adj = parent->oom_score_adj;
 	child->coredump_filter_x = parent->coredump_filter_x;
@@ -405,6 +422,7 @@ static void new_task_ctx(process_t *child, process_t *parent, uint64_t newsp)
 	/* the FPU as the parent has it now: in the registers if it is running here */
 	if (parent == task_current()) arch_fpu_save(parent);
 	memcpy(child->fpu, parent->fpu, sizeof child->fpu);
+	child->step_tf = parent->step_tf;   /* it came with the frame */
 	CTX_SYSCALL_RET(cctx, 0);
 	/* clone/vfork with an explicit child stack (e.g. glibc posix_spawn passes
 	 * CLONE_VM|CLONE_VFORK + a stack): the child must run on it, not inherit
@@ -447,6 +465,7 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 	if (clone_flags & CLONE_NEWNS) {
 		child->mnt_ns = mnt_ns_clone(parent->mnt_ns, child->user_ns);
 		if (!child->mnt_ns) return -1;
+		fs_enter_mnt_ns(child->fs, child->mnt_ns);
 	} else {
 		child->mnt_ns = mnt_ns_get(parent->mnt_ns);
 	}
@@ -467,8 +486,13 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
  * -EAGAIN/-ENOMEM with nothing published. */
 #define CLONE_PARENT 0x00008000   /* the child is the caller's sibling */
 
+/* why a new child does not run yet: its tid goes into its memory; it may have pages a
+ * file had when they were copied, and has no more */
+#define HOLD_CTID   1
+#define HOLD_FORGET 2
+
 static pid_t fork_publish(process_t *child, process_t *parent, struct asess *enter,
-                          pid_namespace_t *target_pidns, int hold)
+                          pid_namespace_t *target_pidns, int *hold)
 {
 	pid_t ret;
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -509,13 +533,17 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	child->vfork_pending = 0;
 	child->pgrp = enter ? pid : parent->pgrp;
 	if (enter) child->sid = pid;
+	if (child->ppid != parent->tgid) child->ppid = parent->ppid;   /* CLONE_PARENT: it may have changed since */
 	seccomp_fork(child, parent);
-	child->next = proctab[0]->next;
-	proctab[0]->next = child;
+	task_enlist(child);
+	if (parent->fork_pidfd) pidfd_bind(parent->fork_pidfd, child);
 	ptrace_follow_fork(parent, child);
-	if (!hold) runqueue_add(child);   /* hold: the caller still writes the child's memory */
+	if (child->vm != parent->vm) {   /* a vfork child's is on the list already */
+		vm_space_add(child->vm);
+		if (vm_file_walks() != child->vm->file_walks) *hold |= HOLD_FORGET;
+	}
+	if (!*hold) runqueue_add(child);   /* hold: the caller still has to do with the child's memory */
 	proctab_set(pid, child);
-	if (child->vm != parent->vm) vm_space_add(child->vm);   /* a vfork child's is on the list already */
 	pidns_attach(child, target_pidns, pid);
 	/* setns can aim a child at a pid ns the parent cannot see */
 	ret = task_pid_nr_ns(child, current_pid_ns());
@@ -538,10 +566,8 @@ void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7], task_io_
 	uint64_t c[7] = { 0 };
 	task_io_t tio = { 0 };
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *hs = proctab[0];
 	if (thread_only) rusage_add(c, &tio, p);
-	else for (process_t *t = hs->next; t && t != hs; t = t->next) {
-		if (t->tgid != p->tgid) continue;
+	else for_each_group_task(t, p->tgid) {
 		rusage_add(c, &tio, t);
 		if (t->pid != t->tgid) continue;
 		c[0] += t->dead_min_flt; c[1] += t->dead_maj_flt; c[2] += t->dead_nvcsw; c[3] += t->dead_nivcsw;
@@ -560,8 +586,8 @@ int proc_group_set_semundo(process_t *p, struct sem_undo_list *l)
 {
 	int n = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (process_t *t = proctab[0]->next; t && t != proctab[0]; t = t->next)
-		if (t->tgid == p->tgid && !t->semundo && t->state != PROC_DEAD && t->state != PROC_ZOMBIE) {
+	for_each_group_task(t, p->tgid)
+		if (!t->semundo && t->state != PROC_DEAD && t->state != PROC_ZOMBIE) {
 			t->semundo = l;
 			n++;
 		}
@@ -592,10 +618,13 @@ static void fork_undo(process_t *child)
 
 /* CLONE_CHILD_SETTID on a fork: the tid goes into the child's own copy of
  * memory (breaking COW there, not in ours), then the held child may run */
-static void fork_start_settid(process_t *child, uint32_t *ctid)
+static void fork_start_held(process_t *child, uint32_t *ctid, int hold)
 {
-	uint32_t v = (uint32_t)task_vpid(child);
-	vm_access_remote(child->vm, (uint64_t)(uintptr_t)ctid, &v, sizeof(v), VM_REMOTE_WRITE | VM_REMOTE_PLAIN);
+	if (hold & HOLD_FORGET) vm_file_pages_forget(child->vm);
+	if (hold & HOLD_CTID) {
+		uint32_t v = (uint32_t)task_vpid(child);
+		vm_access_remote(child->vm, (uint64_t)(uintptr_t)ctid, &v, sizeof(v), VM_REMOTE_WRITE | VM_REMOTE_PLAIN);
+	}
 	uint64_t f = spin_lock_irq(&sched_lock);
 	runqueue_add(child);
 	spin_unlock_irq(&sched_lock, f);
@@ -665,6 +694,20 @@ static long fork_flags_refused(process_t *parent, uint64_t clone_flags, struct a
 	return 0;
 }
 
+/* A copy of the parent's address space for the child. map_lock held. */
+static int fork_copy_space(process_t *child, process_t *parent, void *cg)
+{
+	uint32_t walks = vm_file_walks_done();
+	child->vm = vm_copy(parent->vm);
+	if (!child->vm) return -ENOMEM;
+	child->vm->file_walks = walks;
+	fork_vm_carry(child->vm, parent->vm);
+	long pt = child->vm->fork_tables ? child->vm->fork_tables * (long)PAGE_SIZE : parent->vm->pt_charged;
+	if (cgroup_charge_fork(child->vm, cg, pt + child->vm->fork_copied * (long)PAGE_SIZE, pt) != 0) return -ENOMEM;
+	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
+	return fork_copy_vmas(child, parent) ? -ENOMEM : 0;
+}
+
 /* The child's memory: with CLONE_VM the parent's own (vfork, posix_spawn: the
  * parent sleeps, so its stack has one user at a time), else a copy of it, charged
  * to cg. Outside sched_lock: vm_copy flushes TLBs. 0 or -ENOMEM; what is there by
@@ -675,13 +718,12 @@ static int fork_memory(process_t *child, process_t *parent, uint64_t clone_flags
 		child->vm = vm_get(parent->vm);
 		return child->vm ? 0 : -ENOMEM;
 	}
-	child->vm = vm_copy(parent->vm);
-	if (!child->vm) return -ENOMEM;
-	fork_vm_carry(child->vm, parent->vm);
-	long pt = parent->vm->pt_charged;
-	if (cgroup_charge_fork(child->vm, cg, pt + child->vm->fork_copied * (long)PAGE_SIZE, pt) != 0) return -ENOMEM;
-	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
-	return fork_copy_vmas(child, parent) ? -ENOMEM : 0;
+	/* the pages and the regions are copied one after the other: under map_lock no
+	 * sibling moves or replaces a mapping between the two */
+	mutex_lock(&parent->vm->map_lock);
+	int r = fork_copy_space(child, parent, cg);
+	mutex_unlock(&parent->vm->map_lock);
+	return r;
 }
 
 static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, uint32_t *ctid)
@@ -772,10 +814,11 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 		err = -12;
 	}
 
-	pid_t ret = fork_publish(child, parent, enter, target_pidns, ctid != NULL);
+	int hold = ctid ? HOLD_CTID : 0;
+	pid_t ret = fork_publish(child, parent, enter, target_pidns, &hold);
 	if (ret < 0) { err = ret; goto fail_early; }
 	if (owns_pidns) pid_ns_put(target_pidns);   /* child holds its own ref now */
-	if (ctid) fork_start_settid(child, ctid);
+	if (hold) fork_start_held(child, ctid, hold);
 	return ret;
 
 fail_early:
@@ -805,15 +848,9 @@ pid_t proc_fork_asess(struct asess *s)
 static void reap_dead_threads(void)
 {
 	while (dead_threads) {
-		process_t *z = NULL;
 		uint64_t f = spin_lock_irq(&sched_lock);
-		for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-			if (c->state == PROC_ZOMBIE && !c->reaped && c->pid != c->tgid && !c->tracer) {
-				z = c;
-				break;
-			}
-		if (z) { z->reaped = 1; dead_threads--; }
-		else dead_threads = 0;
+		process_t *z = dead_threads;
+		if (z) { z->reaped = 1; task_link_del(z, l_traced); }
 		spin_unlock_irq(&sched_lock, f);
 		if (!z) return;
 		proc_reap(z);
@@ -830,8 +867,8 @@ void proc_reap_auto(process_t *p)
 	while (sh && sh->autoreap_zombies > 0) {
 		process_t *z = NULL;
 		uint64_t f = spin_lock_irq(&sched_lock);
-		for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-			if (c->autoreap && c->ppid == (pid_t)p->tgid && c->state == PROC_ZOMBIE && !c->reaped) {
+		for_each_kid(c, p->tgid)
+			if (c->autoreap && c->state == PROC_ZOMBIE && !c->reaped) {
 				z = c;
 				break;
 			}
@@ -938,7 +975,7 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	cgroup_fork_attach(child, born_cg);
 	child->pid  = pid;
 	child->tgid = as_process ? pid : parent->tgid;
-	if (as_process) child->ppid = parent->tgid;
+	child->ppid = as_process ? parent->tgid : parent->ppid;   /* a thread has the group's parent; asked under the lock that changes it */
 	if (parent->group_exiting) {   /* created behind task_group_exit's walk */
 		child->group_exiting = 1;
 		child->exit_code     = parent->exit_code;
@@ -946,8 +983,8 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 		child->sig_pending  |= SIG_BIT(SIGKILL);
 	}
 	seccomp_fork(child, parent);
-	child->next      = proctab[0]->next;
-	proctab[0]->next = child;
+	task_enlist(child);
+	if (parent->fork_pidfd) pidfd_bind(parent->fork_pidfd, child);
 	proctab_set(pid, child);
 	pidns_attach(child, parent->pid_ns ? parent->pid_ns : &init_pid_ns, pid);
 	pid_t vtid = task_vpid(child);
@@ -1018,7 +1055,6 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	child->start_tick = kernel_ticks;
 	child->start_boot_ns = clock_boottime_ns();
 
-	child->ppid         = parent->ppid;   /* a thread has the group's parent */
 	child->pgrp         = parent->pgrp;
 	child->sid          = parent->sid;
 	child->state        = PROC_READY;
@@ -1103,12 +1139,11 @@ pid_t proc_clone_vm_ns(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *p
 int proc_move_cgroup(process_t *t, void *cg)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *head = proctab[0];
 	void *from = NULL;
 	vm_space_t *vm = NULL;
 	long n = 0, stopped = 0;
-	for (process_t *c = head->next; c && c != head; c = c->next) {
-		if (c->tgid != t->tgid || !c->cgroup) continue;
+	for_each_group_task(c, t->tgid) {
+		if (!c->cgroup) continue;
 		from = c->cgroup;
 		if (c->vm && !c->vfork_waiter) vm = c->vm;   /* a vfork child's is its parent's and stays */
 		n++;
@@ -1116,8 +1151,8 @@ int proc_move_cgroup(process_t *t, void *cg)
 	}
 	int r = !n ? -3 : from == cg ? 0 : cgroup_migrate(from, cg, n, stopped, vm);
 	if (r == 0)
-		for (process_t *c = head->next; c && c != head; c = c->next)
-			if (c->tgid == t->tgid && c->cgroup) c->cgroup = cg;
+		for_each_group_task(c, t->tgid)
+			if (c->cgroup) c->cgroup = cg;
 	int look = r == 0 && n && cgroup_freezing(from) != cgroup_freezing(cg);
 	spin_unlock_irq(&sched_lock, f);
 	if (look) task_kick_cgroup(cg);   /* into a frozen cgroup, or out of one */
@@ -1191,6 +1226,9 @@ void proc_put(process_t *p)
  */
 vm_space_t *proc_get_vm(pid_t pid)
 {
+	/* A walk over every number asks here, and the table is as long as the highest
+	 * pid ever: a number nobody has costs a look, not the lock. */
+	if (pid < 0 || pid >= proc_cnt || !__atomic_load_n(&proctab[pid], __ATOMIC_ACQUIRE)) return NULL;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *p = (pid < 0 || pid >= proc_cnt) ? NULL : proctab[pid];
 	vm_space_t *vm = (p && p->vm) ? vm_get(p->vm) : NULL;
@@ -1276,14 +1314,13 @@ int proc_may_access(pid_t pid)
 	return ok;
 }
 
-/* The address space of pid for a caller that may trace it, pinned (release
- * with vm_destroy), or NULL with *err set. The check and the pin are made under
- * the target's cred_guard, as Linux mm_access under exec_update_lock: an exec
+/* The address space of t, which the caller holds, for a caller that may trace
+ * it, pinned (release with vm_destroy), or NULL with *err set: -EPERM, -ESRCH
+ * when it has none left, -EINTR. The check and the pin are made under the
+ * target's cred_guard, as Linux mm_access under exec_update_lock: an exec
  * cannot install new ids and a new image between them. */
-vm_space_t *proc_access_vm(pid_t pid, int *err)
+vm_space_t *task_access_vm(process_t *t, int *err)
 {
-	process_t *t = proc_get(pid);
-	if (!t) { *err = -EPERM; return NULL; }
 	vm_space_t *vm = NULL;
 	if (mutex_lock_killable(&t->cred_guard)) {
 		*err = -EINTR;
@@ -1292,6 +1329,15 @@ vm_space_t *proc_access_vm(pid_t pid, int *err)
 		else if (!(vm = proc_get_vm((pid_t)t->pid))) *err = -ESRCH;
 		mutex_unlock(&t->cred_guard);
 	}
+	return vm;
+}
+
+/* the same by pid; -EPERM for no such task */
+vm_space_t *proc_access_vm(pid_t pid, int *err)
+{
+	process_t *t = proc_get(pid);
+	if (!t) { *err = -EPERM; return NULL; }
+	vm_space_t *vm = task_access_vm(t, err);
 	proc_put(t);
 	return vm;
 }
@@ -1376,10 +1422,8 @@ void *proc_swap_ns(process_t *p, int kind, void *ns)
 /* Count live threads sharing a thread group (for /proc/<pid>/status Threads). */
 process_t *proc_other_threads_locked(process_t *p, int (*fn)(process_t *t, void *arg), void *arg)
 {
-	process_t *sentinel = proctab[0];
-	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t == p || t->tgid != p->tgid || t->state == PROC_DEAD || t->state == PROC_ZOMBIE)
-			continue;
+	for_each_group_task(t, p->tgid) {
+		if (t == p || t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
 		if (fn(t, arg)) return t;
 	}
 	return NULL;
@@ -1389,10 +1433,8 @@ int proc_thread_count(pid_t tgid)
 {
 	int n = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
-		process_t *p = proctab[i];
-		if (p->tgid == tgid && p->state != PROC_DEAD && p->state != PROC_ZOMBIE) n++;
-	}
+	for_each_group_task(p, tgid)
+		if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE) n++;
 	spin_unlock_irq(&sched_lock, f);
 	return n ? n : 1;
 }
@@ -1562,8 +1604,8 @@ static int exit_group_last(process_t *p)
 	int last = 1;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	p->acct_passed = 1;
-	for (process_t *t = proctab[0]->next; t && t != proctab[0]; t = t->next)
-		if (t != p && t->tgid == p->tgid && !t->acct_passed && t->state != PROC_DEAD) {
+	for_each_group_task(t, p->tgid)
+		if (t != p && !t->acct_passed && t->state != PROC_DEAD) {
 			last = 0;
 			break;
 		}
@@ -1767,18 +1809,17 @@ static void exit_kill_pidns(process_t *p, pid_namespace_t *exit_pidns)
  * asked for that (PTRACE_O_EXITKILL). */
 static void exit_free_tracees(process_t *p)
 {
-	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-		if (c->tracer == (pid_t)p->pid) {       /* its tracer is gone: run free */
-			c->tracer = 0;
-			if (c->ptrace_options & PTRACE_O_EXITKILL) c->sig_pending |= SIG_BIT(SIGKILL);
-			c->ptrace_opts = c->ptrace_options = 0;
-			c->ptrace_stop = 0;
-			c->ptrace_in_syscall = 0;
-			if (c->state == PROC_SLEEPING) {
-				c->state = PROC_READY;
-				if (!c->on_cpu) runqueue_add(c);
-			}
+	for_each_tracee(c, p->pid) {       /* its tracer is gone: run free */
+		task_set_tracer_locked(c, 0);
+		if (c->ptrace_options & PTRACE_O_EXITKILL) c->sig_pending |= SIG_BIT(SIGKILL);
+		c->ptrace_opts = c->ptrace_options = 0;
+		c->ptrace_stop = 0;
+		c->ptrace_in_syscall = 0;
+		if (c->state == PROC_SLEEPING) {
+			c->state = PROC_READY;
+			if (!c->on_cpu) runqueue_add(c);
 		}
+	}
 }
 
 /* The machine's init gone leaves nothing to run user space: panic, as Linux
@@ -1792,6 +1833,16 @@ static void init_exit_check(const process_t *p)
 	uint32_t code = (uint32_t)(p->killed_by_sig ? p->exit_code : (uint32_t)p->exit_code << 8);
 	for (int i = 0; i < 8; i++) msg[35 + i] = hx[(code >> (28 - 4 * i)) & 15];
 	msg[43] = 0;
+	char line[128];
+	kout_t o;
+	kout_init(&o, line, sizeof line);
+	kout_s(&o, "init    ");
+	kout_s(&o, p->name);
+	kout_s(&o, p->killed_by_sig ? " was ended by signal " : " exited with status ");
+	kout_u(&o, p->exit_code & (p->killed_by_sig ? 0x7F : 0xFF));
+	if (!p->killed_by_sig && (p->exit_code & 0xFF) == 127) kout_s(&o, ": usually a program or library that is missing");
+	kpanic_note(line);
+	kpanic_wants_last_words();
 	kpanic(msg);
 }
 
@@ -1819,13 +1870,11 @@ static process_t *heir_of(process_t *p, pid_namespace_t *ns)
  * their heir, who hears of one that has ended as if it ended now. */
 static void leave_children(process_t *p, pid_namespace_t *ns)
 {
-	process_t *heir = heir_of(p, ns), *list = proctab[0];
-	int walk = 0, told = 0;
-	for (process_t *c = list->next; c && c != list; c = c->next) {
-		if (++walk > proc_cnt + 8)
-			kpanic("task_exit: process list cycle (corrupt ->next)");
-		if (c->ppid != (pid_t)p->tgid || c->tgid == p->tgid) continue;
-		c->ppid = heir ? (pid_t)heir->pid : 0;
+	process_t *heir = heir_of(p, ns);
+	int told = 0;
+	for_each_kid(c, p->tgid) {
+		if (c->tgid == p->tgid) continue;
+		task_set_ppid(c, heir ? (pid_t)heir->pid : 0);
 		c->exit_signal = 0;   /* the heir hears SIGCHLD (Linux reparent_leader) */
 		if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
 			sig_add_locked(c, SIG_BIT(c->pdeathsig));
@@ -1925,10 +1974,10 @@ void task_exit(void)
 	p->state = PROC_DEAD;
 	itimer_real_set(p, 0, 0);
 
-	process_t *sentinel2 = proctab[0], *leader = task_peek_locked((int)p->tgid);
+	process_t *leader = task_peek_locked((int)p->tgid);
 	int group_left = 0;   /* children stay with the group until its last thread goes */
-	for (process_t *c = sentinel2->next; c && c != sentinel2; c = c->next)
-		if (c != p && c->tgid == p->tgid && !task_ended(c)) {
+	for_each_group_task(c, p->tgid)
+		if (c != p && !task_ended(c)) {
 			group_left = 1;
 			break;
 		}
@@ -1951,25 +2000,27 @@ void task_exit(void)
 	arch_yield();
 }
 
-/* The child of ppid that namespace ns numbers nr. Searches the process list: a
- * zombie has already left the namespace's map. */
+/* Is c the child of ppid, or the tracee of me, that namespace ns numbers nr? Asked of
+ * the tasks: a zombie has already left the namespace's map. */
+static int child_is(process_t *c, pid_t ppid, pid_t me, pid_namespace_t *ns, int nr)
+{
+	return ((c->ppid == ppid && (c->pid == c->tgid || c->tracer)) || c->tracer == me) &&
+	       task_pid_nr_ns(c, ns) == nr && !(c->state == PROC_ZOMBIE && c->reaped);
+}
+
 /* The caller's child numbered nr, pinned (release with proc_put): another
  * thread of the caller may reap and free it meanwhile. A zombie another wait
  * has already claimed is no longer a child. */
 process_t *proc_find_child(pid_t ppid, pid_namespace_t *ns, int nr)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *sentinel = proctab[0];
-	process_t *found = NULL;
-	for (process_t *c = sentinel->next; c && c != sentinel; c = c->next) {
-		if (((c->ppid == ppid && (c->pid == c->tgid || c->tracer)) ||
-		     c->tracer == (pid_t)task_current()->pid) &&
-		    task_pid_nr_ns(c, ns) == nr && !(c->state == PROC_ZOMBIE && c->reaped)) {
-			found = c;
-			found->refcount++;
-			break;
-		}
-	}
+	pid_t me = (pid_t)task_current()->pid;
+	/* in the first namespace the number is the task's own: no search */
+	process_t *found = nr > 0 && nr < proc_cnt ? proctab[nr] : NULL;
+	if (found && !child_is(found, ppid, me, ns, nr)) found = NULL;
+	if (!found) for_each_kid(c, ppid)  if (child_is(c, ppid, me, ns, nr)) { found = c; break; }
+	if (!found) for_each_tracee(c, me) if (child_is(c, ppid, me, ns, nr)) { found = c; break; }
+	if (found) found->refcount++;
 	spin_unlock_irq(&sched_lock, f);
 	return found;
 }
@@ -1985,9 +2036,8 @@ void proc_find_zombie(pid_t ppid, process_t **out_child, int *out_any_alive)
 	*out_child = NULL;
 	*out_any_alive = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *sentinel = proctab[0];
-	for (process_t *c = sentinel->next; c && c != sentinel; c = c->next) {
-		if (c->ppid == ppid && WAITABLE(c)) {
+	for_each_kid(c, ppid) {
+		if (WAITABLE(c)) {
 			if (c->state == PROC_ZOMBIE && !c->reaped) {
 				c->reaped = 1;
 				*out_child = c;
@@ -2019,6 +2069,23 @@ static void wait_snap(process_t *c, int event, wait_snap_t *s)
 	s->trapped = event == 2 || event == 5;
 }
 
+/* waiter has the end of child: it reaps it (0). A tracer that is not the parent does
+ * not: the child is its parent's to wait for from here on (1), in one step with the
+ * tracer's own claim, so that the parent never finds it taken. It may be reaped and
+ * freed at once then; the pin taken here keeps it for the waiter, who drops it.
+ * sched_lock held. */
+static int wait_claim(process_t *child, process_t *waiter)
+{
+	if (child->pid != child->tgid || child->ppid == (pid_t)waiter->tgid) {
+		child->reaped = 1;
+		return 0;
+	}
+	child->refcount++;
+	task_set_tracer_locked(child, 0);
+	wake_group_waiters(child->ppid);
+	return 1;
+}
+
 /* Like proc_find_zombie but, if no zombie is found and will_sleep is set,
  * atomically marks parent PROC_SLEEPING under sched_lock so that a
  * concurrent task_exit cannot sneak its wakeup between our check and sleep.
@@ -2035,9 +2102,10 @@ void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int wi
 	*out_event = 0;
 	int keep = (flags & WNOWAIT) != 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *sentinel = proctab[0];
-	int dead_pending = 0;
-	for (process_t *c = sentinel->next; c && c != sentinel; c = c->next) {
+	int dead_pending = 0, traced = 0;   /* the children first, then the tracees */
+	for (process_t *c = by_parent[TASK_CHAIN(ppid)]; ; c = traced ? c->l_traced.next : c->l_kids.next) {
+		if (!c && !traced) { traced = 1; c = by_tracer[TASK_CHAIN(parent->pid)]; }
+		if (!c) break;
 		if (WAIT_MINE(c, ppid, parent) && (pgrp < 0 || c->pgrp == pgrp)) {
 			int ev = 0;
 			int held = (c->tracer && c->tracer != (pid_t)parent->pid) || c->outlived;
@@ -2045,7 +2113,6 @@ void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int wi
 				if (!keep) c->ptrace_stop_reported = 1;
 				ev = 5;
 			} else if (c->state == PROC_ZOMBIE && !c->reaped && !held && (flags & WEXITED)) {
-				if (!keep) c->reaped = 1;
 				ev = 1;
 			} else if ((flags & WUNTRACED) && c->job_stopped && !c->job_stop_reported) {
 				if (!keep) c->job_stop_reported = 1;
@@ -2056,6 +2123,7 @@ void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int wi
 			}
 			if (ev) {
 				wait_snap(c, ev, snap);
+				if (ev == 1 && !keep && wait_claim(c, parent)) ev = WAIT_HANDED;
 				*out_child = c;
 				*out_event = ev;
 				break;
@@ -2110,11 +2178,11 @@ int proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int
 	int jcont  = !zombie && !ptrace && !jstop && (flags & WCONTINUED) && child->job_continued;
 	int ev = zombie ? 1 : (ptrace ? 2 : (jstop ? 3 : (jcont ? 4 : 0)));
 	if (zombie && !(flags & WEXITED)) ev = -1;
-	if (ev == 1 && !keep) child->reaped = 1;   /* this wait reaps it, no other */
 	if (ptrace && !keep) child->ptrace_stop_reported = 1;
 	if (jstop && !keep)  child->job_stop_reported = 1;
 	if (jcont && !keep)  child->job_continued = 0;
 	if (ev > 0) wait_snap(child, ev, snap);
+	if (ev == 1 && !keep && wait_claim(child, parent)) ev = WAIT_HANDED;   /* else this wait reaps it, no other */
 	/* A child in PROC_DEAD has exited and already passed its wakeup in
 	 * task_exit; it only becomes PROC_ZOMBIE later in schedule(). Sleeping now
 	 * would miss that wakeup forever — yield and retry until it is ZOMBIE. */
@@ -2138,11 +2206,7 @@ void proc_reap(process_t *child)
 		proctab_set(cpid, NULL);
 	sched_timers_drop(child);
 
-	process_t **p = &proctab[0]->next;
-	while (*p && *p != child)
-		p = &(*p)->next;
-	if (*p == child)
-		*p = child->next;
+	task_delist(child);
 	/* times(2): a reaped child's CPU time (and its own reaped children's) rolls
 	 * up into the parent's cutime/cstime. */
 	pid_t up = child->pid == child->tgid ? child->ppid : child->tgid;   /* a thread's time is its group's */

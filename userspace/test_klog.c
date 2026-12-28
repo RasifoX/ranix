@@ -35,7 +35,7 @@ static int count(const char *needle)
 
 int main(void)
 {
-	if (count("initrd: dump:") != 1) { puts("FAIL debug line not in the ring"); return 1; }
+	if (count("initrd: at 0x") != 1) { puts("FAIL debug line not in the ring"); return 1; }
 	int base = count("syscall: unimplemented 40");
 	for (int i = 0; i < 50; i++) syscall(NOSYS + i);
 	int got = count("syscall: unimplemented 40") - base;

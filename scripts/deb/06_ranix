@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# grub-mkconfig helper of the ranix-kernel package. It comes after 00_header,
+# which has chosen the entry to start, and adds to that choice:
+# - ranix-keep's, for the kernel that is installed now, unless this start was
+#   already given to one entry;
+# - after a Ranix that did not end well, not Ranix, once, and the megabyte that
+#   holds its log set aside ($ranix_log is in Linux's options through
+#   /etc/default/grub.d/99-ranix-kernel.cfg, and is empty at any other start);
+# - $ranix_go=1 when ranix-try or ranix-keep asked for this start. Without it
+#   the entry (42_ranix) waits for a key, and else comes back here with
+#   $ranix_unasked for the first entry, which GRUB also takes for a number
+#   past the end of its menu.
+set -e
+version=$(cat /usr/lib/ranix-kernel/version 2>/dev/null) || exit 0
+[ -f "/boot/ranix-$version" ] || exit 0
+cat <<EOF
+set ranix_go=
+if [ -n "\${ranix_unasked}" ]; then
+	set default=0
+elif [ "\${boot_once}" = true -a "\${default}" = "ranix-$version" ]; then
+	set ranix_go=1
+elif [ -z "\${ranix_pending}" -a -z "\${boot_once}" -a "\${ranix_default}" = "ranix-$version" ]; then
+	set default="ranix-$version"
+	set ranix_go=1
+fi
+if [ -n "\${ranix_pending}" ]; then
+	set ranix_log='memmap=1M\$0x20000000'
+fi
+export ranix_go ranix_log
+EOF

@@ -4,6 +4,7 @@
  */
 #include <kernel/ksyms.h>
 #include <kernel/cmdline.h>
+#include <kernel/module.h>
 
 /* Table emitted by scripts/gen_ksyms.sh, sorted ascending by address. The weak
  * empty defaults that let the stage1 link resolve live in ksyms_default.c: a
@@ -41,6 +42,8 @@ const char *ranix_uts_release(void)
 
 const char *ksym_lookup(uint64_t addr, uint64_t *off)
 {
+	const char *mod = module_of_addr(addr, off);
+	if (mod) return mod;
 	if (!ksym_count || addr < ksym_addrs[0])
 		return 0;
 

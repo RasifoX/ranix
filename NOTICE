@@ -119,6 +119,116 @@ as long as its notice is kept.
               of a GPL-covered work. An image that ships the files must ship that
               licence text with them.
 
+8. Unicode data in the user side of Windows programs
+   Path:      userspace/win/kernel32/collate.h, userspace/win/kernel32/locales.h;
+              at build time also gen/case.h, gen/unicode.h (character properties of
+              Python's unicodedata module)
+   Origin:    collate.h: Default Unicode Collation Element Table 14.0.0,
+              https://www.unicode.org/Public/UCA/14.0.0/allkeys.txt
+              (sha256 c38aa26b5afe8564caf683120db2d165f8f67fec231614f3517b02996aa94804);
+              locales.h: Unicode CLDR 41 as packaged by Babel 2.10.3
+              (Debian python-babel-localedata 2.10.3-1). Converted by
+              userspace/win/tools/gencollate.py and genlocale.py.
+   Copyright: Copyright (c) 1991-2026 Unicode, Inc.
+   Licence:   Unicode License v3 (SPDX: Unicode-3.0):
+
+      UNICODE LICENSE V3
+
+      COPYRIGHT AND PERMISSION NOTICE
+
+      Copyright (c) 1991-2026 Unicode, Inc.
+
+      NOTICE TO USER: Carefully read the following legal agreement. BY
+      DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+      SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+      TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+      DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+      Permission is hereby granted, free of charge, to any person obtaining a
+      copy of data files and any associated documentation (the "Data Files") or
+      software and any associated documentation (the "Software") to deal in the
+      Data Files or Software without restriction, including without limitation
+      the rights to use, copy, modify, merge, publish, distribute, and/or sell
+      copies of the Data Files or Software, and to permit persons to whom the
+      Data Files or Software are furnished to do so, provided that either (a)
+      this copyright and permission notice appear with all copies of the Data
+      Files or Software, or (b) this copyright and permission notice appear in
+      associated Documentation.
+
+      THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+      KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+      MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+      THIRD PARTY RIGHTS.
+
+      IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+      BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+      OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+      WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+      ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+      FILES OR SOFTWARE.
+
+      Except as contained in this notice, the name of a copyright holder shall
+      not be used in advertising or otherwise to promote the sale, use or other
+      dealings in these Data Files or Software without prior written
+      authorization of the copyright holder.
+
+9. Mathematical functions of musl in the C runtimes of Windows programs
+   Path:      userspace/win/libm/*.c, userspace/win/libm/*.h (not include/, which is ours)
+   Origin:    musl 1.2.3, src/math and src/internal/libm.h, imported unchanged
+              (Debian source package musl_1.2.3.orig.tar.gz, sha256
+              7d5b0b6062521e4627e099e4c9dc8248d32a30285e959b7eecaa780cf8cfd4a4).
+   Copyright: Copyright (c) 2005-2020 Rich Felker, et al.;
+              Copyright (c) 1993, 2004 Sun Microsystems, Inc.;
+              Copyright (c) 2003-2011 David Schultz; (c) 2003-2009 Steven G. Kargl;
+              (c) 2003-2009 Bruce D. Evans; (c) 2008 Stephen L. Moshier;
+              (c) 2017-2018 Arm Limited
+   Licence:   MIT for musl and the parts of Arm; the permission notices of Sun,
+              Moshier (ISC-style) and Schultz (BSD-2-Clause) are in the file headers.
+
+      Permission is hereby granted, free of charge, to any person obtaining
+      a copy of this software and associated documentation files (the
+      "Software"), to deal in the Software without restriction, including
+      without limitation the rights to use, copy, modify, merge, publish,
+      distribute, sublicense, and/or sell copies of the Software, and to
+      permit persons to whom the Software is furnished to do so, subject to
+      the following conditions:
+
+      The above copyright notice and this permission notice shall be
+      included in all copies or substantial portions of the Software.
+
+      THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+      EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+      MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+      IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+      CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+      TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+      SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+10. Khronos OpenGL registry data in opengl32.dll
+   Path:      userspace/win/opengl32/glapi.txt
+   Origin:    https://github.com/KhronosGroup/OpenGL-Registry, xml/gl.xml, fetched
+              2026-12-22 (sha256 b9ca2cfa5c676e901c20d34af3407f1687cde0f1336a5ff7a8974d04c7494ad3),
+              reduced to function names, argument classes and the versions and
+              extensions that provide them by userspace/win/tools/genglapi.py.
+   Copyright: Copyright 2013-2026 The Khronos Group Inc.
+   Licence:   Apache-2.0. Text in userspace/win/opengl32/LICENSE-APACHE-2.0.txt.
+
+11. OpenBSD iwx(4) in the Intel AX211 Wi-Fi driver
+   Path:      drivers/net/iwx/ (iwx_compat.h there is Ranix's own)
+   Origin:    OpenBSD sys/dev/pci/if_iwx.c 1.230, if_iwxreg.h 1.75 (unchanged) and
+              if_iwxvar.h 1.50, from the git mirror at commit 65596250e064
+              (2026-09-19). What was changed: drivers/net/iwx/NOTICE. No code was
+              taken from Linux's iwlwifi.
+   Copyright: Copyright (c) 2014, 2016 genua gmbh; (c) 2014 Fixup Software Ltd.;
+              (c) 2017, 2019, 2020 Stefan Sperling; (c) 2007-2010 Damien Bergamini;
+              (c) 2017 Intel Deutschland GmbH; (c) 2018-2019 Intel Corporation
+   Licence:   ISC, and for Intel's parts BSD-3-Clause (offered as BSD or GPLv2, taken
+              as BSD). Full texts in the file headers. SPDX: ISC AND BSD-3-Clause.
+   Firmware:  not in this tree. The AX211 needs iwlwifi-so-a0-gf-a0-77.ucode and
+              iwlwifi-so-a0-gf-a0.pnvm from linux-firmware, under Intel's licence for
+              binaries (LICENCE.iwlwifi_firmware). An image that ships the files must
+              ship that licence text with them.
+
 -------------------------------------------------------------------------------
 Interfaces and reference material (no code copied)
 -------------------------------------------------------------------------------
@@ -131,6 +241,18 @@ Some drivers were written with the help of public datasheets and of other
 operating systems' drivers, named in the file headers (for example
 drivers/net/rtl8168.c: FreeBSD and OpenBSD re(4), SerenityOS, Realtek
 datasheets).
+
+kernel/fs/ext4_csum.c (ext4 metadata checksums, bitmaps of uninitialised groups)
+was written on 2026-12-23 from the description of the disk format, "ext4 Data
+Structures and Algorithms" (https://docs.kernel.org/filesystems/ext4/). That
+document is part of the Linux kernel's documentation and is under GPL-2.0. It was
+used for facts about the format (the places, sizes and meaning of fields, and what
+each checksum covers); no text or code of it was taken. The file replaces an
+earlier one whose header said that it followed Linux's code (GPL-2.0). The new
+file was compared with the earlier one by the results of the two alone, and with
+disk images made by mke2fs. FreeBSD's sys/fs/ext2fs/ext2_csum.c was not used; its
+licence header, its history and a few lines of it were seen while its origin was
+looked into.
 
 -------------------------------------------------------------------------------
 Removed or replaced before the first EUPL release

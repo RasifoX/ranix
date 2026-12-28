@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/sigframe.h>
 #include <asm/signal.h>
@@ -235,9 +236,8 @@ int sig_take_locked(process_t *t, int sig, sigqueue_t *si)
 void task_signal_timer_drop(pid_t tgid, int id, uint32_t gen)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *s = proctab[0];
-	for (process_t *t = s->next; t && t != s; t = t->next) {
-		if (t->tgid != tgid || !t->sigq_head) continue;
+	for_each_group_task(t, tgid) {
+		if (!t->sigq_head) continue;
 		sigqueue_t **pp = &t->sigq_head, *last = NULL;
 		for (sigqueue_t *q; (q = *pp); ) {
 			if (!q->timer || (id >= 0 && ((int)q->si_pid != id || (uint32_t)q->si_uid != gen))) {
@@ -366,6 +366,7 @@ int kloop_should_stop(void)
 	cond_resched();
 	return fatal_signal_pending(p);
 }
+EXPORT(kloop_should_stop);
 
 /* Any thread of its pid namespace's nr 1 (the global init, or a container's).
  * t is the caller, or sched_lock is held. */
@@ -396,9 +397,8 @@ static process_t *group_pick_locked(process_t *p, uint64_t bit)
 {
 	if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE && (~p->sig_mask | p->sig_waits) & bit)
 		return p;
-	process_t *sentinel = proctab[0];
-	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next)
-		if (t->tgid == p->tgid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE
+	for_each_group_task(t, p->tgid)
+		if (t->state != PROC_DEAD && t->state != PROC_ZOMBIE
 		    && (~t->sig_mask | t->sig_waits) & bit) return t;
 	return p;
 }
@@ -498,13 +498,12 @@ void task_signal_group(process_t *leader, int sig)
  * thread does. Caller holds sched_lock. */
 static int stands_for_group_locked(process_t *t)
 {
-	process_t *sentinel = proctab[0];
-	for (process_t *o = sentinel->next; o && o != sentinel; o = o->next) {
-		if (o->tgid != t->tgid || o->state == PROC_DEAD) continue;
+	for_each_group_task(o, t->tgid) {
+		if (o->state == PROC_DEAD) continue;
 		if ((pid_t)o->pid == t->tgid && o->state != PROC_ZOMBIE) return 0;
 	}
-	for (process_t *o = sentinel->next; o && o != sentinel; o = o->next)
-		if (o->tgid == t->tgid && o->state != PROC_DEAD && o->state != PROC_ZOMBIE)
+	for_each_group_task(o, t->tgid)
+		if (o->state != PROC_DEAD && o->state != PROC_ZOMBIE)
 			return o == t;
 	return 0;
 }
@@ -530,9 +529,8 @@ static process_t *pgrp_member_target_locked(process_t *t, int sig)
 void task_group_exit(process_t *p, int code, int by_sig)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *head = proctab[0];
-	for (process_t *t = head->next; t && t != head; t = t->next) {
-		if (t == p || t->tgid != p->tgid) continue;
+	for_each_group_task(t, p->tgid) {
+		if (t == p) continue;
 		t->exit_code     = code;      /* also a zombie leader awaiting wait() */
 		t->killed_by_sig = by_sig;
 		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
@@ -555,10 +553,8 @@ int task_exec_kill_others(process_t *p)
 		spin_unlock_irq(&sched_lock, f);
 		return -1;
 	}
-	process_t *head = proctab[0];
-	for (process_t *t = head->next; t && t != head; t = t->next) {
-		if (t == p || t->tgid != p->tgid || t->state == PROC_DEAD || t->state == PROC_ZOMBIE)
-			continue;
+	for_each_group_task(t, p->tgid) {
+		if (t == p || t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
 		live++;
 		if (t->group_exiting) continue;
 		t->exit_code     = 0;
@@ -1118,8 +1114,8 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 	for (;;) {
 		process_t *t = p;
 		if (!(p->sig_pending & set))
-			for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-				if (c->tgid == p->tgid && (c->sig_pending & set)) { t = c; break; }
+			for_each_group_task(c, p->tgid)
+				if (c->sig_pending & set) { t = c; break; }
 		uint64_t ready = t->sig_pending & set;
 		if (!ready) break;
 		sig = sig_next(t, ready);
@@ -1506,6 +1502,7 @@ static int signal_dispatch_one(arch_context_t *tf)
 	/* A traced task shows the tracer each signal first; stops have their own path */
 	if (p->tracer && sig != SIGKILL && !(sig == SIGSTOP || sig_default_stop(sig))) {
 		int s2 = ptrace_signal_stop(tf, sig, &si);   /* fills si for s2 */
+		if (s2 != sig && p->fault_sig == sig) p->fault_sig = 0;   /* told: the same one sent later is no fault */
 		if (!s2) return 1;            /* the tracer dropped it */
 		sig = s2;
 	}

@@ -65,6 +65,7 @@ typedef struct {
 	uint8_t     irq_on;      /* interrupts are routed: IER may be used */
 	uint8_t     ier;         /* wanted while irq_on, without THRE */
 	uint8_t     armed;       /* IER has THRE: an interrupt will come */
+	uint8_t     trial;       /* THRE asked for with nothing to send: the next tx_feed takes it back */
 	uint8_t     brk;
 	uint8_t     lsr_seen;    /* error bits a read of LSR for something else took */
 } com_t;
@@ -177,9 +178,10 @@ static void tx_feed(uart_port_t *up)
 	if ((lsr(c) & (LSR_TX_EMPTY | LSR_RX_READY)) == LSR_TX_EMPTY)
 		for (uint32_t i = 0; i < up->fifo && uart_tx_next(up, &b); i++) wr(c, THR, b);
 	int want = uart_tx_any(up);
-	if (want != c->armed) {
+	if (want != c->armed || c->trial) {
 		wr(c, IER, (uint8_t)(c->ier | (want ? IER_THRE : 0)));
 		c->armed = (uint8_t)want;
+		c->trial = 0;
 	}
 }
 
@@ -416,6 +418,13 @@ static void com_irq_on(com_t *c)
 	wr(c, MCR, mcr_of(c, c->up.mctrl | (c->up.console ? TIOCM_DTR | TIOCM_RTS : 0)));
 	wr(c, IER, c->ier);
 	tx_feed(&c->up);
+	/* One interrupt now, for nothing: the transmitter is empty and says so when it is
+	 * asked. Without it the tick reads a console that nobody types at a thousand times
+	 * a second for ever, since no byte ever shows that the line works (tty_rx_begin). */
+	if (c->up.console && !c->armed) {
+		c->trial = 1;
+		wr(c, IER, (uint8_t)(c->ier | IER_THRE));
+	}
 	spin_unlock_irq(&c->up.tx_lock, f);
 }
 

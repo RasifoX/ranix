@@ -164,7 +164,7 @@ typedef struct usb_dev {
 	int       dci_in, dci_out;
 	uint8_t   addr_in, addr_out;
 	uint16_t  mps_in, mps_out;
-	uint8_t   iface;
+	uint8_t   iface, cfgval;
 
 	uint8_t  *dma;             /* descriptors, CBW and CSW (4 KB) */
 	uint64_t  dma_phys;
@@ -180,6 +180,7 @@ typedef struct usb_dev {
 	hid_ep_t  hid[MAX_HID];
 
 	uint8_t   speed;
+	uint8_t   lost_code;       /* how the last bulk transfer that failed ended, 0: no answer */
 	struct usb_dev *parent;    /* the hub above, NULL on a root port */
 	uint8_t   hub_port;        /* which of its ports */
 	uint8_t   depth;           /* tiers below the root */
@@ -218,7 +219,7 @@ static void ser_rx_event(usb_dev_t *d, uint32_t status);
 static void delay_ms(uint32_t ms)
 {
 	uint64_t t = usb_now();
-	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
+	while (usb_since(t) < ms * USB_NS_PER_MS) cpu_relax();
 }
 
 static uint32_t rd32(volatile uint8_t *base, uint32_t off)
@@ -250,6 +251,9 @@ static void dma_free(uint64_t *phys)
 	*phys = 0;
 }
 
+static int dev_restart(usb_dev_t *d);   /* usb_port.c */
+
+#include "xhci_fault.c"
 #include "xhci_ring.c"
 #include "xhci_xfer.c"
 #include "usb_storage.c"
@@ -270,7 +274,7 @@ static void bios_handoff(xhci_t *x, uint32_t hcc1)
 			wr32(x->cap, off, cap | (1u << 24));
 			uint64_t t = usb_now();
 			while (rd32(x->cap, off) & (1u << 16)) {
-				if (usb_now() - t > 1000 * USB_NS_PER_MS) {
+				if (usb_since(t) > 1000 * USB_NS_PER_MS) {
 					kprintf(KERN_WARN "xhci: bios kept ownership, taking it\n");
 					wr32(x->cap, off, (rd32(x->cap, off) & ~(1u << 16)) | (1u << 24));
 					break;
@@ -310,7 +314,7 @@ static int wait_clear(xhci_t *x, uint32_t off, uint32_t mask, uint32_t ms)
 {
 	uint64_t t = usb_now();
 	while (rd32(x->op, off) & mask) {
-		if (usb_now() - t > ms * USB_NS_PER_MS) return -1;
+		if (usb_since(t) > ms * USB_NS_PER_MS) return -1;
 		cpu_relax();
 	}
 	return 0;
@@ -477,7 +481,7 @@ static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 	if (!(sts & USBSTS_HCH)) {
 		wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~USBCMD_RS);
 		uint64_t t = usb_now();
-		while (!(rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_now() - t < 100 * USB_NS_PER_MS)
+		while (!(rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_since(t) < 100 * USB_NS_PER_MS)
 			cpu_relax();
 	}
 	wr32(x->op, OP_USBCMD, USBCMD_HCRST);
@@ -512,7 +516,7 @@ static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 	/* run */
 	wr32(x->op, OP_USBCMD, USBCMD_RS);
 	uint64_t t = usb_now();
-	while ((rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_now() - t < 100 * USB_NS_PER_MS)
+	while ((rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_since(t) < 100 * USB_NS_PER_MS)
 		cpu_relax();
 	if (rd32(x->op, OP_USBSTS) & USBSTS_HCH) {
 		kprintf(KERN_ERR "xhci: controller did not start\n");

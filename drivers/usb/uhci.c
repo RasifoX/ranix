@@ -152,7 +152,7 @@ static uhci_ep_t g_ep[MAX_EP];
 static void uhci_delay_ms(uint32_t ms)
 {
 	uint64_t t = usb_now();
-	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
+	while (usb_since(t) < ms * USB_NS_PER_MS) cpu_relax();
 }
 
 /* a zeroed page the controller can reach: UHCI addresses 32 bits */
@@ -230,7 +230,7 @@ static int ctrl_xfer(uhci_hc_t *h, uint8_t addr, int ls, uint8_t mps, const uint
 			}
 		}
 		if (moved_on < 0) break;
-		if (usb_now() - start > 500 * USB_NS_PER_MS) break;
+		if (usb_since(start) > 500 * USB_NS_PER_MS) break;
 		uhci_wait_step();
 	}
 	h->ctrl->elem = L_T;
@@ -402,12 +402,14 @@ static int uhci_bot_bulk(usb_bot_t *b, int in, uint64_t phys, uint32_t len, uint
 			i++;
 		}
 		if (i >= n) break;
-		if (usb_now() - start > (b->wait_ms ? b->wait_ms : 5000) * USB_NS_PER_MS) break;   /* a stick may take its time */
+		if (usb_since(start) > (b->wait_ms ? b->wait_ms : b->failed ? 30000 : 5000) * USB_NS_PER_MS) break;   /* a stick may take its time */
 		uhci_wait_step();
 	}
 	h->bulk->elem = L_T;
 	int done;
 	int rc = bulk_result(t, n, in, got, &done);
+	b->mbit = 12;
+	b->lost_code = rc == USB_BOT_XFER_ERROR ? (t[done].cs & TD_ERRMASK & ~TD_NAK) >> 16 : 0;   /* the TD's error bits */
 	*tog = (uint8_t)((*tog + done) & 1);
 	return rc;
 }
@@ -424,12 +426,13 @@ static void uhci_bot_recover(usb_bot_t *b, int in, int stalled)
 	uhci_bot_clear(b->hc, in);
 }
 
-static void uhci_bot_reset(usb_bot_t *b)
+static int uhci_bot_reset(usb_bot_t *b)
 {
 	uhci_msc_t *m = b->hc;
 	ctrl_req(m->hc, m->addr, 0, m->mps0, 0x21, 0xFF, 0, m->iface, 0);   /* Bulk-Only Mass Storage Reset */
 	uhci_bot_clear(m, 1);
 	uhci_bot_clear(m, 0);
+	return 0;
 }
 
 static const usb_bot_ops_t uhci_bot_ops = {

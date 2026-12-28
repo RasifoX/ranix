@@ -55,6 +55,10 @@ typedef struct { const char *name; const unsigned char *elf; unsigned long len; 
 /* A domain named name that will run image; not started. NULL when there is no
  * such image or no memory. */
 domain_t *domain_new(const char *name, const char *image);
+domain_t *domain_new_from(const char *name, const domain_image_t *img);   /* the same; img stays as long as the domain */
+/* What the driver in the len bytes of a file at elf says of itself, copied to
+ * *out: 0, or -ENOEXEC when that is no driver this kernel can run in a domain */
+int       domain_driver_read(const unsigned char *elf, size_t len, dom_driver_t *out);
 void      domain_free(domain_t *d);                          /* one that was never started; granted memory stays the caller's */
 /* Grant it memory, before its first start: bytes rounded up to pages,
  * contiguous and zeroed. It belongs to the domain, not to an instance: a
@@ -83,11 +87,17 @@ void      domain_set_ops(domain_t *d, const domain_ops_t *ops, void *priv);
  * (domain_stop). A new domain is placed outside. */
 void      domain_place(domain_t *d, int inside);
 int       domain_inside(const domain_t *d);
-/* Start it. 0, or -errno when it did not start in a few tries; it goes on being
+/* The memory a start outside needs, taken now, while it still runs inside: the
+ * start after it, and every start again, then takes none. 0 or -errno. */
+int       domain_prepare(domain_t *d);
+/* Start it. 0, or -EIO when it did not start in a few tries; it goes on being
  * tried on its own until domain_stop. */
 int       domain_start(domain_t *d);
 /* End its instance, after quiet(); it stays away until domain_start. May sleep. */
 void      domain_stop(domain_t *d);
+/* Its instance got something done that was asked of it: when it ends, however
+ * soon, the next one starts at once and not after a wait that grows. */
+void      domain_worked(domain_t *d);
 /* What it left in shared memory cannot be: it is stopped as for a fault, and started again */
 void      domain_reject(domain_t *d, const char *what);
 /* Run operation op with arg in d, on this task. 0 with its result in *res;
@@ -98,10 +108,17 @@ int       domain_call(domain_t *d, uint32_t op, uint64_t arg, int64_t *res);
 /* May this task go into a domain now: interrupts on, no spinlock held, not in
  * one already, and room on its kernel stack for the interrupts it takes there */
 int       domain_enterable(void);
+/* A driver from a file (insmod), the len bytes at elf (vmalloc): it runs in a
+ * domain for every device it knows and nobody drives. 0: it does, and elf is
+ * its own; 1: it did not start on any, but elf is in use; else -errno. */
+int       domain_driver_load(unsigned char *elf, size_t len);
+int       domain_driver_loaded(const char *name);
+int       domain_drivers_report(char *buf, size_t sz);       /* /proc/modules */
 int       domains_report(char *buf, size_t sz);              /* /proc/domains */
 /* A write to it: "NAME out", "NAME in". Whoever has drivers that can move says how. */
 long      domains_command(const char *cmd, size_t len);
-void      domains_set_mover(int (*mover)(const char *name, int out));
+/* each is asked in turn; -ENODEV: no device of its kind has that name */
+void      domains_add_mover(int (*mover)(const char *name, int out));
 long      domain_test(uint64_t op, uint64_t arg);            /* PR_RANIX_DOMAIN_TEST, test kernels only */
 
 /* What the rest of the kernel asks about the running task */
@@ -151,6 +168,9 @@ static inline uint64_t domain_trap_stack(const process_t *p, uint64_t top) { (vo
 static inline int domain_keeps_cpu(process_t *p) { (void)p; return 0; }
 static inline int domains_report(char *buf, size_t sz) { (void)buf; (void)sz; return 0; }
 static inline long domains_command(const char *cmd, size_t len) { (void)cmd; (void)len; return -ENOSYS; }
+static inline int domain_driver_load(unsigned char *elf, size_t len) { (void)elf; (void)len; return -ENOEXEC; }
+static inline int domain_driver_loaded(const char *name) { (void)name; return 0; }
+static inline int domain_drivers_report(char *buf, size_t sz) { (void)buf; (void)sz; return 0; }
 static inline int domain_enterable(void) { return 0; }
 static inline long domain_test(uint64_t op, uint64_t arg) { (void)op; (void)arg; return -ENOSYS; }
 

@@ -18,4 +18,7 @@ const char *cmdline_get(const char *key, char *buf, size_t bufsz);
 /* Quick boolean test: is a bare flag present? */
 int cmdline_has(const char *flag);
 
+/* The words of the command line that are for init, one a call (kernel/cmdline.c). */
+const char *cmdline_for_init(const char **at, size_t *len, int *env);
+
 #endif

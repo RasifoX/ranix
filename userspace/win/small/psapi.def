@@ -1,0 +1,15 @@
+; SPDX-License-Identifier: EUPL-1.2
+EXPORTS
+	EmptyWorkingSet = kernel32.K32EmptyWorkingSet
+	EnumProcessModules = kernel32.K32EnumProcessModules
+	EnumProcessModulesEx = kernel32.K32EnumProcessModulesEx
+	EnumProcesses = kernel32.K32EnumProcesses
+	GetModuleBaseNameA = kernel32.K32GetModuleBaseNameA
+	GetModuleBaseNameW = kernel32.K32GetModuleBaseNameW
+	GetModuleFileNameExA = kernel32.K32GetModuleFileNameExA
+	GetModuleFileNameExW = kernel32.K32GetModuleFileNameExW
+	GetModuleInformation = kernel32.K32GetModuleInformation
+	GetPerformanceInfo = kernel32.K32GetPerformanceInfo
+	GetProcessImageFileNameA = kernel32.K32GetProcessImageFileNameA
+	GetProcessImageFileNameW = kernel32.K32GetProcessImageFileNameW
+	GetProcessMemoryInfo = kernel32.K32GetProcessMemoryInfo

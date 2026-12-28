@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <drivers/serial/uart.h>
 #include <kernel/board.h>
 #include <kernel/cmdline.h>
@@ -416,10 +417,15 @@ static void rl_summary(int i)
 static int rl_drop(const char *fmt, int *slot)
 {
     uint64_t now = kernel_ticks;
-    for (int i = 0; i < RL_SLOTS; i++)
-        if (rl[i].dropped && now - rl[i].start >= RL_WINDOW) rl_summary(i);
-
-    int i = (int)(((uintptr_t)fmt >> 2) % RL_SLOTS);
+    int i = -1, oldest = 0;
+    for (int k = 0; k < RL_SLOTS; k++) {
+        if (rl[k].dropped && now - rl[k].start >= RL_WINDOW) rl_summary(k);
+        if (rl[k].fmt == fmt) i = k;
+        if (rl[k].start < rl[oldest].start) oldest = k;
+    }
+    /* Any free slot will do. By the address of the format two that take turns could
+     * share one, each threw the other out, and neither was ever limited. */
+    if (i < 0) i = oldest;
     if (rl[i].fmt != fmt || now - rl[i].start >= RL_WINDOW) {
         if (rl[i].dropped) rl_summary(i);
         rl[i].fmt = fmt;
@@ -533,6 +539,7 @@ void kprintf(const char *fmt, ...)
     pstore_commit();
     if (locked) spin_unlock_irq(&kprintf_lock, flags);
 }
+EXPORT(kprintf);
 
 /* Header updates share the log's serialization: pstore has no lock of its own. */
 void klog_pstore_beat(uint64_t ticks)
@@ -702,7 +709,7 @@ static void panic_call_trace(uint64_t pc, uint64_t fp)
  * what was looked for and what was there. The screen is cleared for the
  * panic, so the device list and the initramfs count printed before it were
  * not on the photo a tester sends. Kept as text: nothing is read at panic time. */
-static char panic_notes[2048];
+static char panic_notes[4096];
 static size_t panic_notes_len;
 
 void kpanic_note(const char *line)
@@ -713,6 +720,68 @@ void kpanic_note(const char *line)
     panic_notes_len += n;
     panic_notes[panic_notes_len++] = '\n';
     panic_notes[panic_notes_len] = '\0';
+}
+
+/* Text for the panic screen: its last rows lines that say something, without
+ * escape sequences and control characters. from: where the first whole line starts. */
+static void note_last_lines(const char *s, size_t n, size_t from, int rows, const char *head)
+{
+    size_t start = n;
+    int found = 0, text = 0;
+    for (size_t i = n; i > from && found < rows; i--) {
+        if (s[i - 1] == '\n') { found += text; text = 0; }
+        else if ((unsigned char)s[i - 1] > ' ') text = 1;
+        if (found < rows) start = i - 1;
+    }
+    char line[132];
+    size_t w = 0;
+    int esc = 0;                      /* 1 after ESC, 2 in ESC [, 3 in ESC ], 4 one byte to go */
+    for (size_t i = start; i <= n; i++) {
+        unsigned char c = i < n ? (unsigned char)s[i] : '\n';
+        if (c != '\n' && esc) {
+            if (esc == 1) esc = c == '[' ? 2 : c == ']' ? 3 : c == '(' || c == ')' || c == '#' ? 4 : 0;
+            else if (esc == 2) esc = c >= 0x40 && c <= 0x7E ? 0 : 2;
+            else if (esc == 3) esc = c == 7 ? 0 : c == 27 ? 1 : 3;
+            else esc = 0;
+            continue;
+        }
+        if (c == 27) { esc = 1; continue; }
+        if (c != '\n') {
+            if (c == '\t') c = ' ';
+            if (c >= ' ' && c != 127 && w < sizeof line - 3) {
+                if (!w) { line[w++] = ' '; line[w++] = ' '; }
+                line[w++] = (char)c;
+            }
+            continue;
+        }
+        esc = 0;
+        while (w && line[w - 1] == ' ') w--;
+        if (!w) continue;
+        line[w] = '\0';
+        if (head) { kpanic_note(head); head = NULL; }
+        kpanic_note(line);
+        w = 0;
+    }
+}
+
+/* The first program's end is explained by what was said before it, a library that
+ * is missing for one, and the panic screen is about to cover that. */
+static int panic_last_words;
+void kpanic_wants_last_words(void) { panic_last_words = 1; }
+
+static void panic_note_last_words(void)
+{
+    static char buf[2048];
+    if (!panic_last_words) return;
+    int cols = 0, rows = 0;
+    if (fb_ready) fb_tty_get_size(&cols, &rows);
+    int want = rows > 0 && rows < 45 ? 3 : 8;      /* the rest of the report takes 27 rows */
+    for (int log = 0; log < 2; log++) {
+        size_t n = log ? kprintf_read_log(buf, sizeof buf) : fb_tty_console_tail(buf, sizeof buf), from = 0;
+        while (n == sizeof buf && from < n && buf[from] != '\n') from++;     /* cut by the buffer */
+        note_last_lines(buf, n, from, want,
+                        log ? "log     the kernel's last lines:" : "console the last lines programs wrote:");
+    }
 }
 
 static void panic_print_notes(void)
@@ -737,6 +806,7 @@ static void panic_print_notes(void)
 void panic_report(const char *msg, arch_context_t *ctx)
 {
     panic_enter(msg);
+    panic_note_last_words();     /* before this report's own lines */
 
     /* Fit the screen: clear it (start at the top, nothing scrolls off) and, if the
      * framebuffer console is short, drop the optional detail so the essentials —
@@ -822,3 +892,4 @@ void kpanic(const char *msg)
 {
     panic_report(msg, 0);
 }
+EXPORT(kpanic);

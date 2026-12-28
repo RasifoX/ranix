@@ -13,8 +13,6 @@
 #define RT_PROTO_BOOT    3   /* default route learned by the kernel's DHCP client */
 #define RT_PROTO_STATIC  4   /* added by root (`ip route add`) */
 
-#define ROUTE4_MAX 64        /* the whole table, every namespace together */
-
 typedef struct route4 {
     uint32_t  dst;       /* host order, already masked */
     uint32_t  mask;      /* contiguous; 0 = default route */
@@ -26,33 +24,37 @@ typedef struct route4 {
     netdev_t *dev;
 } route4_t;
 
-/* Add a route. An entry with the same dst/mask/metric is the "same route":
+/* A route root asked for (netlink, SIOCADDRT): a gateway must be on a link we
+ * route to, unless onlink names the device; the device is the gateway's when
+ * not given; a preferred source must be the device's address.
+ * An entry with the same dst/mask/metric is the "same route":
  *   RT_ADD      it must not exist (-EEXIST)       `ip route add`
  *   RT_REPLACE  overwrite it, or add              `ip route replace`
  *   RT_CHANGE   overwrite it; it must exist (-ENOENT)  `ip route change`
- * -ENETDOWN if the device is down. */
+ * -ENETDOWN if the device is down, -ENODEV if it has left ns, -ENOMEM. */
 #define RT_ADD     0
 #define RT_REPLACE 1
 #define RT_CHANGE  2
-int  route4_add(const route4_t *r, int mode);
-/* A route root asked for (netlink, SIOCADDRT): a gateway must be on a link we
- * route to, unless onlink names the device; the device is the gateway's when
- * not given; a preferred source must be the device's address. Then route4_add. */
 int  route4_add_user(net_namespace_t *ns, route4_t *r, int onlink, int mode);
 /* Set the device's IPv4 address and mask as root gives them (SIOCSIFADDR,
- * RTM_NEWADDR); 0.0.0.0 removes it and hands the device back to DHCP. */
-void net_addr4_set(netdev_t *d, uint32_t ip, uint32_t mask);
+ * RTM_NEWADDR); 0.0.0.0 removes it and hands the device back to DHCP. -ENOMEM: no
+ * room for its route, and it has no address. */
+int  net_addr4_set(netdev_t *d, uint32_t ip, uint32_t mask);
 /* Delete the first route of namespace ns matching r->dst/r->mask and every
  * other field of r that is non-zero (gw, dev, metric, proto). -ESRCH if none. */
-int  route4_del(net_namespace_t *ns, const route4_t *r);
+int  route4_del(net_namespace_t *ns, const route4_t *r, route4_t *gone);   /* gone: the one deleted, or NULL */
 /* Copy out the i-th route of namespace ns (0, 1, ...). 0 = copied, -1 = no more. */
 int  route4_get(net_namespace_t *ns, int i, route4_t *out);
 
 /* The device's address or gateway changed (driver, DHCP) or it came up:
- * rebuild its connected route and its DHCP default; leave root's routes alone. */
-void route4_sync_dev(netdev_t *dev);
+ * rebuild its connected route and its DHCP default; leave root's routes alone.
+ * 0 or -ENOMEM. */
+int  route4_sync_dev(netdev_t *dev);
 /* Remove every route through dev (link set down). */
 void route4_flush_dev(netdev_t *dev);
+/* The same in ns, which dev has left (net_move). */
+void route4_forget(net_namespace_t *ns, netdev_t *dev);
+void route4_free(net_namespace_t *ns);   /* the namespace goes */
 
 /* The egress for dst in namespace ns: the device, and in *nexthop the address to
  * resolve on it (a gateway, or dst itself). oif != NULL restricts the choice to

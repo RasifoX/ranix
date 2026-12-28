@@ -7,9 +7,14 @@
 #include <kernel/pci.h>
 #include <asm/idt.h>
 #include <asm/io.h>
+#include <kernel/sync.h>
 
 #define PCI_ADDR 0xCF8
 #define PCI_DATA 0xCFC
+
+/* The address and the access to its data are one step: held over both, interrupts
+ * off, since a handler may read a register too. */
+static spinlock_t ports = SPINLOCK_INIT;
 
 static uint32_t pci_addr(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
@@ -19,20 +24,27 @@ static uint32_t pci_addr(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 
 uint32_t arch_pci_cfg_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
+	uint64_t f = spin_lock_irq(&ports);
 	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
-	return inl(PCI_DATA);
+	uint32_t v = inl(PCI_DATA);
+	spin_unlock_irq(&ports, f);
+	return v;
 }
 
 void arch_pci_cfg_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v)
 {
+	uint64_t f = spin_lock_irq(&ports);
 	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
 	outl(PCI_DATA, v);
+	spin_unlock_irq(&ports, f);
 }
 
 void arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
 {
+	uint64_t f = spin_lock_irq(&ports);
 	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
 	outb((uint16_t)(PCI_DATA + (reg & 3)), v);
+	spin_unlock_irq(&ports, f);
 }
 
 /* The firmware wrote the 8259's line into the function; the line's vector */

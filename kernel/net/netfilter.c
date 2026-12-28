@@ -167,7 +167,8 @@ static int nf_established(const nf_pkt_t *p)
         if (!p->dev || !p->sport) return 0;
         socket_t *s = p->addr_len == 4
             ? tcp_sock_find(p->dev->net_ns, p->dst4, p->dport, p->src4, p->sport)
-            : tcp_sock_find6(p->dev->net_ns, p->dport, (const in6_addr_t *)p->src6, p->sport);
+            : tcp_sock_find6(p->dev->net_ns, (const in6_addr_t *)p->dst6, p->dport,
+                             (const in6_addr_t *)p->src6, p->sport);
         if (!s) return 0;
         sock_put(s);
         return 1;

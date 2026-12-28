@@ -242,10 +242,12 @@ void vm_destroy(vm_space_t *vs)
 	buddy_free(VIRT_TO_PHYS(vs), 0);
 }
 
-int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
+/* The leaf entry for vaddr, its tables made and a 2 MB block there split; NULL: no
+ * memory, or a 1 GB block is there. */
+uint64_t *arch_pte_make(vm_space_t *vs, uint64_t vaddr)
 {
 	uint64_t l1p = l1_for(vs, vaddr, 1);
-	if (!l1p) return -1;
+	if (!l1p) return NULL;
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l1p);
 	uint64_t l1i = (vaddr >> 30) & 0x1FF;
 	uint64_t l2i = (vaddr >> 21) & 0x1FF;
@@ -253,11 +255,11 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 
 	uint64_t l2_phys;
 	if (block_open(l1[l1i]) & PTE_VALID) {
-		if ((l1[l1i] & 3) != 3) return -1;
+		if ((l1[l1i] & 3) != 3) return NULL;
 		l2_phys = l1[l1i] & ~0xFFFUL;
 	} else {
 		l2_phys = alloc_table(vs);
-		if (!l2_phys) return -1;
+		if (!l2_phys) return NULL;
 		cgroup_charge_table(vs);
 		l1[l1i] = l2_phys | L12_TABLE;
 	}
@@ -272,7 +274,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 			uint64_t attr = (blk & 0xFFCUL) | (blk & (PTE_PXN | PTE_UXN | PTE_NOFREE))
 			              | PTE_VALID | (1UL << 1);
 			l3_phys = alloc_table(vs);
-			if (!l3_phys) return -1;
+			if (!l3_phys) return NULL;
 			cgroup_charge_table(vs);
 			uint64_t *l3_virt = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 			for (int j = 0; j < PT_ENTRIES; j++)
@@ -285,15 +287,22 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		}
 	} else {
 		l3_phys = alloc_table(vs);
-		if (!l3_phys) return -1;
+		if (!l3_phys) return NULL;
 		cgroup_charge_table(vs);
 		l2[l2i] = l3_phys | L12_TABLE;
 	}
 
-	uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
+	return &((uint64_t *)PHYS_TO_VIRT(l3_phys))[l3i];
+}
+
+int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
+{
+	flags = vm_fork_waits(vs, flags);
+	uint64_t *pte = arch_pte_make(vs, vaddr);
+	if (!pte) return -1;
 
 	uint64_t attr = leaf_attr(flags);
-	uint64_t old = page_open(l3[l3i]);
+	uint64_t old = page_open(*pte);
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its memory type */
 	if ((old & PTE_VALID) && (old & PA_MASK) == (paddr & PA_MASK)) {
@@ -302,7 +311,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	}
 
 	uint64_t entry = (paddr & ~0xFFFUL) | L3_PAGE | attr;
-	entry_replace(vs, vaddr, &l3[l3i], vm_no_access(flags) ? entry & ~3UL : entry);
+	entry_replace(vs, vaddr, pte, vm_no_access(flags) ? entry & ~3UL : entry);
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 	return 0;
@@ -444,7 +453,7 @@ uint64_t arch_vm_get_paddr(uint64_t *l0_phys, uint64_t vaddr)
 
 int arch_vm_closed(vm_space_t *vs, uint64_t va)
 {
-	uint64_t *pte = arch_pte_find(vs, va);
+	const uint64_t *pte = arch_pte_find(vs, va);
 	if (pte) return pte_closed(*pte);
 	return va < (1UL << 39) &&   /* a 1 GB page */
 	       pte_closed(((uint64_t *)PHYS_TO_VIRT(user_l1(vs)))[(va >> 30) & 0x1FF]);
@@ -466,7 +475,7 @@ uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end)
 	return end;
 }
 
-uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
+const uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 {
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
 	if (end > (1UL << 39)) end = 1UL << 39;
@@ -505,10 +514,47 @@ void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leave
 	*empty_leaves = e;
 }
 
-uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
+/* A large page goes as one entry where both addresses allow it; a table's pages go
+ * one by one (arch_pte_move's default). An empty table left at the new place takes the
+ * old one, and with it every translation read through it goes. */
+long arch_move_whole(vm_space_t *vs, uint64_t from, uint64_t to, uint64_t len, int go)
+{
+	const uint64_t gb = 1UL << 30, mb2 = 1UL << 21;
+	uint64_t *e1 = &((uint64_t *)PHYS_TO_VIRT(user_l1(vs)))[(from >> 30) & 0x1FF], left;
+	uint64_t *d1 = &((uint64_t *)PHYS_TO_VIRT(user_l1(vs)))[(to >> 30) & 0x1FF], *src, *dst;
+	if (!*e1) { left = (from | (gb - 1)) + 1 - from; return (long)(left < len ? left : len); }
+	if ((*e1 & 3) != 3) {                        /* a 1 GB page, never split: the caller sees to it */
+		if (((from | to) & (gb - 1)) || len < gb) return -1;
+		src = e1; dst = d1; left = gb;
+	} else {
+		uint64_t *e2 = &((uint64_t *)PHYS_TO_VIRT(*e1 & ~0xFFFUL))[(from >> 21) & 0x1FF];
+		if (!(*e2 & PTE_VALID)) { left = (from | (mb2 - 1)) + 1 - from; return (long)(left < len ? left : len); }
+		if ((*e2 & 3) == 3) return 0;
+		if (((from | to) & (mb2 - 1)) || len < mb2) return arch_pte_make(vs, from) ? 0 : -1;   /* split */
+		if (!*d1) {
+			uint64_t t = alloc_table(vs);
+			if (!t) return -1;
+			cgroup_charge_table(vs);
+			*d1 = t | L12_TABLE;
+		}
+		src = e2; dst = &((uint64_t *)PHYS_TO_VIRT(*d1 & ~0xFFFUL))[(to >> 21) & 0x1FF]; left = mb2;
+	}
+	if (!go) return (long)left;
+	uint64_t e = *src, was = *dst;
+	*(volatile uint64_t *)src = 0;
+	*(volatile uint64_t *)dst = 0;
+	if (was) tlb_drop_space(vs);
+	else tlb_drop_here(vs, from);
+	*(volatile uint64_t *)src = was;
+	*(volatile uint64_t *)dst = e;
+	tlb_entry_added();
+	return (long)left;
+}
+
+const uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 {
 	uint64_t v = va & PAGE_MASK;
-	uint64_t *pte = arch_pte_next(vs, &v, (va & PAGE_MASK) + PAGE_SIZE);
+	const uint64_t *pte = arch_pte_next(vs, &v, (va & PAGE_MASK) + PAGE_SIZE);
 	return pte && v == (va & PAGE_MASK) ? pte : NULL;
 }
 
@@ -644,6 +690,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	 * be faulting concurrently, and vm_copy both reads and write-protects the
 	 * parent's leaf PTEs (for COW) while bumping page refcounts. */
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	uint32_t made = ++vs->ro_made;
 
 	uint64_t *l1_old = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
 	uint64_t *l1_new = (uint64_t *)PHYS_TO_VIRT(l1_new_root);
@@ -687,6 +734,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	spin_unlock_irq(&vs->fault_lock, lf);
 
 	tlb_drop_space(vs);   /* the parent's pages are read-only now */
+	vm_ro_known(vs, made);
 
 	return new_vs;
 

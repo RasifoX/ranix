@@ -12,6 +12,7 @@
  * Directory entries are generated on demand from the live netdev list, so lo
  * and eth0 appear automatically.
  * ───────────────────────────────────────────────────────────────────────── */
+#include <kernel/ino.h>
 #include <kernel/tty/serial_core.h>
 #include <kernel/ksyms.h>
 #include <kernel/vfs.h>
@@ -35,6 +36,8 @@
 #include <kernel/tty/tty_core.h>
 #include <kernel/mm/hugetlb.h>
 #include <kernel/kprintf.h>
+#include <kernel/lib/kfmt.h>
+#include <kernel/kexec.h>
 #include <kernel/pstore.h>
 
 #include <kernel/nsproxy.h>
@@ -48,6 +51,7 @@
 #include <kernel/sleep.h>
 #include <kernel/uevent.h>
 #include <kernel/device.h>
+#include <kernel/module.h>
 
 /* the PS/2 touchpad exists only on x86: weak, so NULL on arm */
 #pragma weak ps2_aux_report
@@ -64,7 +68,7 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_CONFIG, SF_PCI_RESOURCE, SF_PCI_IRQ, SF_PCI_ENABLE, SF_PCI_BOOTVGA, SF_PCI_MODALIAS, SF_PCI_UEVENT,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
        SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
-       SF_NET_UEVENT, SF_NET_IFINDEX, SF_PHY_INDEX, SF_PHY_NAME, SF_PHY_ADDR, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
+       SF_NET_UEVENT, SF_NET_IFINDEX, SF_PHY_INDEX, SF_PHY_NAME, SF_PHY_ADDR, SF_UEVENT_SEQNUM, SF_KEXEC_LOADED, SF_MEMMAP_START, SF_MEMMAP_END, SF_MEMMAP_TYPE, SF_MODULE_STATE, SF_MODULE_REFS, SF_MODULE_SIZE, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 8 /* + LOOP_ATTR_*: the loop/ files */,
        SF_BLKATTR0 = SF_LOOP0 + 6 /* + an index in the driver's block_device_t.attrs */,
@@ -87,8 +91,8 @@ static int put_u64(char *o, uint64_t v)
 
 typedef struct { int type; int dev; } sysfs_priv_t;
 
-static uint64_t sys_ino_next = 0x9000;
-static uint64_t sys_ino_alloc(void) { return sys_ino_next++; }
+/* No inode or entry made here has a number: INO_DIR_IOPS gives it one by its place
+ * (ino.h), except the devices and modules that come and go. */
 
 static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_net_iops, sysfs_netdev_iops, sysfs_block_iops,
@@ -98,6 +102,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devchar_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops, sysfs_netstat_iops,
+                  sysfs_attrdir_iops, sysfs_slaves_iops, sysfs_holders_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
                   sysfs_module_iops,
                   sysfs_ttyclass_iops, sysfs_ttydev_iops,
@@ -108,6 +113,8 @@ static int net_on_pci(int pci1);
 static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const char *name);
 static int blk_path_readdir(int pci1, const char *pre, int plen, uint32_t k, vfs_dirent_t *out);
 static int sysfs_tty_fill(int type, int i, char *tmp);
+static int memmap_fill(int type, int i, char *tmp);
+static vfs_iops_t sysfs_memmap_iops, sysfs_mement_iops;
 static const char *sysfs_tty_at(int i, unsigned *maj, unsigned *min);
 #define SYSFS_SEEN ((void *)1)   /* vfs_file_t.priv of a sysfs file read since open */
 static vfs_fops_t sysfs_dir_fops = { 0 };
@@ -117,7 +124,6 @@ static vfs_inode_t *sysfs_dir(vfs_iops_t *iops, int dev)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = sys_ino_alloc();
 	in->mode     = S_IFDIR | 0555;
 	in->nlink    = 2;
 	in->refcount = 1;
@@ -131,12 +137,19 @@ static vfs_inode_t *sysfs_dir(vfs_iops_t *iops, int dev)
 	return in;
 }
 
+/* the directory of something that comes and goes, born with that serial */
+static vfs_inode_t *sysfs_born_dir(vfs_iops_t *iops, int dev, uint64_t born)
+{
+	vfs_inode_t *in = sysfs_dir(iops, dev);
+	if (in) in->ino = ino_born(born, 0);
+	return in;
+}
+
 static vfs_inode_t *sysfs_file(int type, int dev)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino      = sys_ino_alloc();
 	in->mode     = S_IFREG | 0444;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -266,7 +279,8 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 		if (d) n = sysfs_net_keys(d, tmp);
 		break;
 	case SF_NET_STATE: {
-		n = put_str(tmp, !d || !netdev_usable(d) ? "down\n" : netdev_is_loopback(d) ? "unknown\n" : "up\n");
+		n = put_str(tmp, !d || !netdev_usable(d) ? "down\n" : netdev_operstate(d) == IF_OPER_UNKNOWN ? "unknown\n" :
+			    netdev_operstate(d) == IF_OPER_DORMANT ? "dormant\n" : "up\n");
 		break;
 	}
 	}
@@ -535,13 +549,26 @@ void sysfs_net_moved(netdev_t *d, const char *old)
 	uevent_emit("move", path, "net", env, (size_t)n);
 }
 
+void sysfs_net_event(netdev_t *d, const char *action)
+{
+	char path[256], env[128];
+	if (net_home(d, path, sizeof path) < 0) return;
+	uevent_emit(action, path, "net", env, (size_t)sysfs_net_keys(d, env));
+}
+
 /* An event for a block device that has a node (a kernel-only one has nothing
  * for udev to make): called when one is registered */
 void sysfs_block_uevent(block_device_t *b, const char *action)
 {
-	char env[160], path[256];
-	if (!b || b->kernel_only) return;
-	int n = blk_uevent_env(b, env);
+	sysfs_block_uevent_env(b, action, "");
+}
+
+void sysfs_block_uevent_env(block_device_t *b, const char *action, const char *own)
+{
+	char env[224], path[256];
+	if (!b || b->kernel_only || strlen(own) > 64) return;
+	int n = put_str(env, own);
+	n += blk_uevent_env(b, env + n);
 	if (blk_home(b, path, sizeof path) < 0) return;
 	uevent_emit(action, path, "block", env, (size_t)n);
 }
@@ -660,7 +687,19 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		if (n < 0) { buddy_free(phys, 0); return n; }
 		break;
 	case SF_PHY_INDEX: case SF_PHY_NAME: case SF_PHY_ADDR: n = sysfs_phy_fill(pr->type, pr->dev, tmp); break;
+	case SF_KEXEC_LOADED: tmp[0] = kexec_loaded() ? '1' : '0'; tmp[1] = '\n'; n = 2; break;
+	case SF_MEMMAP_START ... SF_MEMMAP_TYPE: n = memmap_fill(pr->type, pr->dev, tmp); break;
 	case SF_UEVENT_SEQNUM: n = put_u64(tmp, uevent_seqnum()); tmp[n++] = '\n'; break;
+#if IS_ENABLED(CONFIG_MODULE_LOAD)
+	case SF_MODULE_STATE: case SF_MODULE_REFS: case SF_MODULE_SIZE: {
+		module_view_t v;
+		if (module_view(pr->dev, &v) != 1) { buddy_free(phys, 0); return -ENODEV; }
+		n = pr->type == SF_MODULE_STATE ? put_str(tmp, v.state)
+		                                : (int)put_u64(tmp, pr->type == SF_MODULE_REFS ? (uint64_t)v.refs : v.size);
+		tmp[n++] = '\n';
+		break;
+	}
+#endif
 	case SF_TTY_DEV: case SF_TTY_UEVENT: case SF_TTY_ACTIVE: n = sysfs_tty_fill(pr->type, pr->dev, tmp); break;
 	case SF_PCI_VENDOR: case SF_PCI_DEVICE: case SF_PCI_CAPS:
 		n = sysfs_pci_fill(pr->type, pr->dev, tmp);
@@ -948,7 +987,7 @@ static int sysfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	const char *names[] = { "kernel", "class", "block", "devices", "fs", "bus", "dev", "power", "firmware", "module" };
 	if (idx >= 10) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -959,18 +998,78 @@ static int sysfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
  * fw_platform_size for the firmware's word size, and mount efivarfs on efivars
  * (kept empty: Ranix runs no EFI runtime services, so there are no variables). */
 static int booted_efi(void) { return firmware_booted_efi && firmware_booted_efi(); }
+/* memmap/N/{start,end,type}: the firmware's memory map as the boot loader told
+ * it, where the arch keeps it (Linux: CONFIG_FIRMWARE_MEMMAP). A program that
+ * loads the next kernel (kexec) reads it. */
+__attribute__((weak)) int firmware_map_at(uint32_t i, uint64_t *base, uint64_t *len, uint32_t *type)
+{
+	(void)i; (void)base; (void)len; (void)type;
+	return -1;
+}
+static int memmap_has(int i)
+{
+	uint64_t b, l;
+	uint32_t t;
+	return i >= 0 && firmware_map_at((uint32_t)i, &b, &l, &t) == 0;
+}
+static int memmap_fill(int type, int i, char *tmp)
+{
+	uint64_t b, l;
+	uint32_t t;
+	if (firmware_map_at((uint32_t)i, &b, &l, &t)) return 0;
+	if (type == SF_MEMMAP_START) return ksnprintf(tmp, 32, "0x%llx\n", (unsigned long long)b);
+	if (type == SF_MEMMAP_END) return ksnprintf(tmp, 32, "0x%llx\n", (unsigned long long)(b + l - 1));
+	return put_str(tmp, t == 1 ? "System RAM\n" : t == 3 ? "ACPI Tables\n" : t == 4 ? "ACPI Non-volatile Storage\n" :
+	                    t == 5 ? "Unusable memory\n" : "Reserved\n");
+}
+static const char *const memmap_names[] = { "start", "end", "type" };
+static vfs_inode_t *sysfs_mement_lookup(vfs_inode_t *dir, const char *name)
+{
+	for (int k = 0; k < 3; k++)
+		if (strcmp(name, memmap_names[k]) == 0) return sysfs_file(SF_MEMMAP_START + k, ((sysfs_priv_t *)dir->priv)->dev);
+	return NULL;
+}
+static int sysfs_mement_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 3) return -1;
+	out->ino = 0; out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->name[put_str(out->name, memmap_names[idx])] = '\0';
+	return 0;
+}
+static vfs_inode_t *sysfs_memmap_lookup(vfs_inode_t *dir, const char *name)
+{
+	int i = 0, n = 0;
+	(void)dir;
+	for (; name[n] >= '0' && name[n] <= '9' && n < 4; n++) i = i * 10 + name[n] - '0';
+	if (!n || name[n] || (n > 1 && name[0] == '0') || !memmap_has(i)) return NULL;
+	return sysfs_dir(&sysfs_mement_iops, i);
+}
+static int sysfs_memmap_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (!memmap_has((int)idx)) return -1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->name[put_u64(out->name, idx)] = '\0';
+	return 0;
+}
 static vfs_inode_t *sysfs_firmware_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (booted_efi() && strcmp(name, "efi") == 0) return sysfs_dir(&sysfs_efi_iops, -1);
+	if (memmap_has(0) && strcmp(name, "memmap") == 0) return sysfs_dir(&sysfs_memmap_iops, -1);
 	return NULL;
 }
 static int sysfs_firmware_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
+	const char *names[2];
+	uint32_t n = 0;
 	(void)dir;
-	if (idx != 0 || !booted_efi()) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
-	put_str(out->name, "efi"); out->name[3] = '\0';
+	if (booted_efi()) names[n++] = "efi";
+	if (memmap_has(0)) names[n++] = "memmap";
+	if (idx >= n) return -1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->name[put_str(out->name, names[idx])] = '\0';
 	return 0;
 }
 static vfs_inode_t *sysfs_efi_lookup(vfs_inode_t *dir, const char *name)
@@ -984,7 +1083,7 @@ static int sysfs_efi_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	out->ino = 0; out->next_off = idx + 1;
 	const char *nm = idx == 0 ? "fw_platform_size" : "efivars";
 	out->mode = idx == 0 ? (S_IFREG | 0444) : (S_IFDIR | 0555);
 	put_str(out->name, nm); out->name[strlen(nm)] = '\0';
@@ -1017,6 +1116,7 @@ static const struct { const char *name; uint8_t arch, on; } builtin_modules[] = 
 	{ "virtio_blk",    MOD_X86 | MOD_ARM | MOD_A32, 1 },
 	{ "loop",          MOD_ALL, 1 },   /* drivers/block/loop.c */
 	{ "zram",          MOD_ALL, 1 },   /* drivers/block/zram.c */
+	{ "dm_mod",        MOD_ALL, 1 },   /* drivers/block/dm.c */
 	{ "xhci_hcd",      MOD_X86, 1 },   /* drivers/usb/xhci.c */
 	{ "xhci_pci",      MOD_X86, 1 },
 	{ "uhci_hcd",      MOD_X86, 1 },   /* drivers/usb/uhci.c */
@@ -1050,6 +1150,7 @@ static const struct { const char *name; uint8_t arch, on; } builtin_modules[] = 
 	{ "overlay",       MOD_ALL, IS_ENABLED(CONFIG_FS_OVERLAY) },   /* kernel/fs/overlay.c */
 	{ "exfat",         MOD_ALL, 1 },   /* kernel/fs/exfat.c */
 	{ "ntfs3",         MOD_ALL, 1 },   /* kernel/fs/ntfs.c */
+	{ "binfmt_misc",   MOD_ALL, IS_ENABLED(CONFIG_BINFMT_MISC) },   /* kernel/fs/binfmt_misc.c */
 };
 #define BUILTIN_MODULES (sizeof builtin_modules / sizeof builtin_modules[0])
 
@@ -1058,12 +1159,54 @@ static int builtin_module_here(size_t i)
 	return (builtin_modules[i].arch & ARCH_MODULES) && builtin_modules[i].on;
 }
 
+#if IS_ENABLED(CONFIG_MODULE_LOAD)
+int module_name_builtin(const char *name)
+{
+	for (size_t i = 0; i < BUILTIN_MODULES; i++)
+		if (builtin_module_here(i) && !strcmp(name, builtin_modules[i].name)) return 1;
+	return 0;
+}
+
+/* A module from a file: what kmod's lsmod and rmmod read of it. The directory
+ * holds its place in the module table; a file read after the module left is ENODEV. */
+static const struct { const char *name; int type; } module_files[] = {
+	{ "initstate", SF_MODULE_STATE }, { "refcnt", SF_MODULE_REFS }, { "coresize", SF_MODULE_SIZE },
+};
+static vfs_inode_t *sysfs_loaded_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *p = dir->priv;
+	if (!p) return NULL;
+	if (!strcmp(name, "holders")) return sysfs_dir(&sysfs_empty_iops, -1);
+	for (size_t i = 0; i < sizeof module_files / sizeof module_files[0]; i++)
+		if (!strcmp(name, module_files[i].name)) return sysfs_file(module_files[i].type, p->dev);
+	return NULL;
+}
+static int sysfs_loaded_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	const size_t files = sizeof module_files / sizeof module_files[0];
+	if (idx > files) return -1;
+	const char *name = idx < files ? module_files[idx].name : "holders";
+	out->ino = 0; out->next_off = idx + 1;
+	out->mode = idx < files ? S_IFREG | 0444 : S_IFDIR | 0555;
+	put_str(out->name, name);
+	out->name[strlen(name)] = '\0';
+	return 0;
+}
+INO_DIR_IOPS(sysfs_loaded_iops, sysfs_loaded_lookup, sysfs_loaded_readdir);
+#endif
+
 static vfs_inode_t *sysfs_module_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	for (size_t i = 0; i < BUILTIN_MODULES; i++)
 		if (builtin_module_here(i) && !strcmp(name, builtin_modules[i].name))
 			return sysfs_dir(&sysfs_empty_iops, -1);
+#if IS_ENABLED(CONFIG_MODULE_LOAD)
+	module_view_t v;
+	for (int i = 0, r; (r = module_view(i, &v)) >= 0; i++)
+		if (r && !strcmp(name, v.name)) return sysfs_born_dir(&sysfs_loaded_iops, i, v.born);
+#endif
 	return NULL;
 }
 
@@ -1072,11 +1215,21 @@ static int sysfs_module_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	(void)dir;
 	for (size_t i = idx; i < BUILTIN_MODULES; i++) {
 		if (!builtin_module_here(i)) continue;
-		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = (uint32_t)i + 1;
+		out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = (uint32_t)i + 1;
 		put_str(out->name, builtin_modules[i].name);
 		out->name[strlen(builtin_modules[i].name)] = '\0';
 		return 0;
 	}
+#if IS_ENABLED(CONFIG_MODULE_LOAD)
+	module_view_t v;
+	for (int i = idx > BUILTIN_MODULES ? (int)(idx - BUILTIN_MODULES) : 0, r; (r = module_view(i, &v)) >= 0; i++) {
+		if (!r) continue;
+		out->ino = ino_born(v.born, 0); out->mode = S_IFDIR | 0555; out->next_off = (uint32_t)(BUILTIN_MODULES + (size_t)i + 1);
+		put_str(out->name, v.name);
+		out->name[strlen(v.name)] = '\0';
+		return 0;
+	}
+#endif
 	return -1;
 }
 
@@ -1096,6 +1249,7 @@ static vfs_inode_t *sysfs_kernel_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "lid") == 0) return sysfs_file(SF_LID, -1);   /* read only: open, closed, unknown */
 	if (strcmp(name, "ranix_thermal") == 0) return thermal_sysfs_file();
 	if (strcmp(name, "ranix_ec") == 0) return casper_ec_sysfs_file();
+	if (strcmp(name, "kexec_loaded") == 0) return sysfs_file(SF_KEXEC_LOADED, -1);
 	if (strcmp(name, "uevent_seqnum") == 0) return sysfs_file(SF_UEVENT_SEQNUM, -1);
 	for (unsigned i = 0; i < 3; i++)
 		if (strcmp(kernel_files[i].name, name) == 0)
@@ -1105,8 +1259,9 @@ static vfs_inode_t *sysfs_kernel_lookup(vfs_inode_t *dir, const char *name)
 static int sysfs_kernel_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx > 6) return -1;
-	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	if (idx > 7) return -1;
+	out->ino = 0; out->next_off = idx + 1;
+	if (idx == 7) { out->mode = S_IFREG | 0444; put_str(out->name, "kexec_loaded"); out->name[12] = '\0'; return 0; }
 	if (idx == 6) { out->mode = S_IFREG | 0444; put_str(out->name, "uevent_seqnum"); out->name[13] = '\0'; return 0; }
 	if (idx == 4) { out->mode = S_IFREG | 0644; put_str(out->name, "keymap"); out->name[6] = '\0'; return 0; }
 	if (idx == 5) { out->mode = S_IFREG | 0644; put_str(out->name, "volume"); out->name[6] = '\0'; return 0; }
@@ -1130,7 +1285,7 @@ static int sysfs_mm_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	const char *names[] = { "transparent_hugepage", "hugepages" };
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -1146,7 +1301,7 @@ static int sysfs_hugepages_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 {
 	(void)dir;
 	if (idx != 0) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = 1;
 	put_str(out->name, "hugepages-2048kB"); out->name[16] = '\0';
 	return 0;
 }
@@ -1164,7 +1319,7 @@ static int sysfs_hugepages2m_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_
 {
 	(void)dir;
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc();
+	out->ino = 0;
 	out->mode = (idx == 0) ? (S_IFREG | 0644) : (S_IFREG | 0444);
 	out->next_off = idx + 1;
 	put_str(out->name, hugepages2m_files[idx].name);
@@ -1181,7 +1336,7 @@ static int sysfs_thp_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	if (idx != 0) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0644; out->next_off = 1;
+	out->ino = 0; out->mode = S_IFREG | 0644; out->next_off = 1;
 	put_str(out->name, "enabled"); out->name[7] = '\0';
 	return 0;
 }
@@ -1199,7 +1354,7 @@ static int sysfs_fs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	static const char *const names[] = { "cgroup", "pstore" };
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -1229,7 +1384,7 @@ static int sysfs_pstore_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	(void)dir;
 	static const char *const names[] = { "console-ramoops-0", "ranix-previous" };
 	if (!pstore_prev_size() || idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0400; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFREG | 0400; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -1248,7 +1403,7 @@ static int sysfs_cgroup_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 {
 	(void)dir;
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, cgroup_files[idx].name);
 	out->name[strlen(cgroup_files[idx].name)] = '\0';
 	return 0;
@@ -1378,7 +1533,6 @@ vfs_inode_t *sysfs_link(const char *from, const char *to)
 	if (!in) { if (s) kfree(s); return NULL; }
 	memcpy(s, t, l + 1);
 	memset(in, 0, sizeof(*in));
-	in->ino      = sys_ino_alloc();
 	in->mode     = S_IFLNK | 0777;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -1398,7 +1552,7 @@ static int sysfs_bus_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	if (idx != 0) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = 1;
 	put_str(out->name, "pci"); out->name[3] = '\0';
 	return 0;
 }
@@ -1416,7 +1570,7 @@ static int sysfs_pci_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	static const char *const names[] = { "devices", "drivers" };
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -1427,7 +1581,7 @@ static int sysfs_pcidev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	int bdf = pci_bdf_at((int)idx);
 	if (bdf < 0) return -1;
 	put_bdf(out->name, bdf);
-	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	return 0;
 }
 /* a link from directory from to function bdf's directory */
@@ -1469,7 +1623,7 @@ static int sysfs_pcidrivers_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t
 	for (; (int)idx < pci_func_count(); idx++) {
 		if (!pci_driver_first((int)idx)) continue;
 		const char *nm = pci_func_driver((int)idx);
-		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
 		return 0;
 	}
@@ -1498,7 +1652,7 @@ static int sysfs_pcidrv_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 		const char *d = pci_func_driver((int)idx);
 		if (!d || strcmp(d, nm)) continue;
 		put_bdf(out->name, pci_bdf_at((int)idx));
-		out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 		return 0;
 	}
 	return -1;
@@ -1530,10 +1684,11 @@ static unsigned pcidev_nfiles(int bdf)
 #define PCIFN_DRM    2
 #define PCIFN_NET    3
 #define PCIFN_KIDS   4   /* then a slot per function, then the disks' directories */
-static int pcifn_slot(int bdf, int k, uint32_t *mode, char *name)
+static int pcifn_slot(int bdf, int k, uint32_t *mode, uint64_t *ino, char *name)
 {
 	static const char *const fixed[] = { "subsystem", "driver", "drm", "net" };
 	int j = k - PCIFN_KIDS, me = pci_bdf_index(bdf), nf = pci_func_count();
+	*ino = 0;
 	*mode = k <= PCIFN_DRIVER ? S_IFLNK | 0777 : S_IFDIR | 0555;
 	if (k < PCIFN_KIDS) {
 		int has = k == PCIFN_SUBSYS || (k == PCIFN_DRIVER && pci_func_driver(me)) ||
@@ -1555,6 +1710,7 @@ static int pcifn_slot(int bdf, int k, uint32_t *mode, char *name)
 		if (sysfs_pci_devpath(bdf, dir, sizeof dir) < 0 || sysfs_dev_readdir(dir, at - nb, &de)) return -1;
 		*mode = de.mode;
 	}
+	*ino = de.ino;
 	memcpy(name, de.name, strlen(de.name) + 1);
 	return 1;
 }
@@ -1595,7 +1751,7 @@ static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent
 	int bdf = pr ? pr->dev : 0;
 	unsigned nf = pcidev_nfiles(bdf);
 	if (idx < nf) {
-		out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+		out->ino = 0; out->next_off = idx + 1;
 		out->mode = pcidev_files[idx].type == SF_PCI_UEVENT ? S_IFREG | 0644 : S_IFREG | 0444;
 		put_str(out->name, pcidev_files[idx].name);
 		out->name[strlen(pcidev_files[idx].name)] = '\0';
@@ -1603,10 +1759,10 @@ static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent
 	}
 	for (uint32_t k = idx - nf; ; k++) {
 		uint32_t mode;
-		int r = pcifn_slot(bdf, (int)k, &mode, out->name);
+		int r = pcifn_slot(bdf, (int)k, &mode, &out->ino, out->name);
 		if (r < 0) return -1;
 		if (!r) continue;
-		out->ino = sys_ino_alloc(); out->mode = mode; out->next_off = nf + k + 1;
+		out->mode = mode; out->next_off = nf + k + 1;
 		return 0;
 	}
 }
@@ -1628,14 +1784,14 @@ static int sysfs_pciroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	sysfs_priv_t *pr = dir->priv;
 	if (idx == 0) {
-		out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = 1;
+		out->ino = 0; out->mode = S_IFREG | 0444; out->next_off = 1;
 		put_str(out->name, "uevent"); out->name[6] = '\0';
 		return 0;
 	}
 	for (; pr && (int)idx - 1 < pci_func_count(); idx++) {
 		if (!pci_on_root((int)idx - 1, pr->dev)) continue;
 		put_bdf(out->name, pci_bdf_at((int)idx - 1));
-		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 		return 0;
 	}
 	return -1;
@@ -1668,7 +1824,7 @@ static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	(void)dir;
 	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input", "tty", "ieee80211" };
 	if (idx >= 8) return after(sysfs_dev_readdir("/class", idx - 8, out), idx, out);
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -1738,7 +1894,7 @@ static int sysfs_ttyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	(void)dir;
 	const char *t = sysfs_tty_at((int)idx, NULL, NULL);
 	if (!t) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, t); out->name[strlen(t)] = '\0';
 	return 0;
 }
@@ -1764,7 +1920,7 @@ static int sysfs_ttydev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	static const char *const files[] = { "dev", "uevent", "active" };
 	uint32_t nf = tty_has_active(i) ? 3 : 2;
 	if (idx >= nf) return -1;
-	out->ino = sys_ino_alloc(); out->mode = idx == 1 ? S_IFREG | 0644 : S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = 0; out->mode = idx == 1 ? S_IFREG | 0644 : S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, files[idx]); out->name[strlen(files[idx])] = '\0';
 	return 0;
 }
@@ -1791,7 +1947,7 @@ static int sysfs_net_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	netdev_t *d = net_dev((int)idx);
 	if (!d) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	put_str(out->name, d->name); out->name[strlen(d->name)] = '\0';
 	return 0;
 }
@@ -1804,7 +1960,7 @@ static vfs_inode_t *sysfs_netgrp_lookup(vfs_inode_t *dir, const char *name)
 	for (int i = 0; pr; i++) {
 		netdev_t *d = net_dev(i);
 		if (!d) break;
-		if (d->sysfs_pci == pr->dev && strcmp(d->name, name) == 0) return sysfs_dir(&sysfs_netdev_iops, net_ifindex(d));
+		if (d->sysfs_pci == pr->dev && strcmp(d->name, name) == 0) return sysfs_born_dir(&sysfs_netdev_iops, net_ifindex(d), d->born);
 	}
 	return NULL;
 }
@@ -1813,7 +1969,7 @@ static int sysfs_netgrp_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	sysfs_priv_t *pr = dir->priv;
 	for (netdev_t *d; pr && (d = net_dev((int)idx)); idx++) {
 		if (d->sysfs_pci != pr->dev) continue;
-		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		out->ino = ino_born(d->born, 0); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 		put_str(out->name, d->name); out->name[strlen(d->name)] = '\0';
 		return 0;
 	}
@@ -1836,7 +1992,7 @@ static int sysfs_netstat_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	(void)dir;
 	if (idx >= NETSTAT_NFILES) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, netstat_files[idx].name); out->name[strlen(netstat_files[idx].name)] = '\0';
 	return 0;
 }
@@ -1893,7 +2049,7 @@ static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 		break;
 	}
 	int t = netdev_files[idx].type;
-	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	out->ino = 0; out->next_off = idx + 1;
 	out->mode = !t ? S_IFLNK | 0777 : t == SF_NET_UEVENT ? S_IFREG | 0644 : S_IFREG | 0444;
 	if (strcmp(netdev_files[idx].name, "wireless") == 0 || strcmp(netdev_files[idx].name, "statistics") == 0) out->mode = S_IFDIR | 0555;
 	put_str(out->name, netdev_files[idx].name);
@@ -1913,7 +2069,7 @@ static int phy_dirent(uint32_t idx, vfs_dirent_t *out, uint32_t mode)
 {
 	wiphy_t *w = wiphy_get((int)idx);
 	if (!w) return -1;
-	out->ino = sys_ino_alloc(); out->mode = mode; out->next_off = idx + 1;
+	out->ino = 0; out->mode = mode; out->next_off = idx + 1;
 	put_str(out->name, w->name); out->name[strlen(w->name)] = '\0';
 	return 0;
 }
@@ -1967,7 +2123,7 @@ static int sysfs_phy_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	if (idx >= sizeof phy_files / sizeof phy_files[0]) return -1;
-	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	out->ino = 0; out->next_off = idx + 1;
 	out->mode = phy_files[idx].type ? S_IFREG | 0444 : S_IFLNK | 0777;
 	put_str(out->name, phy_files[idx].name); out->name[strlen(phy_files[idx].name)] = '\0';
 	return 0;
@@ -1981,7 +2137,7 @@ static int block_index_of(block_device_t *parent, const char *name)
 	int cnt = block_device_count();
 	for (int i = 0; i < cnt; i++) {
 		block_device_t *b = block_device_get(i);
-		if (b && b->parent == parent && strcmp(b->name, name) == 0) return i;
+		if (b && !b->gone && b->parent == parent && strcmp(b->name, name) == 0) return i;
 	}
 	return -1;
 }
@@ -1990,7 +2146,7 @@ static int block_next_child(block_device_t *parent, uint32_t *idx)
 {
 	for (; (int)*idx < block_device_count(); (*idx)++) {
 		block_device_t *b = block_device_get((int)*idx);
-		if (b && b->parent == parent) return (int)*idx;
+		if (b && !b->gone && b->parent == parent) return (int)*idx;
 	}
 	return -1;
 }
@@ -2013,7 +2169,7 @@ static int sysfs_block_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	int i = block_next_child(NULL, &idx);
 	if (i < 0) return -1;
 	block_device_t *b = block_device_get(i);
-	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
 	return 0;
 }
@@ -2069,6 +2225,14 @@ static int blk_nth(int pci1, const char *pre, int plen, uint32_t k, const char *
 	}
 	return -1;
 }
+/* The number of what disk i shows below the prefix: its own directory, or the one
+ * its sysfs_dir names up to there, which is there because of it */
+static uint64_t blk_shown_ino(int i, const char *nm, int nl, int disk)
+{
+	const block_device_t *b = block_device_get(i);
+	uint64_t own = ino_born(b->born, 0);
+	return disk ? own : ino_in(own, b->sysfs_dir, (size_t)(nm - b->sysfs_dir) + (size_t)nl);
+}
 /* name below the prefix: a disk's directory or a deeper one; NULL if none */
 static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const char *name)
 {
@@ -2076,9 +2240,9 @@ static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const c
 	for (int i = 0; i < cnt; i++) {
 		const char *m; int ml, dk;
 		if (!blk_shows(i, pci1, pre, plen, &m, &ml, &dk) || (int)strlen(name) != ml || strncmp(m, name, (size_t)ml)) continue;
-		if (dk) return sysfs_dir(&sysfs_blockdev_iops, i);
-		vfs_inode_t *in = sysfs_dir(&sysfs_blkpath_iops, i);
-		if (in && in->priv) ((sysfs_priv_t *)in->priv)->type = (int)(m - block_device_get(i)->sysfs_dir) + ml;
+		vfs_inode_t *in = sysfs_dir(dk ? &sysfs_blockdev_iops : &sysfs_blkpath_iops, i);
+		if (in) in->ino = blk_shown_ino(i, m, ml, dk);
+		if (in && in->priv && !dk) ((sysfs_priv_t *)in->priv)->type = (int)(m - block_device_get(i)->sysfs_dir) + ml;
 		return in;
 	}
 	return NULL;
@@ -2086,9 +2250,10 @@ static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const c
 static int blk_path_readdir(int pci1, const char *pre, int plen, uint32_t k, vfs_dirent_t *out)
 {
 	const char *m; int ml, dk;
-	if (blk_nth(pci1, pre, plen, k, &m, &ml, &dk) < 0) return -1;
+	int i = blk_nth(pci1, pre, plen, k, &m, &ml, &dk);
+	if (i < 0) return -1;
 	memcpy(out->name, m, (size_t)ml); out->name[ml] = '\0';
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555;
+	out->ino = blk_shown_ino(i, m, ml, dk); out->mode = S_IFDIR | 0555;
 	return 0;
 }
 static vfs_inode_t *sysfs_blkpath_lookup(vfs_inode_t *dir, const char *name)
@@ -2112,7 +2277,7 @@ static vfs_inode_t *sysfs_vblock_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	int i = block_index_of(NULL, name);
-	return i < 0 || block_device_get(i)->sysfs_pci ? NULL : sysfs_dir(&sysfs_blockdev_iops, i);
+	return i < 0 || block_device_get(i)->sysfs_pci ? NULL : sysfs_born_dir(&sysfs_blockdev_iops, i, block_device_get(i)->born);
 }
 static int sysfs_vblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -2120,7 +2285,7 @@ static int sysfs_vblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	for (int i; (i = block_next_child(NULL, &idx)) >= 0; idx++) {
 		block_device_t *b = block_device_get(i);
 		if (b->sysfs_pci) continue;
-		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		out->ino = ino_born(b->born, 0); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 		put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
 		return 0;
 	}
@@ -2140,7 +2305,7 @@ vfs_inode_t *sysfs_virtual_lookup(const char *name)
 int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out)
 {
 	if (idx >= 3) return sysfs_dev_readdir("/devices/virtual", idx - 3, out);
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555;
+	out->ino = 0; out->mode = S_IFDIR | 0555;
 	put_str(out->name, virtual_names[idx]); out->name[strlen(virtual_names[idx])] = '\0';
 	return 0;
 }
@@ -2168,10 +2333,88 @@ static int sysfs_loopdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	sysfs_priv_t *pr = dir->priv;
 	if (idx >= SF_LOOP_N || !loop_dir_present(pr ? pr->dev : 0)) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, loop_attr_names[idx]); out->name[strlen(loop_attr_names[idx])] = '\0';
 	return 0;
 }
+
+/* The driver's own files in the device's directory, or in the one it names */
+static vfs_inode_t *blk_attr_file(int d, const char *name)
+{
+	for (int i = 0; i < BLOCK_ATTR_MAX; i++) {
+		const block_attr_t *a = blk_attr(d, i);
+		if (!a) break;
+		if (strcmp(name, a->name) != 0) continue;
+		vfs_inode_t *in = sysfs_file(SF_BLKATTR0 + i, d);
+		if (in) in->mode = S_IFREG | a->mode;
+		return in;
+	}
+	return NULL;
+}
+static int blk_attr_list(int d, int i, uint32_t idx, vfs_dirent_t *out)
+{
+	const block_attr_t *a = i < BLOCK_ATTR_MAX ? blk_attr(d, i) : NULL;
+	if (!a) return -1;
+	out->ino = 0; out->mode = S_IFREG | a->mode; out->next_off = idx + 1;
+	put_str(out->name, a->name); out->name[strlen(a->name)] = '\0';
+	return 0;
+}
+static vfs_inode_t *sysfs_attrdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	return pr ? blk_attr_file(pr->dev, name) : NULL;
+}
+static int sysfs_attrdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	sysfs_priv_t *pr = dir->priv;
+	return pr ? blk_attr_list(pr->dev, (int)idx, idx, out) : -1;
+}
+
+/* slaves/ and holders/ of a disk or partition: links to the devices its storage
+ * is on, and to those whose storage it is (Documentation/ABI/stable/sysfs-block).
+ * lsblk draws its tree by them. */
+static int blk_lies_on(block_device_t *up, const block_device_t *low)
+{
+	block_device_t *l;
+	if (!up || up->gone || !up->lists_lower || !up->lower) return 0;
+	for (int i = 0; (l = up->lower(up, i)); i++) if (l == low) return 1;
+	return 0;
+}
+/* does device i belong in dir of device d */
+static int blk_related(int d, int i, int slaves)
+{
+	block_device_t *me = block_device_get(d), *o = block_device_get(i);
+	if (!me || !o || me->gone || o->gone) return 0;
+	return slaves ? blk_lies_on(me, o) : blk_lies_on(o, me);
+}
+static vfs_inode_t *blk_related_lookup(vfs_inode_t *dir, const char *name, int slaves)
+{
+	sysfs_priv_t *pr = dir->priv;
+	char from[256];
+	int cnt = block_device_count(), n = pr && block_device_get(pr->dev) ? blk_home(block_device_get(pr->dev), from, sizeof from - 9) : -1;
+	if (n < 0) return NULL;
+	put_str(from + n, slaves ? "/slaves" : "/holders");
+	from[n + (slaves ? 7 : 8)] = '\0';
+	for (int i = 0; i < cnt; i++)
+		if (blk_related(pr->dev, i, slaves) && strcmp(block_device_get(i)->name, name) == 0) return blk_link(from, i);
+	return NULL;
+}
+static int blk_related_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out, int slaves)
+{
+	sysfs_priv_t *pr = dir->priv;
+	for (int cnt = block_device_count(); pr && (int)idx < cnt; idx++) {
+		if (!blk_related(pr->dev, (int)idx, slaves)) continue;
+		block_device_t *b = block_device_get((int)idx);
+		out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
+		return 0;
+	}
+	return -1;
+}
+static vfs_inode_t *sysfs_slaves_lookup(vfs_inode_t *dir, const char *name)  { return blk_related_lookup(dir, name, 1); }
+static vfs_inode_t *sysfs_holders_lookup(vfs_inode_t *dir, const char *name) { return blk_related_lookup(dir, name, 0); }
+static int sysfs_slaves_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)  { return blk_related_readdir(dir, idx, out, 1); }
+static int sysfs_holders_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out) { return blk_related_readdir(dir, idx, out, 0); }
 
 static vfs_inode_t *sysfs_queuedir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -2185,7 +2428,7 @@ static int sysfs_queuedir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 {
 	(void)dir;
 	if (idx >= SF_BLKQ_N) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, blkq_names[idx]); out->name[strlen(blkq_names[idx])] = '\0';
 	return 0;
 }
@@ -2228,25 +2471,21 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 		int c = disk_num_of(name);
 		if (c >= 0) return sysfs_file(SF_DISK0 + c, d);
 		c = block_index_of(self, name);
-		if (c >= 0) return sysfs_dir(&sysfs_blockdev_iops, c);
+		if (c >= 0) return sysfs_born_dir(&sysfs_blockdev_iops, c, block_device_get(c)->born);
 	}
 	if (strcmp(name, "loop") == 0 && loop_dir_present(d)) return sysfs_dir(&sysfs_loopdir_iops, d);
 	/* a disk's queue, not a partition's, as Linux */
 	if (strcmp(name, "queue") == 0 && self && !self->parent) return sysfs_dir(&sysfs_queuedir_iops, d);
-	for (int i = 0; i < BLOCK_ATTR_MAX; i++) {   /* the driver's own (zram's disksize) */
-		const block_attr_t *a = blk_attr(d, i);
-		if (!a) break;
-		if (strcmp(name, a->name) != 0) continue;
-		vfs_inode_t *in = sysfs_file(SF_BLKATTR0 + i, d);
-		if (in) in->mode = S_IFREG | a->mode;
-		return in;
-	}
-	return NULL;
+	if (self && strcmp(name, "holders") == 0) return sysfs_dir(&sysfs_holders_iops, d);
+	if (self && !self->parent && strcmp(name, "slaves") == 0) return sysfs_dir(&sysfs_slaves_iops, d);
+	/* the driver's own (zram's disksize, a mapped disk's dm/name) */
+	if (self && self->attr_dir) return strcmp(name, self->attr_dir) == 0 ? sysfs_dir(&sysfs_attrdir_iops, d) : NULL;
+	return blk_attr_file(d, name);
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
 static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "subsystem", "device", "loop", "queue",
                                         "partition", "start", "range", "ext_range", "partscan", "removable", "diskseq",
-                                        "ro_denied", "id", "io-timeout-fail" };
+                                        "ro_denied", "id", "io-timeout-fail", "holders", "slaves" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -2258,11 +2497,11 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		if (!strcmp(nm, "dev") && !(b && b->devno)) continue;
 		if (!strcmp(nm, "device") && !(b && !b->parent && b->sysfs_pci)) continue;
 		if (!strcmp(nm, "loop") && !loop_dir_present(d)) continue;
-		if (!strcmp(nm, "queue") && !(b && !b->parent)) continue;
+		if ((!strcmp(nm, "queue") || !strcmp(nm, "slaves")) && !(b && !b->parent)) continue;
 		if ((!strcmp(nm, "partition") || !strcmp(nm, "start")) && !(b && b->parent)) continue;
 		if ((!strcmp(nm, "io-timeout-fail") || disk_num_of(nm) >= 0) && !(b && !b->parent)) continue;
-		out->ino = sys_ino_alloc();
-		out->mode = !strcmp(nm, "loop") || !strcmp(nm, "queue") ? S_IFDIR | 0555
+		out->ino = 0;
+		out->mode = !strcmp(nm, "loop") || !strcmp(nm, "queue") || !strcmp(nm, "slaves") || !strcmp(nm, "holders") ? S_IFDIR | 0555
 		          : !strcmp(nm, "subsystem") || !strcmp(nm, "device") ? S_IFLNK | 0777
 		          : !strcmp(nm, "uevent") || !strcmp(nm, "io-timeout-fail") ? S_IFREG | 0644 : S_IFREG | 0444;
 		out->next_off = idx + 1;
@@ -2270,19 +2509,19 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		return 0;
 	}
 	/* then the driver's own files, and after room for all of those the disk's partitions */
-	const block_attr_t *a = idx < BLOCKDEV_NFILES + BLOCK_ATTR_MAX ? blk_attr(d, (int)(idx - BLOCKDEV_NFILES)) : NULL;
-	if (a) {
-		out->ino = sys_ino_alloc(); out->mode = S_IFREG | a->mode; out->next_off = idx + 1;
-		put_str(out->name, a->name); out->name[strlen(a->name)] = '\0';
+	if (b && b->attr_dir && idx == BLOCKDEV_NFILES) {
+		out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		put_str(out->name, b->attr_dir); out->name[strlen(b->attr_dir)] = '\0';
 		return 0;
 	}
+	if (!(b && b->attr_dir) && blk_attr_list(d, (int)(idx - BLOCKDEV_NFILES), idx, out) == 0) return 0;
 	if (!b || b->parent) return -1;
 	const uint32_t parts = BLOCKDEV_NFILES + BLOCK_ATTR_MAX;
 	uint32_t j = idx < parts ? 0 : idx - parts;
 	int c = block_next_child(b, &j);
 	if (c < 0) return -1;
 	block_device_t *p = block_device_get(c);
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = parts + j + 1;
+	out->ino = ino_born(p->born, 0); out->mode = S_IFDIR | 0555; out->next_off = parts + j + 1;
 	put_str(out->name, p->name); out->name[strlen(p->name)] = '\0';
 	return 0;
 }
@@ -2303,7 +2542,7 @@ static int sysfs_devroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 	(void)dir;
 	static const char *const names[] = { "block", "char" };
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
@@ -2312,7 +2551,7 @@ static int sysfs_devroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 static int devblock_name(int i, char *o)
 {
 	block_device_t *b = block_device_get(i);
-	if (!b || !b->devno) return 0;
+	if (!b || !b->devno || b->gone) return 0;
 	int n = put_u64(o, b->devno >> 8);
 	o[n++] = ':';
 	n += put_u64(o + n, b->devno & 0xff);
@@ -2335,7 +2574,7 @@ static int sysfs_devblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	(void)dir;
 	for (; (int)idx < block_device_count(); idx++) {
 		if (!devblock_name((int)idx, out->name)) continue;
-		out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 		return 0;
 	}
 	return -1;
@@ -2376,7 +2615,7 @@ static int sysfs_devchar_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	(void)dir;
 	if (devchar_tty_name((int)idx, out->name)) {
-		out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 		return 0;
 	}
 	uint32_t ttys = 0;
@@ -2395,16 +2634,18 @@ static vfs_inode_t *sysfs_classblock_lookup(vfs_inode_t *dir, const char *name)
 	int cnt = block_device_count();
 	for (int i = 0; i < cnt; i++) {
 		block_device_t *b = block_device_get(i);
-		if (b && strcmp(b->name, name) == 0) return blk_link("/class/block", i);
+		if (b && !b->gone && strcmp(b->name, name) == 0) return blk_link("/class/block", i);
 	}
 	return NULL;
 }
 static int sysfs_classblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	block_device_t *b = (int)idx < block_device_count() ? block_device_get((int)idx) : NULL;
-	if (!b) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+	block_device_t *b = NULL;
+	for (; (int)idx < block_device_count(); idx++)
+		if ((b = block_device_get((int)idx)) && !b->gone) break;
+	if (!b || (int)idx >= block_device_count()) return -1;
+	out->ino = 0; out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
 	return 0;
 }
@@ -2428,7 +2669,7 @@ static int sysfs_devices_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 {
 	(void)dir;
 	static const char *const names[] = { "system", "virtual", "platform" };
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	if (idx == 2 && !drm_sysfs_platform()) idx++;   /* platform: only a display stands there */
 	if (idx < 3) { put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0'; out->next_off = idx + 1; return 0; }
 	for (; (int)idx - 3 < pci_func_count(); idx++) {   /* then the PCI root buses */
@@ -2450,7 +2691,7 @@ static int sysfs_system_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 {
 	(void)dir;
 	if (idx != 0) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
+	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = 1;
 	put_str(out->name, "cpu"); out->name[3] = '\0';
 	return 0;
 }
@@ -2460,7 +2701,7 @@ static const struct { const char *name; int type; } cpu_files[] = {
 /* cpu0, cpu1, ...: programs count CPUs by these directories (stress-ng, lscpu) */
 static vfs_inode_t *sysfs_cpun_lookup(vfs_inode_t *dir, const char *name) { (void)dir; (void)name; return NULL; }
 static int sysfs_cpun_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out) { (void)dir; (void)idx; (void)out; return -1; }
-static vfs_iops_t sysfs_cpun_iops = { .lookup = sysfs_cpun_lookup, .readdir = sysfs_cpun_readdir };
+INO_DIR_IOPS(sysfs_cpun_iops, sysfs_cpun_lookup, sysfs_cpun_readdir);
 
 static vfs_inode_t *sysfs_cpu_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -2481,7 +2722,7 @@ static int sysfs_cpu_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	if (idx >= 2 + (uint32_t)smp_ncpus) return -1;
-	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	out->ino = 0; out->next_off = idx + 1;
 	if (idx >= 2) {
 		uint32_t n = idx - 2, k = 3;
 		out->mode = S_IFDIR | 0555;
@@ -2497,49 +2738,54 @@ static int sysfs_cpu_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	return 0;
 }
 
-static vfs_iops_t sysfs_root_iops     = { .lookup = sysfs_root_lookup,     .readdir = sysfs_root_readdir     };
-static vfs_iops_t sysfs_kernel_iops   = { .lookup = sysfs_kernel_lookup,   .readdir = sysfs_kernel_readdir   };
-static vfs_iops_t sysfs_class_iops    = { .lookup = sysfs_class_lookup,    .readdir = sysfs_class_readdir    };
-static vfs_iops_t sysfs_ttyclass_iops = { .lookup = sysfs_ttyclass_lookup, .readdir = sysfs_ttyclass_readdir };
-static vfs_iops_t sysfs_ttydev_iops   = { .lookup = sysfs_ttydev_lookup,   .readdir = sysfs_ttydev_readdir   };
-static vfs_iops_t sysfs_net_iops      = { .lookup = sysfs_net_lookup,      .readdir = sysfs_net_readdir      };
-static vfs_iops_t sysfs_netdev_iops   = { .lookup = sysfs_netdev_lookup,   .readdir = sysfs_netdev_readdir   };
-static vfs_iops_t sysfs_phyclass_iops = { .lookup = sysfs_phyclass_lookup, .readdir = sysfs_phyclass_readdir };
-static vfs_iops_t sysfs_phyhome_iops  = { .lookup = sysfs_phyhome_lookup,  .readdir = sysfs_phyhome_readdir  };
-static vfs_iops_t sysfs_phy_iops      = { .lookup = sysfs_phy_lookup,      .readdir = sysfs_phy_readdir      };
-static vfs_iops_t sysfs_block_iops    = { .lookup = sysfs_block_lookup,    .readdir = sysfs_block_readdir    };
-static vfs_iops_t sysfs_loopdir_iops  = { .lookup = sysfs_loopdir_lookup,  .readdir = sysfs_loopdir_readdir  };
-static vfs_iops_t sysfs_queuedir_iops = { .lookup = sysfs_queuedir_lookup, .readdir = sysfs_queuedir_readdir };
-static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .readdir = sysfs_blockdev_readdir };
-static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .readdir = sysfs_devroot_readdir  };
-static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };
-static vfs_iops_t sysfs_devchar_iops  = { .lookup = sysfs_devchar_lookup,  .readdir = sysfs_devchar_readdir  };
-static vfs_iops_t sysfs_blkpath_iops  = { .lookup = sysfs_blkpath_lookup,  .readdir = sysfs_blkpath_readdir  };
-static vfs_iops_t sysfs_vblock_iops   = { .lookup = sysfs_vblock_lookup,   .readdir = sysfs_vblock_readdir   };
-static vfs_iops_t sysfs_netstat_iops  = { .lookup = sysfs_netstat_lookup,  .readdir = sysfs_netstat_readdir  };
-static vfs_iops_t sysfs_netgrp_iops   = { .lookup = sysfs_netgrp_lookup,   .readdir = sysfs_netgrp_readdir   };
-static vfs_iops_t sysfs_classblock_iops = { .lookup = sysfs_classblock_lookup, .readdir = sysfs_classblock_readdir };
-static vfs_iops_t sysfs_devices_iops  = { .lookup = sysfs_devices_lookup,  .readdir = sysfs_devices_readdir  };
-static vfs_iops_t sysfs_system_iops   = { .lookup = sysfs_system_lookup,   .readdir = sysfs_system_readdir   };
-static vfs_iops_t sysfs_cpu_iops      = { .lookup = sysfs_cpu_lookup,      .readdir = sysfs_cpu_readdir      };
-static vfs_iops_t sysfs_fs_iops       = { .lookup = sysfs_fs_lookup,       .readdir = sysfs_fs_readdir       };
-static vfs_iops_t sysfs_cgroup_iops   = { .lookup = sysfs_cgroup_lookup,   .readdir = sysfs_cgroup_readdir   };
-static vfs_iops_t sysfs_pstore_iops   = { .lookup = sysfs_pstore_lookup,   .readdir = sysfs_pstore_readdir   };
-static vfs_iops_t sysfs_bus_iops      = { .lookup = sysfs_bus_lookup,      .readdir = sysfs_bus_readdir      };
-static vfs_iops_t sysfs_pci_iops      = { .lookup = sysfs_pci_lookup,      .readdir = sysfs_pci_readdir      };
-static vfs_iops_t sysfs_pcidev_iops   = { .lookup = sysfs_pcidev_lookup,   .readdir = sysfs_pcidev_readdir   };
-static vfs_iops_t sysfs_pcidrivers_iops = { .lookup = sysfs_pcidrivers_lookup, .readdir = sysfs_pcidrivers_readdir };
-static vfs_iops_t sysfs_pcidrv_iops   = { .lookup = sysfs_pcidrv_lookup,   .readdir = sysfs_pcidrv_readdir   };
-static vfs_iops_t sysfs_pciroot_iops  = { .lookup = sysfs_pciroot_lookup,  .readdir = sysfs_pciroot_readdir  };
-static vfs_iops_t sysfs_pcidev_entry_iops = { .lookup = sysfs_pcidev_entry_lookup, .readdir = sysfs_pcidev_entry_readdir };
-static vfs_iops_t sysfs_mm_iops       = { .lookup = sysfs_mm_lookup,       .readdir = sysfs_mm_readdir       };
-static vfs_iops_t sysfs_firmware_iops = { .lookup = sysfs_firmware_lookup, .readdir = sysfs_firmware_readdir };
-static vfs_iops_t sysfs_efi_iops      = { .lookup = sysfs_efi_lookup,      .readdir = sysfs_efi_readdir      };
-static vfs_iops_t sysfs_empty_iops    = { .lookup = sysfs_empty_lookup,    .readdir = sysfs_empty_readdir    };
-static vfs_iops_t sysfs_module_iops   = { .lookup = sysfs_module_lookup,   .readdir = sysfs_module_readdir   };
-static vfs_iops_t sysfs_thp_iops      = { .lookup = sysfs_thp_lookup,      .readdir = sysfs_thp_readdir      };
-static vfs_iops_t sysfs_hugepages_iops   = { .lookup = sysfs_hugepages_lookup,   .readdir = sysfs_hugepages_readdir   };
-static vfs_iops_t sysfs_hugepages2m_iops = { .lookup = sysfs_hugepages2m_lookup, .readdir = sysfs_hugepages2m_readdir };
+INO_DIR_IOPS(sysfs_root_iops, sysfs_root_lookup, sysfs_root_readdir);
+INO_DIR_IOPS(sysfs_kernel_iops, sysfs_kernel_lookup, sysfs_kernel_readdir);
+INO_DIR_IOPS(sysfs_class_iops, sysfs_class_lookup, sysfs_class_readdir);
+INO_DIR_IOPS(sysfs_ttyclass_iops, sysfs_ttyclass_lookup, sysfs_ttyclass_readdir);
+INO_DIR_IOPS(sysfs_ttydev_iops, sysfs_ttydev_lookup, sysfs_ttydev_readdir);
+INO_DIR_IOPS(sysfs_net_iops, sysfs_net_lookup, sysfs_net_readdir);
+INO_DIR_IOPS(sysfs_netdev_iops, sysfs_netdev_lookup, sysfs_netdev_readdir);
+INO_DIR_IOPS(sysfs_phyclass_iops, sysfs_phyclass_lookup, sysfs_phyclass_readdir);
+INO_DIR_IOPS(sysfs_phyhome_iops, sysfs_phyhome_lookup, sysfs_phyhome_readdir);
+INO_DIR_IOPS(sysfs_phy_iops, sysfs_phy_lookup, sysfs_phy_readdir);
+INO_DIR_IOPS(sysfs_block_iops, sysfs_block_lookup, sysfs_block_readdir);
+INO_DIR_IOPS(sysfs_attrdir_iops, sysfs_attrdir_lookup, sysfs_attrdir_readdir);
+INO_DIR_IOPS(sysfs_slaves_iops, sysfs_slaves_lookup, sysfs_slaves_readdir);
+INO_DIR_IOPS(sysfs_holders_iops, sysfs_holders_lookup, sysfs_holders_readdir);
+INO_DIR_IOPS(sysfs_loopdir_iops, sysfs_loopdir_lookup, sysfs_loopdir_readdir);
+INO_DIR_IOPS(sysfs_queuedir_iops, sysfs_queuedir_lookup, sysfs_queuedir_readdir);
+INO_DIR_IOPS(sysfs_blockdev_iops, sysfs_blockdev_lookup, sysfs_blockdev_readdir);
+INO_DIR_IOPS(sysfs_devroot_iops, sysfs_devroot_lookup, sysfs_devroot_readdir);
+INO_DIR_IOPS(sysfs_devblock_iops, sysfs_devblock_lookup, sysfs_devblock_readdir);
+INO_DIR_IOPS(sysfs_devchar_iops, sysfs_devchar_lookup, sysfs_devchar_readdir);
+INO_DIR_IOPS(sysfs_blkpath_iops, sysfs_blkpath_lookup, sysfs_blkpath_readdir);
+INO_DIR_IOPS(sysfs_vblock_iops, sysfs_vblock_lookup, sysfs_vblock_readdir);
+INO_DIR_IOPS(sysfs_netstat_iops, sysfs_netstat_lookup, sysfs_netstat_readdir);
+INO_DIR_IOPS(sysfs_netgrp_iops, sysfs_netgrp_lookup, sysfs_netgrp_readdir);
+INO_DIR_IOPS(sysfs_classblock_iops, sysfs_classblock_lookup, sysfs_classblock_readdir);
+INO_DIR_IOPS(sysfs_devices_iops, sysfs_devices_lookup, sysfs_devices_readdir);
+INO_DIR_IOPS(sysfs_system_iops, sysfs_system_lookup, sysfs_system_readdir);
+INO_DIR_IOPS(sysfs_cpu_iops, sysfs_cpu_lookup, sysfs_cpu_readdir);
+INO_DIR_IOPS(sysfs_fs_iops, sysfs_fs_lookup, sysfs_fs_readdir);
+INO_DIR_IOPS(sysfs_cgroup_iops, sysfs_cgroup_lookup, sysfs_cgroup_readdir);
+INO_DIR_IOPS(sysfs_pstore_iops, sysfs_pstore_lookup, sysfs_pstore_readdir);
+INO_DIR_IOPS(sysfs_bus_iops, sysfs_bus_lookup, sysfs_bus_readdir);
+INO_DIR_IOPS(sysfs_pci_iops, sysfs_pci_lookup, sysfs_pci_readdir);
+INO_DIR_IOPS(sysfs_pcidev_iops, sysfs_pcidev_lookup, sysfs_pcidev_readdir);
+INO_DIR_IOPS(sysfs_pcidrivers_iops, sysfs_pcidrivers_lookup, sysfs_pcidrivers_readdir);
+INO_DIR_IOPS(sysfs_pcidrv_iops, sysfs_pcidrv_lookup, sysfs_pcidrv_readdir);
+INO_DIR_IOPS(sysfs_pciroot_iops, sysfs_pciroot_lookup, sysfs_pciroot_readdir);
+INO_DIR_IOPS(sysfs_pcidev_entry_iops, sysfs_pcidev_entry_lookup, sysfs_pcidev_entry_readdir);
+INO_DIR_IOPS(sysfs_mm_iops, sysfs_mm_lookup, sysfs_mm_readdir);
+INO_DIR_IOPS(sysfs_firmware_iops, sysfs_firmware_lookup, sysfs_firmware_readdir);
+INO_DIR_IOPS(sysfs_memmap_iops, sysfs_memmap_lookup, sysfs_memmap_readdir);
+INO_DIR_IOPS(sysfs_mement_iops, sysfs_mement_lookup, sysfs_mement_readdir);
+INO_DIR_IOPS(sysfs_efi_iops, sysfs_efi_lookup, sysfs_efi_readdir);
+INO_DIR_IOPS(sysfs_empty_iops, sysfs_empty_lookup, sysfs_empty_readdir);
+INO_DIR_IOPS(sysfs_module_iops, sysfs_module_lookup, sysfs_module_readdir);
+INO_DIR_IOPS(sysfs_thp_iops, sysfs_thp_lookup, sysfs_thp_readdir);
+INO_DIR_IOPS(sysfs_hugepages_iops, sysfs_hugepages_lookup, sysfs_hugepages_readdir);
+INO_DIR_IOPS(sysfs_hugepages2m_iops, sysfs_hugepages2m_lookup, sysfs_hugepages2m_readdir);
 
 int sysfs_mount(vfs_mount_t *mnt, void *data)
 {

@@ -107,6 +107,8 @@ def main():
     ap.add_argument("--offset", type=lambda v: int(v, 0), default=0,
                     help="byte offset of the region inside --file")
     ap.add_argument("--all", action="store_true", help="print both slots, oldest first")
+    ap.add_argument("--ram-only", action="store_true",
+                    help="do not fall back to /proc/kcore, where Linux's own data may be")
     args = ap.parse_args()
 
     if args.file:
@@ -117,6 +119,9 @@ def main():
         try:
             raw = read_devmem(args.base)
         except OSError as e:
+            if args.ram_only:
+                print("/dev/mem: %s" % e, file=sys.stderr)
+                return 1
             print("/dev/mem: %s; trying /proc/kcore, which may show reused memory" % e,
                   file=sys.stderr)
             raw = read_kcore(args.base)

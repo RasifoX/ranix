@@ -67,9 +67,8 @@ static void k_route(route6_t *r, netdev_t *d, int kind, const in6_addr_t *dst, u
 int route6_walk(net_namespace_t *ns, int (*fn)(const route6_t *, void *), void *arg)
 {
     route6_t r;
-    netdev_t *d;
     int rc;
-    for (int i = 0; (d = net_dev_in(ns, i)) != NULL; i++) {
+    for_each_netdev(d, ns) {
         if (d->ip6_cnf.disable_ipv6) continue;   /* IPv6 off: no route through it */
         if (d == &ns->lo) {
             if (!in6_is_unspec(&d->ip6)) {
@@ -183,6 +182,11 @@ int route6_add(net_namespace_t *ns, const route6_t *nr, int mode)
     }
     for (;;) {
         uint64_t f = spin_lock_irq(&rt6_lock);
+        int no = net_routable(r.dev, ns);
+        if (no) {
+            spin_unlock_irq(&rt6_lock, f);
+            return no;
+        }
         uint32_t i;
         for (i = 0; i < ns->rt6_n; i++) {
             route6_t *e = &ns->rt6[i];
@@ -270,9 +274,10 @@ int route6_del(net_namespace_t *ns, const route6_t *want, route6_t *gone)
     return rc;
 }
 
-void route6_flush_dev(netdev_t *d)
+void route6_flush_dev(netdev_t *d) { route6_forget(d->net_ns, d); }
+
+void route6_forget(net_namespace_t *ns, netdev_t *d)
 {
-    net_namespace_t *ns = d->net_ns;
     uint64_t f = spin_lock_irq(&rt6_lock);
     for (uint32_t i = 0; i < ns->rt6_n; )
         if (ns->rt6[i].dev == d) rt6_remove(ns, i);

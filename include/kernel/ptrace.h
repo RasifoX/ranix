@@ -8,6 +8,7 @@
 /* Hooks the rest of the kernel calls into ptrace (kernel/sys/syscall_ptrace.c). */
 
 #include <kernel/proc.h>
+#include <asm/ptrace.h>   /* arch_ptrace_single_step */
 
 /* process_t.single_step */
 #define STEP_NONE  0

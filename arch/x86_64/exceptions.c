@@ -8,6 +8,7 @@
 #include <kernel/ksyms.h>
 #include <kernel/hal.h>
 #include <kernel/lib/string.h>
+#include <asm/ptrace.h>
 #include <asm/context.h>
 #include <asm/gdt.h>
 #include <asm/idt.h>
@@ -76,6 +77,41 @@ static void nmi_report(void)
 	kprintf(KERN_WARN "nmi: %u NMI%s for no known reason, going on\n", n - was, n - was == 1 ? "" : "s");
 }
 
+/* DR6 (Intel SDM vol. 3, 17.2.3): why the debug exception came. The CPU sets its
+ * bits and never clears them. */
+#define DR6_BS   (1UL << 14)      /* a single step */
+#define DR6_INIT 0xFFFF0FF0UL
+static uint64_t debug_status_take(void)
+{
+	uint64_t v;
+	__asm__ volatile("mov %%dr6, %0" : "=r"(v));
+	__asm__ volatile("mov %0, %%dr6" :: "r"(DR6_INIT));
+	return v;
+}
+
+/* si_code of an x87 or SSE exception: the flags raised that are not masked, the
+ * first of them in the order Linux looks (measured). Status and control word, or
+ * MXCSR with the masks 7 bits above the flags: Intel SDM vol. 1, 8.1.3 and
+ * 10.2.3. They are still in the registers: the kernel uses none of its own. */
+static int fpe_code(uint64_t vector)
+{
+	uint32_t mx;
+	uint16_t sw, cw;
+	if (vector == 19) {
+		__asm__ volatile("stmxcsr %0" : "=m"(mx));
+		mx &= ~(mx >> 7);
+	} else {
+		__asm__ volatile("fnstsw %0; fnstcw %1" : "=m"(sw), "=m"(cw));
+		mx = sw & ~(uint32_t)cw;
+	}
+	if (mx & 0x01) return 7;      /* FPE_FLTINV */
+	if (mx & 0x04) return 3;      /* FPE_FLTDIV */
+	if (mx & 0x08) return 4;      /* FPE_FLTOVF */
+	if (mx & 0x12) return 5;      /* FPE_FLTUND; a denormal operand too */
+	if (mx & 0x20) return 6;      /* FPE_FLTRES */
+	return 0;
+}
+
 /* The IRETQ to ring 3 faulted (exceptions_asm.S): tf holds the program's
  * registers and the fault, tf->rsp is where the refused rip, cs, rflags, rsp
  * and ss lie. Put together they are the frame of a fault the program made
@@ -99,8 +135,8 @@ void exc_dispatch(arch_context_t *ctx)
 	}
 
 	int fault_bus = 0;   /* the page fault was past a file's end: SIGBUS */
+	uint64_t cr2 = ctx->vector == 14 ? read_cr2() : 0;   /* once: a fault that sleeps leaves another task's there */
 	if (ctx->vector == 14) {
-		uint64_t cr2 = read_cr2();
 		int is_write = (ctx->error_code & (1 << 1)) != 0;
 		int is_present = (ctx->error_code & (1 << 0)) != 0;
 		/* Handle both translation faults (not present) and permission faults (COW) */
@@ -118,7 +154,8 @@ void exc_dispatch(arch_context_t *ctx)
 					spin_dump_held();
 				}
 			}
-			int fr = vm_handle_fault_irq(cr2, is_write, (ctx->rflags & 0x200) != 0);   /* IF */
+			int irqs_on = (ctx->rflags & 0x200) != 0;   /* IF */
+			int fr = (ctx->cs & 3) == 3 ? vm_user_fault(cr2, is_write, irqs_on) : vm_handle_fault_irq(cr2, is_write, irqs_on);
 			fault_bus = fr == VM_FAULT_SIGBUS;
 			if (ft0) { process_t *fc = task_current(); if (fc) { fc->ss_faults++; fc->ss_fault_ns += slowsys_ns() - ft0; } }
 			if (fr == 0) {
@@ -133,16 +170,18 @@ void exc_dispatch(arch_context_t *ctx)
 	}
 
 	/* Debug traps: single-step (#DB) or breakpoint (#BP, int3). A traced ring-3
-	 * process reports a SIGTRAP stop; a stray #DB just resumes (don't panic).
-	 * After a stop signal_dispatch comes last: what was sent to the process
-	 * meanwhile is taken before it runs on, and TF is re-armed there too. */
+	 * process stops for the SIGTRAP below as for any signal, so the tracer can
+	 * put another in its place; a step whose tracer is gone just resumes.
+	 * A program that set TF itself, or ran int1, gets the signal too. */
+	int stepped = 0;
 	if (ctx->vector == 1) {
-		if ((ctx->cs & 3) == 3 && ptrace_trap(2 /* TRAP_TRACE */)) signal_dispatch(ctx);
-		else ptrace_apply_singlestep(ctx);
-		return;
-	}
-	if (ctx->vector == 3 && (ctx->cs & 3) == 3) {
-		if (ptrace_trap(0x80 /* SI_KERNEL: int3 */)) { signal_dispatch(ctx); return; }
+		if ((ctx->cs & 3) != 3) return;
+		process_t *p = task_current();
+		stepped = debug_status_take() & DR6_BS;
+		if (stepped && (p->step_tf || p->single_step)) {
+			arch_ptrace_single_step(ctx, 0);
+			if (!p->tracer) { signal_dispatch(ctx); return; }
+		}
 	}
 
 	/* Ring-3 fault: the program's signal, which is the end of it without a handler */
@@ -152,18 +191,20 @@ void exc_dispatch(arch_context_t *ctx)
 		uint64_t addr = 0;
 		switch (ctx->vector) {
 		case 0:  sig = SIGFPE;  code = 1 /* FPE_INTDIV */;  addr = ctx->rip; break;
-		case 3:  sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = ctx->rip; break;
+		case 1:  sig = SIGTRAP; code = stepped ? 2 /* TRAP_TRACE */ : 1 /* TRAP_BRKPT */; addr = ctx->rip; break;
+		case 3:  sig = SIGTRAP; break;
 		case 6:  sig = SIGILL;  code = 2 /* ILL_ILLOPN */;  addr = ctx->rip; break;
-		case 14: addr = read_cr2();
+		case 14: addr = cr2;
 		         code = vm_segv_code(p->vm, addr, (ctx->error_code & 1) != 0);
 		         if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }   /* past a file's end */
 		         break;
 		case 16: case 19:
-		         sig = SIGFPE;  code = 7 /* FPE_FLTINV */;  addr = ctx->rip; break;
-		case 17: sig = SIGBUS;  code = 1 /* BUS_ADRALN */;  addr = ctx->rip; break;
+		         sig = SIGFPE;  code = fpe_code(ctx->vector); addr = ctx->rip; break;
+		case 11: case 12: sig = SIGBUS; break;
+		case 17: sig = SIGBUS;  code = 1 /* BUS_ADRALN */; break;
 		default: break;
 		}
-		if (task_fault_fatal(sig)) {
+		if (!(p->tracer && sig == SIGTRAP) && task_fault_fatal(sig)) {   /* a debugger's are no fault */
 			kprintf(KERN_WARN "fault: %s pid=%d (%s) rip=0x%llx vec=%d err=0x%llx\n",
 			        sig_fault_label(sig), (int)p->pid, p->name, ctx->rip, (int)ctx->vector, ctx->error_code);
 			if (ctx->vector == 14)

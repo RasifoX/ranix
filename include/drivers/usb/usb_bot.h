@@ -24,7 +24,9 @@ typedef struct usb_bot_ops {
 	/* the endpoint after an error: halt cleared on both sides, toggle reset */
 	void (*recover)(struct usb_bot *b, int in, int stalled);
 	/* Bulk-Only Mass Storage Reset and both endpoints' halts cleared */
-	void (*reset)(struct usb_bot *b);
+	int  (*reset)(struct usb_bot *b);       /* 0, or -1: the device did not take it */
+	/* its port reset, the device addressed and configured as before; NULL: cannot */
+	int  (*restart)(struct usb_bot *b);
 	/* the controller's lock: every transfer and its enumeration hold it */
 	void (*lock)(void);
 	void (*unlock)(void);
@@ -34,13 +36,19 @@ typedef struct usb_bot_ops {
 typedef struct usb_bot {
 	const usb_bot_ops_t *ops;
 	void     *hc;               /* the controller's device */
-	uint8_t  *cmd;              /* CBW at 0, CSW at 64: 128 bytes, DMA-able */
+	uint8_t  *cmd;              /* CBW at 0, CSW at 64, sense at 96: 128 bytes, DMA-able */
 	uint64_t  cmd_phys;
 	uint8_t  *data;             /* the data stage */
 	uint64_t  data_phys;
 	uint8_t   write_back;       /* a volatile write cache, on (mode page 8) */
 	uint32_t  data_max;         /* its size, a multiple of 4096 */
 	uint32_t  tag, blk;
+	uint32_t  failed;           /* transfers lost in a row */
+	uint16_t  lost_code;        /* how the last one ended: the controller's code, 0: no answer at all */
+	uint16_t  mbit;             /* its port's speed, 0: not known */
+	uint8_t   given_up;         /* commands given up in a row */
+	uint8_t   dead;             /* it did not come back: commands fail at once */
+	uint64_t  said;             /* when the log last had one, usb_now() */
 	uint32_t  wait_ms;          /* bulk's time limit for a slow command; 0: the controller's own */
 	char      serial[48];
 	struct usb_bot_disk *disk;  /* the block device it backs, NULL if none */

@@ -96,7 +96,8 @@ struct domain {
 	uint8_t               quiet;        /* its device was made quiet (ops->quiet) after the last instance */
 	volatile uint32_t     fail_starts;  /* test kernels: so many starts fail */
 	volatile uint32_t     interrupt;    /* test kernels: the next interrupt that finds a task inside ends it */
-	vm_space_t           *vs;           /* the instance's address space */
+	vm_space_t           *vs;           /* the address space outside, from before the first instance there until one runs inside */
+	uint64_t              entry;        /* the image's */
 	grant_t              *grants;
 	const domain_ops_t   *ops;
 	void                 *priv;
@@ -104,7 +105,7 @@ struct domain {
 	uint64_t              grant_va;     /* where the next grant goes */
 	uint64_t              up_ns, down_ns, retry_ns;
 	uint32_t              strikes;      /* instances in a row that died young */
-	uint32_t              starts, stops;
+	uint32_t              starts, stops, spaces;      /* spaces: address spaces made for it */
 	uint32_t              back_us;      /* the last stop to running again */
 	uint32_t              quiet_us, load_us, init_us;   /* of that: its device made quiet, the image loaded, its first operation */
 	uint64_t              calls;
@@ -274,8 +275,40 @@ static int instance_zero_pages(vm_space_t *vs, const domain_image_t *img)
 	return 0;
 }
 
-/* A fresh address space for d: its image, the port's stack, the boot page and
- * the grants. Port held. */
+/* len bytes of the instance's own at va, whatever rights it has there: from the
+ * image, or zeroed when from is NULL. 0, or -EFAULT: a page is not there. */
+static int instance_write(vm_space_t *vs, uint64_t va, const unsigned char *from, uint64_t len)
+{
+	for (uint64_t n; len; va += n, len -= n) {
+		uint64_t off = va & (PAGE_SIZE - 1), pa = arch_vm_get_paddr(vs->root, va - off);
+		n = PAGE_SIZE - off < len ? PAGE_SIZE - off : len;
+		if (!pa) return -EFAULT;
+		unsigned char *to = (unsigned char *)PHYS_TO_VIRT(pa) + off;
+		if (from) { memcpy(to, from, n); from += n; }
+		else memset(to, 0, n);
+	}
+	return 0;
+}
+
+/* The address space of the instance before, as a new one finds it: what it could
+ * write is written anew. It takes no memory: the driver of the disk that memory
+ * would be freed to starts this way too. */
+static int instance_again(domain_t *d)
+{
+	const elf64_hdr_t *h = (const void *)d->img->elf;
+	const elf64_phdr_t *ph = (const void *)(d->img->elf + h->phoff);
+	int r = instance_write(d->vs, STACK_TOP - STACK_PAGES * PAGE_SIZE, NULL, STACK_PAGES * PAGE_SIZE);
+	for (int i = 0; i < h->phnum && !r; i++) {
+		if (ph[i].type != PT_LOAD || !(ph[i].flags & ELF_PF_W)) continue;
+		r = instance_write(d->vs, ph[i].vaddr, d->img->elf + ph[i].offset, ph[i].filesz);
+		if (!r) r = instance_write(d->vs, ph[i].vaddr + ph[i].filesz, NULL, ph[i].memsz - ph[i].filesz);
+	}
+	d->port.pc = d->entry;
+	return r;
+}
+
+/* An address space for d: its image, the port's stack, the boot page and the
+ * grants. The port held, or nothing of d outside. */
 static int instance_load(domain_t *d)
 {
 	int r = -ENOMEM;
@@ -298,7 +331,8 @@ static int instance_load(domain_t *d)
 		b->grant[b->ngrants++] = m->g;
 	}
 	d->vs = vs;
-	d->port.pc = ei.entry;
+	d->spaces++;
+	d->port.pc = d->entry = ei.entry;
 	d->port.sp = STACK_TOP;
 	return 0;
 fail:
@@ -319,8 +353,8 @@ static void instance_stopped(domain_t *d)
 	d->state = DOM_STOPPED;
 }
 
-/* Nothing runs d's image any more: first its device stops reaching memory, then
- * the address space goes. Once for an instance. Port held. */
+/* Nothing runs d's image any more: its device stops reaching memory. Once for an
+ * instance. Port held. */
 static void instance_drop(domain_t *d)
 {
 	uint64_t t0 = mono_ns();
@@ -329,7 +363,6 @@ static void instance_drop(domain_t *d)
 		d->quiet_us = (uint32_t)((mono_ns() - t0) / 1000);
 	}
 	d->quiet = 1;
-	if (d->vs) { vm_destroy(d->vs); d->vs = NULL; }
 }
 
 /* The first operation of an instance, wherever it runs. Port held. */
@@ -340,7 +373,7 @@ static long instance_init(domain_t *d)
 	d->quiet = 0;
 	if (d->fail_starts) { d->fail_starts--; return -EIO; }
 	uint64_t t0 = mono_ns();
-	long r = d->inside ? 0 : instance_load(d);
+	long r = d->inside ? 0 : d->vs ? instance_again(d) : instance_load(d);
 	if (r) return r;
 	uint64_t t1 = mono_ns();
 	d->starts++;
@@ -423,12 +456,59 @@ static int domaind_make(void)
 
 /* ── the kernel's side ────────────────────────────────────── */
 
+/* A file's program headers and every number in them this file or the loader goes
+ * by, before anything of it is used: an image of domain/domain.lds's shape */
+#define IMAGE_MAX        (16ULL << 20)              /* of memory, from ARCH_USER_CODE_BASE on */
+static const elf64_phdr_t *image_headers(const unsigned char *elf, size_t len)
+{
+	const elf64_hdr_t *h = (const void *)elf;
+	if (len < sizeof *h || memcmp(h->magic, "\177ELF", 4) != 0 || h->class != ELF_CLASS64 || h->data != ELF_LSB ||
+	    h->type != ET_EXEC || h->machine != ARCH_ELF_MACHINE || h->phentsize != sizeof(elf64_phdr_t) ||
+	    !h->phnum || h->phnum > 16 || h->phoff > len || len - h->phoff < h->phnum * sizeof(elf64_phdr_t)) return NULL;
+	const elf64_phdr_t *ph = (const void *)(elf + h->phoff);
+	int code = 0;
+	for (int i = 0; i < h->phnum; i++) {
+		if (ph[i].filesz > len || ph[i].offset > len - ph[i].filesz) return NULL;
+		if (ph[i].type == PT_INTERP) return NULL;
+		if (ph[i].type != PT_LOAD) continue;
+		if (ph[i].vaddr < ARCH_USER_CODE_BASE || ph[i].memsz > IMAGE_MAX || ph[i].filesz > ph[i].memsz ||
+		    ph[i].vaddr - ARCH_USER_CODE_BASE > IMAGE_MAX - ph[i].memsz) return NULL;
+		if ((ph[i].flags & ELF_PF_X) && h->entry >= ph[i].vaddr && h->entry < ph[i].vaddr + ph[i].filesz) code = 1;
+	}
+	return code ? ph : NULL;
+}
+
+int domain_driver_read(const unsigned char *elf, size_t len, dom_driver_t *out)
+{
+	static const char owner[8] = DOM_NOTE_NAME;
+	const elf64_phdr_t *ph = image_headers(elf, len);
+	if (!ph) return -ENOEXEC;
+	for (int i = 0; i < ((const elf64_hdr_t *)elf)->phnum; i++) {
+		struct { uint32_t namesz, descsz, type; char owner[8]; } n;
+		if (ph[i].type != PT_NOTE || ph[i].filesz < sizeof n + sizeof *out) continue;
+		memcpy(&n, elf + ph[i].offset, sizeof n);
+		if (n.namesz != sizeof DOM_NOTE_NAME || n.type != DOM_NOTE_DRIVER || n.descsz != sizeof *out ||
+		    memcmp(n.owner, owner, sizeof owner) != 0) continue;
+		memcpy(out, elf + ph[i].offset + sizeof n, sizeof *out);
+		if (out->abi != DOM_ABI || !out->name[0] || out->name[sizeof out->name - 1]) return -ENOEXEC;
+		for (const char *c = out->name; *c; c++)
+			if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-')) return -ENOEXEC;
+		return 0;
+	}
+	return -ENOEXEC;
+}
+
 domain_t *domain_new(const char *name, const char *image)
 {
 	const domain_image_t *img = NULL;
 	for (size_t i = 0; i < sizeof domain_images / sizeof domain_images[0]; i++)
 		if (strcmp(domain_images[i].name, image) == 0) img = &domain_images[i];
-	if (!img || domaind_make() != 0) return NULL;
+	return img ? domain_new_from(name, img) : NULL;
+}
+
+domain_t *domain_new_from(const char *name, const domain_image_t *img)
+{
+	if (domaind_make() != 0) return NULL;
 	domain_t *d = kmalloc(sizeof *d);
 	if (!d) return NULL;
 	memset(d, 0, sizeof *d);
@@ -442,6 +522,7 @@ domain_t *domain_new(const char *name, const char *image)
 void domain_free(domain_t *d)
 {
 	if (!d) return;
+	if (d->vs) vm_destroy(d->vs);
 	for (grant_t *m = d->grants, *next; m; m = next) {
 		next = m->next;
 		if (m->order >= 0) buddy_free(m->phys, m->order);
@@ -489,8 +570,11 @@ void domain_set_ops(domain_t *d, const domain_ops_t *ops, void *priv)
 
 void domain_place(domain_t *d, int inside)
 {
-	if (d->state == DOM_NEW) d->inside = inside && d->ops && d->ops->inside;
+	if (d->state != DOM_NEW) return;
+	d->inside = inside && d->ops && d->ops->inside;
 }
+
+int domain_prepare(domain_t *d) { return d->vs ? 0 : instance_load(d); }
 
 int domain_inside(const domain_t *d) { return d->inside; }
 
@@ -511,7 +595,10 @@ int domain_start(domain_t *d)
 		if (d->state != DOM_RUNNING) domaind_kick();   /* the next tries are domaind's */
 	}
 	while (d->state == DOM_STOPPED && d->strikes < START_TRIES) task_sleep_until(kernel_ticks + 1);
-	return d->state == DOM_RUNNING ? 0 : -ENODEV;
+	if (d->state != DOM_RUNNING) return -EIO;
+	/* it runs inside: only now is it sure that nobody goes back outside, where a start takes no memory */
+	if (d->inside && d->vs) { vm_destroy(d->vs); d->vs = NULL; }
+	return 0;
 }
 
 void domain_stop(domain_t *d)
@@ -523,6 +610,8 @@ void domain_stop(domain_t *d)
 	port_drop(&d->port);
 	while (d->port.wanted) task_sleep_until(kernel_ticks + 1);   /* domaind, come to start it: it finds it new, and goes */
 }
+
+void domain_worked(domain_t *d) { if (d->strikes) d->strikes = 0; }
 
 void domain_reject(domain_t *d, const char *what)
 {
@@ -578,6 +667,7 @@ int domains_report(char *buf, size_t sz)
 		kout_s(&o, " state=");    kout_s(&o, st[d->state]);
 		kout_s(&o, " starts=");   kout_u(&o, d->starts);
 		kout_s(&o, " stops=");    kout_u(&o, d->stops);
+		kout_s(&o, " spaces=");   kout_u(&o, d->spaces);
 		kout_s(&o, " calls=");    kout_u(&o, d->calls);
 		kout_s(&o, " back_us=");  kout_u(&o, d->back_us);
 		kout_s(&o, " quiet_us="); kout_u(&o, d->quiet_us);
@@ -603,9 +693,14 @@ int domains_report(char *buf, size_t sz)
 	return (int)o.len;
 }
 
-static int (*mover)(const char *name, int out);
+static int (*movers[4])(const char *name, int out);
 
-void domains_set_mover(int (*fn)(const char *name, int out)) { mover = fn; }
+void domains_add_mover(int (*fn)(const char *name, int out))
+{
+	size_t i = 0;
+	while (i < sizeof movers / sizeof movers[0] - 1 && movers[i]) i++;
+	movers[i] = fn;
+}
 
 long domains_command(const char *cmd, size_t len)
 {
@@ -619,7 +714,9 @@ long domains_command(const char *cmd, size_t len)
 	if (len && cmd[len - 1] == '\n') len--;
 	int out = len == 3 && memcmp(cmd, "out", 3) == 0;
 	if (!out && !(len == 2 && memcmp(cmd, "in", 2) == 0)) return -EINVAL;
-	return mover ? mover(name, out) : -ENODEV;
+	int r = -ENODEV;
+	for (size_t i = 0; i < sizeof movers / sizeof movers[0] && movers[i] && r == -ENODEV; i++) r = movers[i](name, out);
+	return r;
 }
 
 /* ── tests (userspace/test_domain.c, test_nicmove.c) ──────── */

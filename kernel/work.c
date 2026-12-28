@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* Work queues, and kernel threads with an argument (include/kernel/work.h). */
+#include <kernel/export.h>
 #include <kernel/work.h>
 #include <kernel/hal.h>
 #include <kernel/irq.h>
@@ -19,6 +20,7 @@ int may_sleep(void)
 	process_t *t = task_current();
 	return t && t->pid && sched_running_now() && irq_enabled() && !in_irq_ctx() && spin_held_count() == 0;
 }
+EXPORT(may_sleep);
 
 void ksleep_ms(unsigned ms)
 {
@@ -28,6 +30,7 @@ void ksleep_ms(unsigned ms)
 		else cpu_relax();
 	}
 }
+EXPORT(ksleep_ms);
 
 /* ---- threads ---- */
 
@@ -66,6 +69,7 @@ int kthread_run(const char *name, void (*fn)(void *arg), void *arg)
 	kfree(s);
 	return -ENOMEM;
 }
+EXPORT_STAY(kthread_run);
 
 /* ---- queues ---- */
 
@@ -79,6 +83,7 @@ void workq_init(workq_t *q)
 	wait_queue_init(&q->done);
 	q->started = 0;
 }
+EXPORT(workq_init);
 
 /* what is due moves to ready; the next time, or 0 when nothing waits for one */
 static uint64_t due_now(workq_t *q)
@@ -143,6 +148,7 @@ void workq_start(workq_t *q, const char *name, int threads)
 	q->started = 1;
 	while (threads-- > 0) kthread_run(name, worker, q);
 }
+EXPORT_STAY(workq_start);
 
 int work_queue(workq_t *q, work_t *w)
 {
@@ -158,6 +164,7 @@ int work_queue(workq_t *q, work_t *w)
 	spin_unlock_irq(&q->lock, f);
 	return r;
 }
+EXPORT(work_queue);
 
 int work_queue_after(workq_t *q, work_t *w, uint64_t ns)
 {
@@ -209,3 +216,4 @@ int work_cancel_sync(work_t *w)
 		sleep_on_locked_until(&q->done, &q->lock, f, kernel_ticks + TIMER_HZ);
 	}
 }
+EXPORT(work_cancel_sync);

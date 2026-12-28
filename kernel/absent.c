@@ -9,6 +9,7 @@
  * one. So no caller asks whether a part is there. */
 #include <drivers/usb/ehci_route.h>
 #include <drivers/usb/uhci.h>
+#include <kernel/binfmt_misc.h>
 #include <kernel/block.h>
 #include <kernel/board.h>
 #include <kernel/claim.h>
@@ -52,11 +53,13 @@ WEAK int drm_sysfs_platform(void) { return 0; }
 WEAK void rtw8723_init(void) {}
 WEAK void mt7922_init(void) {}
 WEAK void wifi_hwsim_init(void) {}
+WEAK void wifi_moved(struct netdev *d) { (void)d; }
 WEAK wiphy_t *wiphy_get(int idx) { (void)idx; return NULL; }
 WEAK void genl_request(struct socket *s, const genl_nlhdr_t *h, const uint8_t *body, uint32_t blen)
 {
 	(void)s; (void)h; (void)body; (void)blen;
 }
+WEAK void genl_port_gone(const struct socket *s) { (void)s; }
 
 /* SOUND */
 WEAK void hda_init(void) {}
@@ -71,8 +74,14 @@ WEAK struct vfs_inode *power_supply_sysfs_root(void) { return NULL; }
 WEAK vfs_inode_t *thermal_sysfs_file(void)   { return NULL; }
 WEAK vfs_inode_t *casper_ec_sysfs_file(void) { return NULL; }
 
+/* BINFMT_MISC */
+WEAK int binfmt_misc_active;
+WEAK int binfmt_misc_find(const char *head, const char *path, binfmt_misc_t *u) { (void)head; (void)path; (void)u; return 0; }
+WEAK void binfmt_misc_register(void) {}
+
 /* FS_NTFS */
 WEAK void ntfs_register(void) {}
+WEAK void fuse_register(void) {}
 
 /* RESCUE. A restart asked with SysRq must still happen; nothing syncs first. */
 WEAK void rescue_init(void) {}
@@ -112,6 +121,7 @@ WEAK int nf_filter(const nf_pkt_t *p) { (void)p; return NF_ACCEPT; }
 WEAK int nf_ctl_set(const char *line, size_t len) { (void)line; (void)len; return -ENOPROTOOPT; }
 WEAK int nf_ctl_dump(char *buf, size_t cap) { (void)buf; (void)cap; return -ENOPROTOOPT; }
 WEAK int nat_ctl_line(const char *line, size_t len) { (void)line; (void)len; return -ENOPROTOOPT; }
+WEAK int nat_ctl(netdev_t *dev, int on) { (void)dev; return on ? -ENOPROTOOPT : 0; }
 WEAK int nat_out(netdev_t *out, skb_t *skb) { (void)out; (void)skb; return 0; }
 WEAK int nat_in(netdev_t *dev, skb_t *skb) { (void)dev; (void)skb; return 0; }
 
@@ -160,6 +170,9 @@ WEAK void scsi_bsg_register(struct block_device *bd) { (void)bd; }
 WEAK void e1000_init(void) {}
 WEAK void rtl8168_init(void) {}
 
+/* IWX */
+WEAK void iwx_init(void) {}
+
 /* BOOT_SPLASH */
 WEAK int  splash_wanted(void) { return 0; }
 WEAK void splash_init(fb_info_t *fb) { (void)fb; }
@@ -201,8 +214,10 @@ WEAK long sys_kexec_file_load(int kernel_fd, int initrd_fd, unsigned long cmdlin
 	return -ENOSYS;
 }
 WEAK int  arch_kexec_supported(void) { return 0; }
+WEAK void kexec_quiesce_register(void (*fn)(void)) { (void)fn; }
 WEAK int  kexec_loaded(void)  { return 0; }
 WEAK long kexec_execute(void) { return -ENOSYS; }
+WEAK long kexec_prepare(void) { return -ENOSYS; }
 
 /* SECURITY_LANDLOCK */
 WEAK long sys_landlock(int which, long a0, long a1, long a2, long a3)

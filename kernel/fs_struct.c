@@ -16,11 +16,13 @@ static fs_path_t slash_path = { .ref = -1, .s = "/" };
 /* pid 1 inherits umask 022 from here; 0 would make every file world-writable */
 fs_struct_t init_fs = { .users = 1, .lock = SPINLOCK_INIT, .cwd = &slash_path, .umask = 022 };
 
-static fs_path_t *path_new(const char *s, size_t n)
+/* dir: a reference the new path takes */
+static fs_path_t *path_new(vfs_file_t *dir, const char *s, size_t n)
 {
 	fs_path_t *c = kmalloc(sizeof(*c) + n + 1);
 	if (!c) return NULL;
 	c->ref = 1;
+	c->dir = dir;
 	memcpy(c->s, s, n);
 	c->s[n] = '\0';
 	return c;
@@ -32,20 +34,23 @@ static fs_path_t *path_hold(fs_path_t *c)
 	return c;
 }
 
-/* path as a cwd; NULL: *e says why */
-static fs_path_t *cwd_new(const char *path, int *e)
+/* dir, called path, as a cwd; NULL: *e says why, and dir is let go */
+static fs_path_t *cwd_new(vfs_file_t *dir, const char *path, int *e)
 {
 	size_t n = strlen(path);
-	*e = -ENAMETOOLONG;
-	if (n + 1 > PATH_MAX) return NULL;
-	*e = -ENOMEM;
-	return n == 1 && path[0] == '/' ? &slash_path : path_new(path, n);
+	if (!dir && n == 1 && path[0] == '/') return &slash_path;
+	fs_path_t *c = n + 1 > PATH_MAX ? NULL : path_new(dir, path, n);
+	*e = n + 1 > PATH_MAX ? -ENAMETOOLONG : -ENOMEM;
+	if (!c) fput(dir);
+	return c;
 }
 
 void fs_path_put(fs_path_t *c)
 {
 	if (!c || c->ref < 0) return;
-	if (__atomic_sub_fetch(&c->ref, 1, __ATOMIC_ACQ_REL) == 0) kfree(c);
+	if (__atomic_sub_fetch(&c->ref, 1, __ATOMIC_ACQ_REL) != 0) return;
+	fput(c->dir);
+	kfree(c);
 }
 
 fs_struct_t *fs_new(void)
@@ -68,6 +73,7 @@ fs_struct_t *fs_copy(fs_struct_t *old)
 	fs->cwd   = path_hold(old->cwd);
 	fs->root  = old->root;      /* held by old: one more holder */
 	vfs_root_dup(fs->root);
+	fs->root_dir = vfs_file_hold(old->root_dir);
 	fs->umask = old->umask;
 	spin_unlock_irq(&old->lock, f);
 	return fs;
@@ -103,6 +109,7 @@ void fs_put(fs_struct_t *fs)
 	spin_unlock_irq(&fs->lock, f);
 	if (!last) return;
 	fs_path_put(fs->cwd);
+	fput(fs->root_dir);
 	vfs_root_put(fs->root);
 	kfree(fs);
 }
@@ -116,10 +123,10 @@ fs_path_t *fs_cwd_get(fs_struct_t *fs)
 	return c;
 }
 
-int fs_set_cwd(fs_struct_t *fs, const char *path)
+int fs_set_cwd(fs_struct_t *fs, vfs_file_t *dir, const char *path)
 {
 	int e;
-	fs_path_t *c = cwd_new(path, &e);
+	fs_path_t *c = cwd_new(dir, path, &e);
 	if (!c) return e;
 	uint64_t f = spin_lock_irq(&fs->lock);
 	fs_path_t *old = fs->cwd;
@@ -129,17 +136,20 @@ int fs_set_cwd(fs_struct_t *fs, const char *path)
 	return 0;
 }
 
-int fs_set_root(fs_struct_t *fs, void *root, const char *cwd)
+int fs_set_root(fs_struct_t *fs, void *root, vfs_file_t *root_dir, vfs_file_t *dir, const char *cwd)
 {
 	int e;
-	fs_path_t *c = cwd_new(cwd, &e);
-	if (!c) return e;
+	fs_path_t *c = cwd_new(dir, cwd, &e);
+	if (!c) { fput(root_dir); return e; }
 	uint64_t f = spin_lock_irq(&fs->lock);
 	void *was = fs->root;
+	vfs_file_t *was_dir = fs->root_dir;
 	fs_path_t *old = fs->cwd;
 	fs->root = root;
+	fs->root_dir = root_dir;
 	fs->cwd  = c;
 	spin_unlock_irq(&fs->lock, f);
+	fput(was_dir);
 	vfs_root_put(was);
 	fs_path_put(old);
 	return 0;
@@ -149,6 +159,18 @@ void *fs_root_of(struct process *p)
 {
 	process_t *t = (process_t *)p;
 	return t && t->fs ? t->fs->root : NULL;
+}
+
+void *fs_root_get(struct process *p, uint32_t *mnt)
+{
+	fs_struct_t *fs = p ? ((process_t *)p)->fs : NULL;
+	*mnt = 0;
+	if (!fs || !fs->root) return NULL;
+	uint64_t f = spin_lock_irq(&fs->lock);   /* a sibling's chroot lets go of root_dir */
+	void *root = fs->root;
+	*mnt = vfs_file_walked_mnt(fs->root_dir);
+	spin_unlock_irq(&fs->lock, f);
+	return root;
 }
 
 mode_t fs_umask_of(struct process *p)
@@ -167,8 +189,55 @@ fs_struct_t *fs_of_task(struct process *p)
 	return fs;
 }
 
-/* fs's cwd at or under old moves to the same place under new. A chdir in
- * between wins: the swap happens only if the cwd is still the one looked at. */
+/* dir (a reference given), called s, becomes the cwd of fs, unless a chdir put
+ * another in place of c meanwhile. */
+static void cwd_swap(fs_struct_t *fs, fs_path_t *c, vfs_file_t *dir, const char *s, size_t n)
+{
+	fs_path_t *nc = path_new(dir, s, n);
+	if (!nc) { fput(dir); return; }
+	uint64_t f = spin_lock_irq(&fs->lock);
+	int swapped = fs->cwd == c;
+	if (swapped) fs->cwd = nc;
+	spin_unlock_irq(&fs->lock, f);
+	fs_path_put(swapped ? c : nc);   /* the fs's reference, or the only one */
+}
+
+/* dir (a reference given) holds the root of fs open in place of was, unless another
+ * root came meanwhile. */
+static void root_swap(fs_struct_t *fs, vfs_file_t *was, vfs_file_t *dir, const void *root)
+{
+	uint64_t f = spin_lock_irq(&fs->lock);
+	int swapped = fs->root_dir == was && fs->root == root;
+	if (swapped) fs->root_dir = dir;
+	spin_unlock_irq(&fs->lock, f);
+	fput(swapped ? was : dir);
+}
+
+void fs_settle(fs_struct_t *fs)
+{
+	fs_path_t *c = fs_cwd_get(fs);
+	const void *root = fs ? fs->root : NULL;
+	int bare = root && !fs->root_dir;
+	vfs_file_t *dir;
+	if (fs && (bare || !c->dir) && vfs_open_dir("/", &dir) == 0) {
+		if (bare) root_swap(fs, NULL, vfs_file_hold(dir), root);
+		if (c->dir) fput(dir);
+		else cwd_swap(fs, c, dir, c->s, strlen(c->s));
+	}
+	fs_path_put(c);
+}
+
+void fs_enter_mnt_ns(fs_struct_t *fs, const mnt_namespace_t *ns)
+{
+	fs_path_t *c = fs_cwd_get(fs);
+	vfs_file_t *dir = c->dir ? vfs_dir_reopen(c->dir, ns) : NULL;
+	if (dir) cwd_swap(fs, c, dir, c->s, strlen(c->s));
+	fs_path_put(c);
+	dir = fs->root_dir ? vfs_dir_reopen(fs->root_dir, ns) : NULL;   /* fs is the new table's task's own */
+	if (dir) root_swap(fs, fs->root_dir, dir, fs->root);
+}
+
+/* fs's cwd at or under old is called by its place under new from now on. */
 static void fs_rename_one(fs_struct_t *fs, const char *old, size_t on, const char *new)
 {
 	fs_path_t *c = fs_cwd_get(fs);
@@ -177,28 +246,18 @@ static void fs_rename_one(fs_struct_t *fs, const char *old, size_t on, const cha
 	size_t nn = strlen(new), rest = strlen(s + on);
 	if (nn == 1 && new[0] == '/' && rest) nn = 0;   /* under "/": no doubled slash */
 	char *buf = nn + rest + 1 <= PATH_MAX ? kmalloc(nn + rest + 1) : NULL;
-	fs_path_t *nc = NULL;
 	if (buf) {
 		memcpy(buf, new, nn);
 		memcpy(buf + nn, s + on, rest + 1);
-		nc = path_new(buf, nn + rest);
+		cwd_swap(fs, c, vfs_file_hold(c->dir), buf, nn + rest);
 		kfree(buf);
 	}
-	if (nc) {
-		uint64_t f = spin_lock_irq(&fs->lock);
-		int swapped = fs->cwd == c;
-		if (swapped) fs->cwd = nc;
-		spin_unlock_irq(&fs->lock, f);
-		if (swapped) fs_path_put(c);   /* the fs's reference */
-		else         fs_path_put(nc);
-	}
-	fs_path_put(c);                    /* ours */
+	fs_path_put(c);
 }
 
-/* A task's cwd is kept as a path, so after directory old is renamed to new
- * (both as tasks under root see them) a task at or under old is moved along,
- * as it would be on Linux, where the cwd is the directory itself. Tasks with
- * another root name these directories differently and are left alone. */
+/* getcwd's answer follows a rename of directory old to new (both as tasks under
+ * root see them); the cwd itself is the directory, and goes with it anyway.
+ * Tasks with another root name these directories differently and are left alone. */
 static void fs_move_cwds_in(void *root, const void *mnt_ns, const char *old, const char *new)
 {
 	size_t on = strlen(old);
@@ -220,11 +279,8 @@ void fs_rename_cwds(void *root, const char *old, const char *new)
 	fs_move_cwds_in(root, NULL, old, new);
 }
 
-/* mount(MS_MOVE): on Linux a cwd inside the moved mount is that mount's
- * directory and goes with it. Here the cwd is a path, so the tasks of that
- * mount namespace at or under the old place are renamed to the new one, as
- * after a directory rename. systemd up to v253 relies on it: chdir into its
- * staged root, move that onto "/", chroot("."). */
+/* mount(MS_MOVE): the same for the tasks of that mount namespace whose cwd is
+ * in the mount that moved. */
 void fs_move_cwds(void *root, const void *mnt_ns, const char *old, const char *new)
 {
 	fs_move_cwds_in(root, mnt_ns, old, new);

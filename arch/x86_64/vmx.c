@@ -183,6 +183,15 @@ void vmx_cpu_reset(int cpu)
 	if (percpu_present(cpu)) per_cpu(vmx_live, cpu) = 0;
 }
 
+/* Out of VMX operation: in it a CPU does not take INIT, which the next kernel
+ * (kexec) starts it with. */
+void vmx_cpu_leave(int cpu)
+{
+	if (!percpu_present(cpu) || !per_cpu(vmx_live, cpu)) return;
+	__asm__ volatile("vmxoff" ::: "cc", "memory");
+	per_cpu(vmx_live, cpu) = 0;
+}
+
 /* Put this CPU in VMX operation if it is not yet. Interrupts are off. */
 static int vmx_cpu_on(int cpu)
 {

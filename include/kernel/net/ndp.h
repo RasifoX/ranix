@@ -15,6 +15,8 @@
 int  ndp_lookup(netdev_t *dev, const in6_addr_t *ip6, uint8_t *mac_out);
 void ndp_hold(netdev_t *dev, const in6_addr_t *ip6, skb_t *skb);   /* waits for ip6's address, then leaves */
 
+void ndp_forget_dev(netdev_t *dev);   /* its carrier went, or it goes away */
+
 /* Send a Router Solicitation (ff02::2) to prompt the router's advertisement. */
 void ndp_send_rs(netdev_t *dev);
 

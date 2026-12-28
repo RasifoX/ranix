@@ -71,6 +71,7 @@ typedef struct exfat_fs {
 	uint32_t root_clus;
 	uint32_t used;                    /* clusters in use, exact */
 	uint32_t next_free;               /* where the next search for a free cluster starts */
+	int      marked;                  /* the dirty bit is on the disk: set before the first write */
 	uint16_t vol_flags;               /* VolumeFlags as found: the bits we do not own stay */
 	uint16_t *upcase;                 /* 65536 entries */
 	uint32_t fc_idx;                  /* one cached sector of the FAT */
@@ -102,6 +103,7 @@ typedef struct exfat_node {
 	uint32_t opens;
 	int64_t  mt_s, at_s, cr_s, ct_s;  /* modify, access, create (disk) and change (memory only) time */
 	uint32_t mt_ns, cr_ns, ct_ns;
+	vfs_turn_t turn;                  /* of what moves its end, on every vfs_inode too */
 } exfat_node_t;
 
 /* A vfs_inode of ours: the VFS frees it with kfree, so it comes first. */
@@ -146,9 +148,20 @@ static int clus_ok(const exfat_fs_t *fs, uint32_t c) { return c >= 2 && c < fs->
 
 static int rd_sec(exfat_fs_t *fs, uint64_t lba, uint8_t *buf) { return block_read(fs->bdev, lba, buf, 1) ? -EIO : 0; }
 
+static void boot_update(exfat_fs_t *fs, int dirty);
+
+/* Before the first write: dirty until a clean unmount. */
+static void vol_mark(exfat_fs_t *fs)
+{
+	if (fs->marked) return;
+	fs->marked = 1;
+	boot_update(fs, 1);
+}
+
 static int wr_sec(exfat_fs_t *fs, uint64_t lba, const uint8_t *buf)
 {
 	if (fs->ro) return -EROFS;
+	vol_mark(fs);
 	int r = block_write(fs->bdev, lba, buf, 1);
 	if (!r) task_io_dirtied(512);
 	return r == 0 ? 0 : r < 0 ? r : -EIO;
@@ -541,6 +554,7 @@ static vfs_inode_t *node_vnode(exfat_node_t *n)
 	vi->priv_static = 1;          /* the node is shared: exfat_release lets go of it, not kfree */
 	vi->iops     = &exfat_iops;
 	vi->fops     = n->is_dir ? NULL : &exfat_file_fops;
+	vi->turn     = n->is_dir ? NULL : &n->turn;
 	uint64_t f = spin_lock_irq(&n->fs->vn_lock);
 	vn->next = n->vnodes; n->vnodes = vn;
 	spin_unlock_irq(&n->fs->vn_lock, f);
@@ -755,6 +769,7 @@ static int zero_clus(exfat_fs_t *fs, uint32_t c)
 	int r = fs->ro ? -EROFS : 0;
 	while (!r && done < secs) {
 		uint32_t k = secs - done < 16 ? secs - done : 16;
+		vol_mark(fs);
 		r = block_write(fs->bdev, clus_lba(fs, c) + done, z, k) ? -EIO : 0;
 		done += k;
 	}
@@ -1041,6 +1056,7 @@ static ssize_t data_wr(exfat_node_t *n, uint64_t pos, const uint8_t *src, size_t
 		if (src) memcpy(scratch + off, src + done, (size_t)span);
 		else memset(scratch + off, 0, (size_t)span);
 		if (fs->ro) { err = -EROFS; break; }
+		vol_mark(fs);
 		if (block_write(fs->bdev, lba, scratch, secs) != 0) { err = -EIO; break; }
 		done += (size_t)span;
 	}
@@ -1595,7 +1611,7 @@ static void exfat_kill_sb(void *priv)
 {
 	exfat_fs_t *fs = priv;
 	mutex_lock(&fs->lock);
-	boot_update(fs, 0);
+	if (fs->marked) boot_update(fs, 0);
 	mutex_unlock(&fs->lock);
 }
 
@@ -1656,7 +1672,7 @@ int exfat_mount(vfs_mount_t *mnt, void *data)
 	mnt->priv = fs;
 	mnt->kill_sb = exfat_kill_sb;
 	if (fs->ro) mnt->flags |= MS_RDONLY;
-	boot_update(fs, 1);                          /* dirty until a clean unmount */
+	if (fs->vol_flags & EX_VOL_DIRTY) kprintf(KERN_WARN "exfat: %s: not cleanly unmounted, run fsck.exfat\n", bdev->name);
 	kprintf(KERN_INFO "exfat: %u clusters of %u bytes\n", fs->clus_count, clus_bytes(fs));
 	return 0;
 bad:

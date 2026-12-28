@@ -10,6 +10,7 @@
  * The table keeps its slots: a removed supply leaves a hole, so a file opened
  * before the removal reads ENODEV, never another supply's values.
  * Doors: none. Every file is read-only and world-readable, as on Linux. */
+#include <kernel/ino.h>
 #include <kernel/power_supply.h>
 #include <kernel/vfs.h>
 #include <kernel/hal.h>
@@ -21,6 +22,7 @@
 #define PS_MAX 4
 
 static ps_t table[PS_MAX];          /* name[0] == 0: a free slot */
+static uint64_t born[PS_MAX];       /* when the supply in it came (ino_serial) */
 static spinlock_t ps_lock = SPINLOCK_INIT;
 
 void power_supply_set(const ps_t *p)
@@ -34,6 +36,7 @@ void power_supply_set(const ps_t *p)
 	}
 	if (i == PS_MAX) i = fr;
 	if (i >= 0) {
+		if (!table[i].name[0]) born[i] = ino_serial();
 		table[i] = *p;
 		table[i].name[sizeof(table[i].name) - 1] = 0;
 	}
@@ -83,14 +86,12 @@ static int find(const char *name, ps_t *out)
 
 static vfs_iops_t root_iops, sup_iops;
 static vfs_fops_t file_fops, dir_fops;
-static uint64_t ino_next = 0xd5000000ULL;
 
 static vfs_inode_t *mk(uint32_t mode, uintptr_t priv)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->ino = ino_next++;
 	in->refcount = 1;
 	in->priv = (void *)priv;
 	in->priv_static = 1;
@@ -109,7 +110,9 @@ static vfs_inode_t *root_lookup(vfs_inode_t *dir, const char *name)
 	(void)dir;
 	ps_t p;
 	int i = find(name, &p);
-	return i < 0 ? NULL : mk(S_IFDIR | 0555, (uintptr_t)(i + 1) << 8);
+	vfs_inode_t *in = i < 0 ? NULL : mk(S_IFDIR | 0555, (uintptr_t)(i + 1) << 8);
+	if (in) in->ino = ino_born(born[i], 0);
+	return in;
 }
 
 static int root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -117,7 +120,9 @@ static int root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	ps_t p;
 	if (power_supply_get((int)idx, &p)) return -1;   /* the idx-th supply there is: holes skipped */
-	out->ino = 0xd5f00000ULL + idx;
+	int s = find(p.name, &p);
+	if (s < 0) return -1;
+	out->ino = ino_born(born[s], 0);
 	out->mode = S_IFDIR | 0555;
 	out->next_off = idx + 1;
 	memcpy(out->name, p.name, strlen(p.name) + 1);
@@ -140,7 +145,7 @@ static int sup_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	if (slot_get(s, &p)) return -1;
 	const char *n = ps_attr_name(&p, (int)idx);
 	if (!n) return -1;
-	out->ino = 0xd5e00000ULL + ((uint64_t)s << 8) + idx;
+	out->ino = 0;
 	out->mode = S_IFREG | 0444;
 	out->next_off = idx + 1;
 	memcpy(out->name, n, strlen(n) + 1);
@@ -164,8 +169,8 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)c;
 }
 
-static vfs_iops_t root_iops = { .lookup = root_lookup, .readdir = root_readdir };
-static vfs_iops_t sup_iops  = { .lookup = sup_lookup,  .readdir = sup_readdir };
+INO_DIR_IOPS(root_iops, root_lookup, root_readdir);
+INO_DIR_IOPS(sup_iops, sup_lookup, sup_readdir);
 static vfs_fops_t file_fops = { .read = file_read };
 static vfs_fops_t dir_fops  = { 0 };
 

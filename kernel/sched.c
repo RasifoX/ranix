@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/ino.h>
 #include <kernel/percpu.h>
 #include <kernel/kstat.h>
 #include <kernel/mm/filecopy.h>
@@ -38,6 +39,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/vfs.h>
 #include <kernel/sync.h>
+#include <kernel/look.h>
 #include <kernel/lib/string.h>
 #include <kernel/smp.h>
 #include <kernel/cpumask.h>
@@ -108,6 +110,94 @@ static void proctab_set(int pid, process_t *p)
 	*w = p ? *w | bit : *w & ~bit;
 }
 
+/* Who belongs to whom, found by number: tasks by thread group (tgid), by parent
+ * (ppid) and by tracer, in chains of the number's low bits. A chain holds other
+ * numbers' tasks too, so the walks below compare. Newest first, as the list of all
+ * tasks is. fork, exit, wait and signals looked through that list for each of these,
+ * under sched_lock: with 1000 idle processes a fork and its exit took five times as
+ * long. All of it under sched_lock; ppid and tracer of a task on the lists change
+ * only through task_set_ppid and task_set_tracer. */
+#define TASK_CHAINS 1024   /* a power of two */
+static process_t *by_group[TASK_CHAINS], *by_parent[TASK_CHAINS], *by_tracer[TASK_CHAINS];
+/* Ended threads nobody waits for or traces, linked by l_traced, which they do not
+ * need; the next task created releases them (reap_dead_threads). */
+static process_t *dead_threads;
+#define TASK_CHAIN(nr) ((unsigned)(nr) & (TASK_CHAINS - 1))
+
+#define task_link_add(head, t, l) do { \
+	process_t **h_ = (head), *t_ = (t); \
+	t_->l.next = *h_; \
+	t_->l.at = h_; \
+	if (*h_) (*h_)->l.at = &t_->l.next; \
+	*h_ = t_; \
+} while (0)
+#define task_link_del(t, l) do { \
+	process_t *t_ = (t); \
+	if (!t_->l.at) break; \
+	*t_->l.at = t_->l.next; \
+	if (t_->l.next) t_->l.next->l.at = t_->l.at; \
+	t_->l.next = NULL; \
+	t_->l.at = NULL; \
+} while (0)
+
+/* every task of thread group tg; of parent pp (its threads, too, have a ppid); traced
+ * by tr. The body may move t itself to another chain, no other task. */
+#define for_each_group_task(t, tg) \
+	for (process_t *t = by_group[TASK_CHAIN(tg)]; t; t = t->l_group.next) if (t->tgid == (pid_t)(tg))
+#define for_each_kid(t, pp) \
+	for (process_t *n_, *t = by_parent[TASK_CHAIN(pp)]; t && (n_ = t->l_kids.next, 1); t = n_) if (t->ppid == (pid_t)(pp))
+#define for_each_tracee(t, tr) \
+	for (process_t *n_, *t = by_tracer[TASK_CHAIN(tr)]; t && (n_ = t->l_traced.next, 1); t = n_) if (t->tracer == (pid_t)(tr))
+
+/* p, its pid, tgid and ppid set, onto the lists; and off them */
+static void task_enlist(process_t *p)
+{
+	process_t *head = proctab[0];
+	p->born = ino_serial();
+	p->next = head->next;
+	p->at   = &head->next;
+	if (p->next && p->next != head) p->next->at = &p->next;
+	head->next = p;
+	task_link_add(&by_group[TASK_CHAIN(p->tgid)], p, l_group);
+	task_link_add(&by_parent[TASK_CHAIN(p->ppid)], p, l_kids);
+}
+
+static void task_delist(process_t *p)
+{
+	if (p->at) {
+		*p->at = p->next;
+		if (p->next && p->next != proctab[0]) p->next->at = p->at;
+		p->at = NULL;
+	}
+	task_link_del(p, l_group);
+	task_link_del(p, l_kids);
+	task_link_del(p, l_traced);
+}
+
+static void task_set_ppid(process_t *p, pid_t ppid)
+{
+	task_link_del(p, l_kids);
+	p->ppid = ppid;
+	pidns_note_parent(p);
+	task_link_add(&by_parent[TASK_CHAIN(ppid)], p, l_kids);
+}
+
+void task_set_tracer_locked(process_t *p, pid_t tracer)
+{
+	task_link_del(p, l_traced);
+	__atomic_store_n(&p->tracer, tracer, __ATOMIC_RELEASE);   /* what was set for it before, it sees */
+	if (!p->at) return;   /* reaped; somebody's pin keeps it */
+	if (tracer) task_link_add(&by_tracer[TASK_CHAIN(tracer)], p, l_traced);
+	else if (p->state == PROC_ZOMBIE && p->pid != p->tgid && !p->reaped) task_link_add(&dead_threads, p, l_traced);
+}
+
+void task_set_tracer(process_t *p, pid_t tracer)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	task_set_tracer_locked(p, tracer);
+	spin_unlock_irq(&sched_lock, f);
+}
+
 static int proctab_ensure(void)
 {
 	if (proc_cnt < proc_cap) return 0;
@@ -121,8 +211,6 @@ static int proctab_ensure(void)
  * that reused the number. Only after the space fills do we wrap and reuse. */
 int pid_max = 32768;   /* kernel.pid_max: Linux's default (PID_MAX_DEFAULT) */
 static int last_pid = 0;
-/* Exited threads nobody waits for; the next task created releases them. */
-static int dead_threads = 0;
 static int alloc_pid(void)
 {
 	int lim = __atomic_load_n(&pid_max, __ATOMIC_RELAXED);
@@ -152,8 +240,8 @@ static void runqueue_add(process_t *p);
 /* Any thread of a group may be asleep in wait for its children. sched_lock held. */
 static void wake_group_waiters(pid_t tgid)
 {
-	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-		if (c->tgid == tgid && c->in_wait && c->state == PROC_SLEEPING) {
+	for_each_group_task(c, tgid)
+		if (c->in_wait && c->state == PROC_SLEEPING) {
 			c->state = PROC_READY;
 			if (!c->on_cpu) runqueue_add(c);
 		}
@@ -185,7 +273,7 @@ _Static_assert(KSTACK_SIZE >= 2 * PAGE_SIZE && !(KSTACK_SIZE & (KSTACK_SIZE - 1)
                "CONFIG_KSTACK_SIZE must be a power of two, two pages or more");
 /* as configured; kstack_size= on the command line changes both */
 static int kstack_size_val  = KSTACK_SIZE;
-static int kstack_order_val = __builtin_ctzl(KSTACK_SIZE / PAGE_SIZE);   /* buddy order */
+static int kstack_order_val = __builtin_ctzll(KSTACK_SIZE / PAGE_SIZE);   /* buddy order */
 
 /* Bytes of task kernel stacks given out: /proc/meminfo KernelStack */
 int64_t kstack_bytes;
@@ -318,23 +406,22 @@ spinlock_t sched_lock = SPINLOCK_INIT;
 static int sched_quantum_val = SCHED_QUANTUM;
 
 
-static tick_fn_t *tick_cbs;
-static int        tick_cb_cnt = 0;
-static int        tick_cb_cap = 0;
+/* What runs at every tick, in the order it was registered. Only ever added to at
+ * the end, and nothing is given back: a tick that comes during a registration
+ * finds the list as it was or with the new one on it. */
+struct tick_cb { tick_fn_t fn; struct tick_cb *next; };
+static struct tick_cb *tick_first, **tick_end = &tick_first;
 
 static void itimer_charge_cpu(process_t *p);
 static void run_charge(process_t *p);
 
 void tick_register(tick_fn_t fn)
 {
-	if (tick_cb_cnt >= tick_cb_cap) {
-		int nc = tick_cb_cap ? tick_cb_cap * 2 : 8;
-		tick_fn_t *nb = kmalloc((size_t)nc * sizeof(tick_fn_t));
-		if (!nb) return;
-		if (tick_cbs) { memcpy(nb, tick_cbs, (size_t)tick_cb_cnt * sizeof(tick_fn_t)); kfree(tick_cbs); }
-		tick_cbs = nb; tick_cb_cap = nc;
-	}
-	tick_cbs[tick_cb_cnt++] = fn;
+	struct tick_cb *c = kmalloc(sizeof *c);
+	if (!c) return;
+	*c = (struct tick_cb){ .fn = fn };
+	__atomic_store_n(tick_end, c, __ATOMIC_RELEASE);
+	tick_end = &c->next;
 }
 
 /* A CPU that runs work but takes no tick is wedged with IRQs off, or, under a
@@ -425,8 +512,8 @@ void tick_notify(void)
 	/* Global callbacks (tcp_tick) run on CPU0 only */
 	if (arch_get_cpu_ctx()->cpu_id == 0) {
 		/* sched_tick ran above; its slot depends on who registered first */
-		for (int i = 0; i < tick_cb_cnt; i++)
-			if (tick_cbs[i] != sched_tick) tick_cbs[i]();
+		for (struct tick_cb *c = __atomic_load_n(&tick_first, __ATOMIC_ACQUIRE); c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE))
+			if (c->fn != sched_tick) c->fn();
 		sched_watchdog();
 		spin_report_bad_unlocks();
 		/* khungtaskd: sweep every 512 ticks (~5s @100Hz). The timeout it checks
@@ -437,13 +524,22 @@ void tick_notify(void)
 	irq_ctx_exit();
 }
 
-/* /proc/stat's busy and idle time for the CPU this tick ran on, from both
+/* What the tick interrupted: every arch's interrupt entry leaves its frame in
+ * p->ctx. A page fault, or a task ended by a signal, is kernel time as well,
+ * outside any system call, and so is a domain's code. */
+static int tick_in_user(process_t *p)
+{
+	return CTX_FROM_USER(p->ctx) && !task_in_domain(p);
+}
+
+/* /proc/stat's user, system and idle time for the CPU this tick ran on, from both
  * ticks: the BSP's (sched_tick) counted neither, so a one-CPU machine (the
  * modem, a uniprocessor PC) showed all zeros to top and vmstat. */
 static void cpu_time_charge(cpu_context_t *cc, process_t *current)
 {
-	if (current->pid != 0) cc->busy_ticks++;
-	else cc->idle_ticks += cc->tick_slow ? TICK_SLOW : 1;
+	if (current->pid != 0) {
+		if (tick_in_user(current)) cc->user_ticks++; else cc->sys_ticks++;
+	} else cc->idle_ticks += cc->tick_slow ? TICK_SLOW : 1;
 }
 
 /* From an idle CPU's tick: is there a task it should take? While a queue is not
@@ -472,6 +568,7 @@ void sched_tick_local(void)
 	current->ticks++;
 	cpu_context_t *cc = arch_get_cpu_ctx();
 	cpu_time_charge(cc, current);
+	look_tick();
 	if (current->pid != 0) {
 		run_charge(current);
 		cc->idle_run = 0;
@@ -1171,10 +1268,7 @@ void sched_init(void)
 static void itimer_charge_cpu(process_t *p)
 {
 	if (!p || p->pid == 0) return;
-	/* what the tick interrupted: every arch's interrupt entry leaves its frame in
-	 * p->ctx. A page fault, or a task ended by a signal, is kernel time as well,
-	 * outside any system call, and so is a domain's code. */
-	int in_user = CTX_FROM_USER(p->ctx) && !task_in_domain(p);
+	int in_user = tick_in_user(p);
 	/* user/system CPU-time split for times(2) and cputime clocks. Lock-free:
 	 * a process is current on at most one CPU, so only this CPU writes these. */
 	if (in_user) p->utime_ticks++; else p->stime_ticks++;
@@ -1286,6 +1380,7 @@ void sched_tick(void)
 
 	current->ticks++;
 	cpu_time_charge(arch_get_cpu_ctx(), current);
+	look_tick();
 	if (current->pid != 0) run_charge(current);
 	itimer_charge_cpu(current);
 	kwatch_tick_local(current, arch_get_cpu_ctx());
@@ -1385,7 +1480,7 @@ static inline void sched_retire_dead(process_t *prev, cpu_context_t *cpu)
 		prev->on_cpu = 0;
 		prev->kstack = NULL;
 		prev->state  = PROC_ZOMBIE;
-		if (prev->pid != prev->tgid && !prev->tracer) dead_threads++;
+		if (prev->pid != prev->tgid && !prev->tracer) task_link_add(&dead_threads, prev, l_traced);
 		if (prev->autoreap && prev->ppid > 0 && (int)prev->ppid < proc_cnt && proctab[prev->ppid] &&
 		    proctab[prev->ppid]->sighand)
 			proctab[prev->ppid]->sighand->autoreap_zombies++;   /* the parent frees it (proc_reap_auto) */
@@ -1528,6 +1623,7 @@ void schedule(void)
 
 	sched_retire_dead(prev, cpu);
 
+	look_switched();   /* prev is in no look: they do not sleep */
 	cpu->current = next;
 	cpus_mark(cpus_idle, (int)cpu->cpu_id, next->pid == 0);
 	cpu->psi = next->psi;
@@ -1543,8 +1639,23 @@ void schedule(void)
 
 void yield(void)      { arch_yield(); }
 
+/* sched_yield: with no other task that could run, here or taken from another CPU's
+ * queue, the caller goes on, and no switch to the idle task and back is made. */
+void sched_yield_task(void)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	if (!c->need_resched && !c->rq_head && !sched_any_queued()) return;
+	arch_yield();
+}
+
 /* For long loops in the kernel, which is not preemptible: give the CPU up if the
  * tick says someone is waiting for it. Only where no spinlock is held. */
+int sched_cpu_wanted(void)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	return c->need_resched || __atomic_load_n(&c->rq_head, __ATOMIC_RELAXED) != NULL;
+}
+
 void cond_resched(void)
 {
 	cpu_context_t *c = arch_get_cpu_ctx();
@@ -2009,9 +2120,8 @@ int proc_count_uid(uid_t uid)
 void rlimit_store_group(process_t *p)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *sentinel = proctab[0];
-	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t == p || t->tgid != p->tgid) continue;
+	for_each_group_task(t, p->tgid) {
+		if (t == p) continue;
 		memcpy(t->rlim_cur, p->rlim_cur, sizeof t->rlim_cur);
 		memcpy(t->rlim_max, p->rlim_max, sizeof t->rlim_max);
 		t->rlim_set = p->rlim_set;

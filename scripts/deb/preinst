@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# Before anything is written: /boot has to hold the kernel and, twice over, the
+# menu. grub-mkconfig on a full disk can leave a menu that is cut short.
+set -e
+case $1 in
+install|upgrade)
+	menu=$(du -k /boot/grub/grub.cfg 2>/dev/null | cut -f1 || true)
+	need=$((@BOOT_KB@ + 2 * ${menu:-0} + 1024))
+	free=$(df -Pk /boot | awk 'NR == 2 { print $4 }')
+	if [ "$free" -lt "$need" ]; then
+		echo "ranix-kernel: /boot has $free KB free and this package needs $need KB there." >&2
+		echo "Nothing was changed. Make room (sudo apt autoremove takes old kernels away) and try again." >&2
+		exit 1
+	fi
+	;;
+esac

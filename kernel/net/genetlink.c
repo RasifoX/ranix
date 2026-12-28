@@ -169,6 +169,11 @@ int genl_unicast(struct net_namespace *ns, uint32_t portid, genl_msg_t *m)
     return netlink_unicast_port(NETLINK_GENERIC_, ns, portid, m->buf, m->len);
 }
 
+void genl_port_gone(const socket_t *s)
+{
+    for (int i = 0; i < nfamilies; i++) if (families[i]->gone) families[i]->gone(s->net_ns, s->nl_pid);
+}
+
 /* ── attributes ───────────────────────────────────────────────────────── */
 
 int genl_attr_next(const uint8_t *attrs, uint32_t alen, uint32_t *off, uint16_t *type,
@@ -295,9 +300,9 @@ static int ctrl_handle(genl_req_t *r)
         }
         return 0;
     }
-    uint16_t n = 0;
+    uint16_t n = 0, idn = 0;
     const char *name = genl_attr(r->attrs, r->alen, CTRL_ATTR_FAMILY_NAME, &n);
-    const uint16_t *idp = genl_attr(r->attrs, r->alen, CTRL_ATTR_FAMILY_ID, NULL);
+    const uint16_t *idp = genl_attr(r->attrs, r->alen, CTRL_ATTR_FAMILY_ID, &idn);
     if (name) {
         if (n > 16 || !n || name[n - 1]) return -EINVAL;   /* NUL-ended, at most GENL_NAMSIZ */
         for (int i = 0; i < nfamilies; i++)
@@ -306,7 +311,8 @@ static int ctrl_handle(genl_req_t *r)
     }
     if (idp) {
         uint16_t id;
-        memcpy(&id, idp, 2);
+        if (idn < sizeof(id)) return -ERANGE;   /* what netlink(7)'s attribute checks answer on Linux */
+        memcpy(&id, idp, sizeof(id));
         genl_family_t *f = genl_by_id(id);
         return f ? ctrl_put_family(r, f) : -ENOENT;
     }
@@ -344,6 +350,8 @@ void genl_request(socket_t *s, const genl_nlhdr_t *h, const uint8_t *body, uint3
     } else if (!(op = genl_op(f, body[0]))) {
         err = -EOPNOTSUPP;
     } else if ((op->flags & GENL_ADMIN_PERM) && !capable_task(task_current(), CAP_NET_ADMIN)) {
+        err = -EPERM;
+    } else if ((op->flags & GENL_UNS_ADMIN_PERM) && !net_capable(s->net_ns, CAP_NET_ADMIN)) {
         err = -EPERM;
     } else {
         r.cmd = body[0];

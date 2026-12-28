@@ -34,6 +34,7 @@ void cgroup_unmap_mem(vm_space_t *vm, long n);      /* unmapped, still held else
 void cgroup_uncharge_unmapped(vm_space_t *vm, long n); /* freed after vm unmapped it: the charge only */
 void cgroup_note_mapped(vm_space_t *vm, long n);    /* mapped, paid by another (fork): resident size only */
 void cgroup_charge_table(vm_space_t *vm);   /* one page-table page; cannot fail */
+void cgroup_uncharge_tables(vm_space_t *vm, long n);   /* n page-table pages freed while the space lives */
 int  cgroup_charge_file(void **owner, long have, long n);   /* see kernel/cgroup.c */
 void *cgroup_current(void);
 int  cgroup_charge_to(void *owner, long n, int force);

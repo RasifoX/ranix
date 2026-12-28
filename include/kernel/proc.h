@@ -195,6 +195,7 @@ typedef struct process {
 	 * the group leader's) those of the group's ended threads, kept apart from the
 	 * leader's own: RUSAGE_THREAD and /proc/PID/task/PID do not show them. */
 	uint64_t        min_flt, maj_flt, nvcsw, nivcsw;
+	uint64_t fresh_va;     /* where its last first touch got a page made outside fault_lock (vm.c fault_resolve) */
 	uint64_t        cmin_flt, cmaj_flt, cnvcsw, cnivcsw;
 	uint64_t        dead_min_flt, dead_maj_flt, dead_nvcsw, dead_nivcsw;
 	uint64_t        maxrss_kb, cmaxrss_kb;   /* peak resident set, kept across exec */
@@ -239,6 +240,7 @@ typedef struct process {
 	uint64_t        ptimer_interval;
 	int             in_syscall;       /* 1 while executing a syscall */
 	struct dom_port *dom;             /* the domain this task is running code of right now (kernel/domain.c), or NULL */
+	uint8_t         looking;          /* in a lockless look (look.h): written here, asked by its own CPU's tick */
 	uint8_t         fop_kbuf;         /* BUF_KERNEL while a kernel caller runs file I/O on its own memory (hal.h) */
 	uint8_t         kthread;          /* a kernel thread, never exec'd: PF_KTHREAD in /proc/PID/stat */
 	uint8_t         sys_intr;             /* the syscall just ending returned EINTR: when it restarts (SYSINTR_*) */
@@ -272,6 +274,7 @@ typedef struct process {
 	uint32_t        xcpu_sent;     /* RLIMIT_CPU: the CPU second the last SIGXCPU was for */
 	int             mlock_future;  /* mlockall(MCL_FUTURE): lock+prefault later mmaps */
 	pid_t           ppid;
+	int             ppid_nr;       /* ppid as this task's own pid namespace numbers it, 0: not in it (pidns_note_parent) */
 	pid_t           tgid;          /* thread group id (== pid for main thread) */
 	pid_t           pgrp;
 	pid_t           sid;           /* session id */
@@ -340,6 +343,7 @@ typedef struct process {
 	uint64_t        tls_base;
 	uint64_t        user_gs_base;   /* x86_64 arch_prctl(ARCH_SET_GS); Wine keeps its TEB here */
 	uint16_t        user_ds, user_es, user_fs, user_gs;   /* x86_64: the selectors, while it is off the CPU */
+	uint64_t        tls_desc[3];    /* x86_64: its thread-local segments (set_thread_area), in the GDT while it runs */
 	uint16_t        seg_cpu;        /* x86_64: 1 + the CPU that loaded them last, 0: load them (segment.c) */
 
 	/* ── the user's FPU/vector state, while it is off the CPU ─────────────
@@ -391,6 +395,7 @@ typedef struct process {
 	sigqueue_t      ptrace_si;            /* PTRACE_GETSIGINFO */
 	int             ptrace_stop_sig;      /* WSTOPSIG for the current ptrace-stop (0 → SIGTRAP) */
 	int             single_step;          /* PTRACE_SINGLESTEP: a trap after one instruction (STEP_*, kernel/ptrace.h) */
+	int             step_tf;              /* the TF in the user frame is the tracer's step, not the program's own (x86) */
 	void           *uctx;                 /* last trap frame entered from ring3 (ptrace task_pt_regs) */
 	uint32_t       *clear_child_tid;
 	struct futex_q *pi_wait;              /* the PI futex it is blocked on (futex_pi_lock) */
@@ -415,6 +420,7 @@ typedef struct process {
 
 	/* kernel_ticks when the PCB was created, for /proc/<pid>/stat starttime */
 	uint64_t        start_tick;
+	uint64_t        born;            /* ino_serial when its pid became its own: tells it from the pid's last task */
 	uint64_t        start_boot_ns;   /* CLOCK_BOOTTIME at creation: /proc/PID/stat starttime, as uptime is measured */
 
 	/* namespaces (shared on fork, copied on unshare) */
@@ -448,6 +454,7 @@ typedef struct process {
 	/* cgroup membership (NULL = root cgroup) */
 	void           *cgroup;
 	void           *fork_into_cg;   /* clone3 CLONE_INTO_CGROUP: the cgroup this task's next child is born in (held) */
+	vfs_file_t     *fork_pidfd;     /* CLONE_PIDFD: the pidfd this task's next child is named by (held) */
 	struct cgroup_namespace *cgroup_ns;
 
 	struct asess   *asess;         /* agent session; set before the task can run, cleared only at exit */
@@ -455,11 +462,11 @@ typedef struct process {
 	uint8_t         walk_keep_expire;   /* umount2's walks: entering a mount leaves its MNT_EXPIRE mark */
 	int             walk_err;      /* errno of its first walk that failed for another reason than a missing name */
 	int             walking;       /* this syscall has walked a path; see the deferred frees in vfs.c */
-	char           *walk_anchor[2]; /* this syscall's dirfd paths; see walk_anchored in vfs.c */
-	struct vfs_dentry *walk_top;   /* this syscall's held directory above the root; see vfs_walk_from */
+	/* the directories this syscall's paths start at, held to its end (vfs_path_from) */
+	struct { struct vfs_file *dir; struct vfs_dentry *top; uint32_t len; } walk_from[4];
+	uint8_t         nwalk_from;
 	const void     *walk_end;      /* the dentry its last walk ended at (compared, never followed), */
 	uint32_t        walk_mnt;      /* and the mnt_id of the mount it came there through (walked_mnt in vfs.c) */
-	uint8_t         walk_kinds;    /* this syscall's path starts: 1 the root, 2 walk_top */
 	uint8_t         walk_to_exit;  /* walks paths outside a syscall: a core dump, until it has exited; vfs_kernel_walk */
 	uint32_t        walk_gen;
 
@@ -468,6 +475,8 @@ typedef struct process {
 	uint8_t         pcb_dead;      /* proc_reap tore the PCB down; the last proc_put frees it */
 	uint8_t         net_lo_inline; /* a send that drains its own loopback frames (net_lo_drain) */
 	uint8_t         net_lo_pending;/* it left some on a loopback queue, the RX thread not woken */
+	struct skb *net_own, *net_own_tail;   /* segments it sent to this machine, for it to receive (net_own_run) */
+	uint8_t         net_own_busy;  /* it is at that */
 	uint8_t         net_tx_due;    /* frames it left with a driver that waits to be run (net_tx_flush), 255 for more */
 
 	/* ── hung-task detector (khungtaskd) ──────────────────────── */
@@ -486,6 +495,18 @@ typedef struct process {
 	uint32_t        saved_auxv_len;    /* bytes, AT_NULL pair included */
 	/* where exec put the environment strings, for /proc/<pid>/environ */
 	uint64_t        env_start, env_end;
+
+	/* the lists that find a thread group, a process's children and a tracer's
+	 * tracees without looking at every task (task_index in sched.c); sched_lock */
+	struct task_link { struct process *next, **at; } l_group, l_kids, l_traced;
+	struct process **at;   /* what points at it in the list of all tasks (next); NULL: not on it */
+
+	int             fault_nowhere;   /* its last fault found no region there (vm.c vm_user_fault) */
+	uint64_t        walk_since;    /* CLOCK_MONOTONIC when walking was set */
+	/* a run of first touches, page after page (vm.c fault_resolve): where it goes on,
+	 * the end of its region, and how many pages it has so far */
+	uint64_t touch_next, touch_end;
+	int      touch_run;
 } process_t;
 
 /* scheduler */
@@ -496,6 +517,7 @@ void       schedule(void);
 void       sched_free_dying_kstack(void);
 void       sched_requeue_prev(void);
 void       yield(void);
+void       sched_yield_task(void);   /* sched_yield: nothing to do when no other task could run */
 void       task_sleep(void);
 void       task_sleep_until(uint64_t deadline);
 void       task_sleep_until_ns(uint64_t end_ns);   /* to a CLOCK_MONOTONIC instant (or a signal) */
@@ -613,12 +635,12 @@ static inline unsigned proc_coredump_filter(const struct process *p) { return (u
 #define CLONE_PIDFD    0x00001000
 #define CLONE_VFORK    0x00004000
 #define EXIT_SIG_NONE  0xff
-/* CLONE_PIDFD: an fd made before the child exists, bound to it after */
-int  pidfd_reserve(unsigned int flags);
-int  pidfd_open_since(pid_t global, uint64_t since, unsigned int flags);   /* fd, or -ESRCH if it started after since */
+/* CLONE_PIDFD: an fd made before the child exists, bound to it before that can run */
+int  pidfd_reserve(vfs_file_t **held); /* its file too, held for the caller: the number may name another by then */
+int  pidfd_open_since(pid_t global, uint64_t since, unsigned int flags);   /* fd, or -ESRCH if it was born after since (ino_serial_last) */
 int  pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz);   /* fdinfo Pid:/NSpid: lines; 0 if not a pidfd */
-void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
-void pidfd_unreserve(int fd);
+void pidfd_bind(vfs_file_t *f, const process_t *t);   /* t has its pid and serial */
+void pidfd_unreserve(int fd, const vfs_file_t *f);   /* closes fd if it still names f */
 int  sig_take_locked(process_t *t, int sig, sigqueue_t *si);   /* one instance off t, its bit with the last: signal.c */
 void sig_cancel_locked(process_t *t, uint64_t bits);           /* what is pending of bits is dropped */
 /* Post the signals in bits to t: sched_lock held. Whoever let the lock go calls
@@ -714,6 +736,7 @@ typedef long (*proc_stack_fn)(process_t *p, const char *execfn, const char *cons
                               const struct elf_info *ei, uint64_t at_base, uint64_t *sp);
 pid_t      proc_exec_argv(const char *name, const void *elf_data, size_t elf_len,
                           const char *const *argv, proc_stack_fn stack);   /* argv NULL-ended */
+uint32_t   proc_get_cmdline(process_t *p, char *buf, size_t sz);   /* a copy of it: bytes, 0 when none */
 void       proc_set_cmdline(process_t *p, const char *block, uint32_t len); /* replace /proc/<pid>/cmdline argv (NUL-separated) */
 void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);
 void       vm_unmap_region(process_t *p, uint64_t va, uint64_t len);   /* map_lock held */
@@ -737,6 +760,8 @@ pid_t      proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, ui
                                 int as_process, int share_fs);
 int        proc_move_cgroup(process_t *t, void *cg);  /* 0, -1 at pids.max, -3 no live thread */
 process_t *proc_find_locked(pid_t pid);    /* no pin: good only while the caller holds sched_lock */
+void       task_set_tracer(process_t *p, pid_t tracer);          /* the only way to change p->tracer; 0: nobody */
+void       task_set_tracer_locked(process_t *p, pid_t tracer);   /* sched_lock held */
 process_t *proc_find_child(pid_t ppid, struct pid_namespace *ns, int nr);
 int        proc_group_exited(pid_t tgid);   /* no task of the group left alive */
 process_t *proc_get(pid_t pid);            /* lookup + pin (get_task_struct); release with proc_put */
@@ -752,6 +777,7 @@ fd_table_t *task_get_fds(process_t *p);    /* the same of a task the caller hold
 fd_table_t *proc_get_fds(pid_t pid);       /* pin a target's fd table (/proc/<pid>/fd); release with fd_table_put */
 int        ptrace_may_access(process_t *t);/* Linux ptrace_may_access: euid==all-target-ids+dumpable, or CAP_SYS_PTRACE */
 int        proc_may_access(pid_t pid);     /* ptrace_may_access by pid (pins the target) — cross-process /proc gate */
+vm_space_t *task_access_vm(process_t *t, int *err);   /* a held task's address space, if the caller may trace it */
 vm_space_t *proc_access_vm(pid_t pid, int *err);   /* pinned address space of a target the caller may trace */
 void       cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid); /* drop caps when last uid 0 leaves the {r,e,s}uid set */
 uint32_t   cred_root_kuid(const process_t *p);   /* the kuid that is root in p's user namespace, -1 if none */
@@ -804,6 +830,7 @@ extern int64_t kstack_bytes;                 /* task kernel stacks given out: /p
 uint8_t *arch_kstack_alloc(int order);
 void     arch_kstack_free(uint8_t *ks, int order);
 void cond_resched(void);
+int  sched_cpu_wanted(void);         /* does another task wait for this CPU? A look without a lock, for whoever spins */
 void sched_cpu_online(void);                     /* from each secondary's start: it takes work from now on */
 int  sched_any_queued(void);                     /* is a task queued on any CPU? A hint, without a lock */
 int  sched_next_busy(int cpu);                   /* the next CPU after cpu that runs a task, -1: none; a hint as well */
@@ -832,6 +859,7 @@ void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int wi
                                process_t **out_child, int *out_any_alive, int *out_event,
                                wait_snap_t *snap);
 #define WAIT_ENDING 6
+#define WAIT_HANDED 7   /* an end that a tracer hears of first: the child stays its parent's, and is pinned (proc_put) */
 int  proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int flags,
                          wait_snap_t *snap);
 

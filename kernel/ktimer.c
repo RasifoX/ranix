@@ -5,6 +5,7 @@
 /* Timers that call a function (include/kernel/ktimer.h). One thread sleeps to
  * the earliest on the one-shot timer, a real-time task as long as it keeps up
  * (struct timer_turn). */
+#include <kernel/export.h>
 #include <kernel/ktimer.h>
 #include <kernel/proc.h>
 #include <kernel/sched.h>
@@ -87,6 +88,7 @@ void ktimer_setup(ktimer_t *t, void (*fn)(ktimer_t *))
 	*t = (ktimer_t){ .fn = fn };
 	if (!__atomic_exchange_n(&kt_started, 1, __ATOMIC_ACQ_REL)) proc_create("ktimer", ktimer_thread);
 }
+EXPORT(ktimer_setup);
 
 void ktimer_start(ktimer_t *t, uint64_t at_ns)
 {
@@ -97,6 +99,7 @@ void ktimer_start(ktimer_t *t, uint64_t at_ns)
 	spin_unlock_irq(&kt_lock, f);
 	if (wake) wake_up(&kt_wq);
 }
+EXPORT(ktimer_start);
 
 int ktimer_stop(ktimer_t *t)
 {
@@ -118,6 +121,7 @@ void ktimer_stop_sync(ktimer_t *t)
 	}
 	spin_unlock_irq(&kt_lock, f);
 }
+EXPORT(ktimer_stop_sync);
 
 uint64_t ktimer_left(const ktimer_t *t)
 {

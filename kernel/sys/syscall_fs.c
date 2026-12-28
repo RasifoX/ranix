@@ -25,15 +25,12 @@ static int upath_empty(const char *upath)
 	return copy_from_user(&c, upath, 1) ? -EFAULT : c == '\0';
 }
 
-/* The cwd as an absolute kernel path in out (PATH_MAX): what AT_FDCWD names
- * with AT_EMPTY_PATH */
+/* The cwd as a kernel path in out (PATH_MAX): what AT_FDCWD names with
+ * AT_EMPTY_PATH */
 static int resolve_cwd(char *out)
 {
-	process_t *p = task_current();
-	fs_path_t *cwd = fs_cwd_get(p->fs);
-	memcpy(out, cwd->s, strlen(cwd->s) + 1);
-	fs_path_put(cwd);
-	return vfs_walk_from(p, NULL);
+	out[0] = '\0';
+	return vfs_path_from_cwd(out);
 }
 
 /* Strip trailing '/' from a kernel path, keeping a lone "/". Linux's path walk
@@ -48,28 +45,8 @@ static int path_trim_trailing_slash(char *p)
 	return cut;
 }
 
-/* The path of the directory dirfd names, into base (PATH_MAX), for a walk:
- * from where it stands now (vfs_file_dirpath), or by its opening path where the
- * cache keeps no position. *top: as vfs_file_dirpath. */
-static int dirfd_base(process_t *p, int dirfd, char *base, vfs_dentry_t **top)
-{
-	vfs_file_t *f = (p && p->fds) ? fget_raw(p->fds, dirfd) : NULL;
-	int r = 0;
-	*top = NULL;
-	if (!f) return -EBADF;
-	if (!f->inode)                     r = -9;
-	else if (!S_ISDIR(f->inode->mode)) r = -20;                /* ENOTDIR */
-	else if ((r = vfs_file_dirpath(f, base, top)) == 1) {
-		r = f->path[0] == '/' ? 0 : -9;
-		if (!r) memcpy(base, f->path, strlen(f->path) + 1);
-	}
-	fput(f);
-	return r;
-}
-
-/* resolve a (possibly dirfd-relative) user path to an absolute kernel path.
- * `out` must hold PATH_MAX bytes. A relative path is joined onto its base in a
- * heap scratch buffer so this stays a single PATH_MAX stack frame. */
+/* A user path as a kernel path in out (PATH_MAX): from the caller's root, or from
+ * the directory it is relative to, dirfd's or the cwd, itself (vfs_path_from). */
 /* *end (if given): how the caller's path ends. The path is trimmed (mkdir, rename
  * and the rest want the name), but its end says more: "x/" can only be a directory
  * (Linux LOOKUP_DIRECTORY), and "." , ".." and "/" name no entry, so nothing there
@@ -96,29 +73,14 @@ static int resolve_path_end(char *out, int dirfd, const char *upath, int *end)
 	if (r) return r;
 	/* "" names nothing; joined onto the base it would silently mean the cwd */
 	if (!out[0]) return -ENOENT;
-	process_t *p = task_current();
 	*end = path_end_trim(out);
-	if (out[0] == '/') return vfs_walk_from(p, NULL);
-	char *tmp = pathbuf_get();          /* the cache, as kp itself */
-	if (!tmp) return -ENOMEM;
-	vfs_dentry_t *top = NULL;
-	if (dirfd == AT_FDCWD) {
-		fs_path_t *cwd = fs_cwd_get(p->fs);   /* held: a CLONE_FS sibling may chdir meanwhile */
-		memcpy(tmp, cwd->s, strlen(cwd->s) + 1);
-		fs_path_put(cwd);
-	} else if (!(r = dirfd_base(p, dirfd, tmp, &top))) {
-		vfs_walk_anchor(p, tmp);
-	}
-	if (!r) r = vfs_walk_from(p, top);
-	int blen = r ? 0 : (int)strlen(tmp), plen = (int)strlen(out);
-	if (!r && blen + 1 + plen >= PATH_MAX) r = -ENAMETOOLONG;
-	if (r) { pathbuf_release(tmp); return r; }
-	if (blen == 0 || tmp[blen - 1] != '/') tmp[blen++] = '/';
-	memcpy(tmp + blen, out, plen);
-	tmp[blen + plen] = '\0';
-	memcpy(out, tmp, blen + plen + 1);
-	pathbuf_release(tmp);
-	return 0;
+	if (out[0] == '/' || dirfd == AT_FDCWD) return vfs_path_given(out);
+	process_t *p = task_current();
+	vfs_file_t *f = p->fds ? fget_raw(p->fds, dirfd) : NULL;
+	if (!f) return -EBADF;
+	r = !f->inode ? -EBADF : !S_ISDIR(f->inode->mode) ? -ENOTDIR : vfs_path_from(out, f, NULL);
+	fput(f);
+	return r;
 }
 
 /* The path as open, stat and the like take it: they look at the file once and
@@ -138,11 +100,7 @@ static int path_as_directory(char *path)
 	if (vfs_lstat(path, &vs) != 0) return -ENOENT;
 	if (!S_ISLNK(vs.mode)) return S_ISDIR(vs.mode) ? 0 : -ENOTDIR;
 	if (vfs_stat(path, &vs) != 0) return -ENOENT;
-	if (!S_ISDIR(vs.mode)) return -ENOTDIR;
-	PATHBUF(real);
-	if (!real) return -ENOMEM;
-	if (vfs_real_path(path, real) == 0) memcpy(path, real, strlen(real) + 1);
-	return 0;
+	return S_ISDIR(vs.mode) ? vfs_path_settle(path) : -ENOTDIR;
 }
 
 /* A path to a file that is there, which is what most calls take: "file/" is
@@ -449,19 +407,10 @@ static long access_check(const char *kp, int mode, int flags)
 	return access_mode(&vs, d ? d->inode : NULL, mode, flags);
 }
 
-/* faccessat2(fd, "", mode, AT_EMPTY_PATH): the open file itself (the cwd for AT_FDCWD) */
+/* faccessat2(fd, "", mode, AT_EMPTY_PATH): the open file itself */
 static long access_fd(int fd, int mode, int flags)
 {
-	process_t *p = task_current();
-	vfs_stat_t vs = {0};
-	if (fd == AT_FDCWD) {
-		fs_path_t *cwd = fs_cwd_get(p->fs);
-		int r = vfs_stat(cwd->s, &vs);
-		vfs_dentry_t *d = !r && vs.has_acl ? vfs_dentry_resolve(cwd->s) : NULL;
-		fs_path_put(cwd);
-		return r ? -ENOENT : access_mode(&vs, d ? d->inode : NULL, mode, flags);
-	}
-	vfs_file_t *f = fget_raw(p->fds, fd);
+	vfs_file_t *f = fget_raw(task_current()->fds, fd);
 	if (!f) return -EBADF;
 	long r = access_mode(NULL, f->inode, mode, flags);
 	fput(f);
@@ -483,10 +432,9 @@ static long sys_faccessat(int dirfd, const char *path, int mode, int flags)
 	if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	if (flags & AT_EMPTY_PATH) {
-		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0') return access_fd(dirfd, mode, flags);
-	}
-	int r = resolve_path(kp, dirfd, path);
+	int empty = (flags & AT_EMPTY_PATH) && strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0';
+	if (empty && dirfd != AT_FDCWD) return access_fd(dirfd, mode, flags);
+	int r = empty ? resolve_cwd(kp) : resolve_path(kp, dirfd, path);
 	if (r) return r;
 	return access_check(kp, mode, flags);
 }
@@ -510,16 +458,10 @@ static long sys_truncate(const char *path, off_t len)
 	if (r) return r;
 	if (IS_APPEND(in)) return -EPERM;   /* Linux do_sys_truncate (immutable: vfs_may_write) */
 	if (vfs_inode_write_busy(in)) return -ETXTBSY;   /* swap's blocks, a running image */
-	if (!in->iops || !in->iops->truncate) return -EINVAL;
 	r = vfs_lease_break_truncate(in);   /* as an open for writing would */
 	if (r) return r;
 	if (len > 0) { size_t one = 1; if (vfs_fsize_check(in, len - 1, &one)) return -EFBIG; }   /* RLIMIT_FSIZE */
-	vfs_remove_privs(in);   /* a truncate is a write */
-	uint64_t was = in->size;
-	r = in->iops->truncate(in, len);
-	if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
-	if (!r && S_ISREG(in->mode) && (uint64_t)len > was) filecopy_isize_extended(in, was);
-	return r;
+	return vfs_set_length(in, len);
 }
 
 static long sys_ftruncate(int fd, off_t len)
@@ -540,18 +482,7 @@ static long sys_ftruncate(int fd, off_t len)
 		size_t one = 1;
 		if (vfs_fsize_check(in, len - 1, &one)) { fput(f); return -EFBIG; }
 	}
-	if (!busy && (f->flags & 3) != O_RDONLY && S_ISREG(in->mode) && vfs_seal_resize(in, (uint64_t)len)) {
-		fput(f);
-		return -EPERM;   /* a memfd sealed against it */
-	}
-	if (!busy && (f->flags & 3) != O_RDONLY && !S_ISDIR(in->mode) && in->iops && in->iops->truncate) {
-		vfs_remove_privs(in);   /* a truncate is a write */
-		uint64_t was = in->size;
-		r = in->iops->truncate(in, len);
-		/* what is mapped past the new end goes, as Linux (unmap_mapping_range) */
-		if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
-		if (!r && S_ISREG(in->mode) && (uint64_t)len > was) filecopy_isize_extended(in, was);
-	}
+	if (!busy && (f->flags & 3) != O_RDONLY && S_ISREG(in->mode)) r = vfs_set_length(in, len);
 	fput(f);
 	return r;
 }
@@ -685,7 +616,7 @@ static long sys_dup(int oldfd)
 	return newfd;
 }
 
-static long sys_dup2(int oldfd, int newfd)
+static long dup_to(int oldfd, int newfd, int cloexec)
 {
 	if (newfd < 0) return -EBADF;
 	process_t *p = task_current();
@@ -693,23 +624,17 @@ static long sys_dup2(int oldfd, int newfd)
 	if (!src) return -EBADF;
 	if (oldfd == newfd) { fput(src); return newfd; }
 	if (newfd >= p->fds->rlim_nofile) { fput(src); return -EBADF; }
-	if (fd_is_open(p->fds, newfd)) vfs_close(newfd);
-	int r = fd_alloc_at(p->fds, src, newfd);
+	int r = fd_put_at(p->fds, src, newfd, cloexec);
 	fput(src);
-	if (r < 0) return -EMFILE;
-	fd_set_cloexec(p->fds, newfd, 0);
-	return newfd;
+	return r < 0 ? -EMFILE : newfd;
 }
+
+static long sys_dup2(int oldfd, int newfd) { return dup_to(oldfd, newfd, 0); }
 
 static long sys_dup3(int oldfd, int newfd, int flags)
 {
 	if (oldfd == newfd || (flags & ~O_CLOEXEC)) return -EINVAL;
-	long r = sys_dup2(oldfd, newfd);
-	if (r >= 0) {
-		process_t *p = task_current();
-		fd_set_cloexec(p->fds, newfd, !!(flags & O_CLOEXEC));
-	}
-	return r;
+	return dup_to(oldfd, newfd, !!(flags & O_CLOEXEC));
 }
 
 #define F_DUPFD    0
@@ -1013,9 +938,8 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 
 /* ── chdir / getcwd ──────────────────────────────────────── */
 
-/* Lexically collapse "." and ".." in an absolute path (no dentry/mount walk —
- * the previous tree walk relied on parent linkage that resolved dentries don't
- * always have, so chdir into a plain dir could leave cwd at "/"). */
+/* Lexically collapse "." and ".." in an absolute path: for names that are compared,
+ * never for a lookup */
 static void path_normalize(char *path)
 {
 	char *buf = kmalloc(PATH_MAX);
@@ -1049,20 +973,16 @@ static long sys_chdir(const char *path)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
-	if (r) return r;
-	vfs_stat_t st;
-	if (vfs_stat(kp, &st) != 0) return -ENOENT;
-	if (!S_ISDIR(st.mode)) return -ENOTDIR;
-	path_normalize(kp);
-	process_t *p = task_current();
-	if (access_check(kp, 1, AT_EACCESS)) return -EACCES;
-	/* the working directory is where the walk ended, links resolved, as Linux:
-	 * a chdir through a link to a directory read back the link's path in
-	 * getcwd (LTP getcwd03) */
-	PATHBUF(real);
-	if (real && vfs_real_path(kp, real) == 0) return fs_set_cwd(p->fs, real);
-	return fs_set_cwd(p->fs, kp);
+	vfs_file_t *dir;
+	int r = resolve_path(kp, AT_FDCWD, path);
+	if (r || (r = vfs_open_dir(kp, &dir))) return r;
+	if (vfs_may_enter(dir->inode)) {
+		fput(dir);
+		return -EACCES;
+	}
+	/* called by where the walk ended, links resolved, as Linux: a chdir through a
+	 * link to a directory read back the link's path in getcwd (LTP getcwd03) */
+	return fs_set_cwd(task_current()->fs, dir, vfs_file_name(dir));
 }
 
 static long sys_chroot(const char *path)
@@ -1072,74 +992,70 @@ static long sys_chroot(const char *path)
 	 * chroot (its paths stay under the old root; setuid there is inert) */
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
-	if (r) return r;
-	vfs_dentry_t *d = vfs_dentry_resolve(kp);
-	if (!d || !d->inode) return -ENOENT;
-	if (!S_ISDIR(d->inode->mode)) return -ENOTDIR;
+	vfs_file_t *dir;
+	int r = resolve_path(kp, AT_FDCWD, path);
+	if (r || (r = vfs_open_dir(kp, &dir))) return r;
 	/* the path, then search permission on it, then the capability, as Linux's
 	 * ksys_chroot (LTP chroot04: EPERM before EACCES) */
-	if (access_check(kp, 1, AT_EACCESS)) return -EACCES;
-	if (!capable_own_ns((struct process *)p, CAP_SYS_CHROOT)) return -EPERM;
+	if (vfs_may_enter(dir->inode)) r = -EACCES;
+	else if (!capable_own_ns((struct process *)p, CAP_SYS_CHROOT)) r = -EPERM;
 	/* a generated directory has no dentry to hold: an empty root stands in */
-	if (vfs_dentry_is_volatile(d)) d = vfs_empty_root();
-	if (!vfs_root_get(d)) return -ENOENT;   /* removed meanwhile */
-	/* The cwd is a path under the root. One inside the new root stays where it
-	 * is, named from there; one outside becomes "/", so that nothing out of the
-	 * jail is reached through it (Linux leaves such a cwd outside). Shared under
-	 * CLONE_FS: the tasks sharing it move with it, as on Linux. */
-	const char *cwd = "/";
-	fs_path_t *was = fs_cwd_get(p->fs);
-	PATHBUF(real);
-	if (real && vfs_real_path(kp, real) == 0) {
-		size_t n = strlen(real);
-		if (n == 1) n = 0;   /* "/" itself */
-		if (strncmp(was->s, real, n) == 0 && was->s[n] == '/') cwd = was->s + n;
+	vfs_dentry_t *d = vfs_dir_dentry(dir), *top;
+	int stands_in = !d;
+	if (stands_in) d = vfs_empty_root();
+	if (!r && !vfs_root_get(d)) r = -ENOENT;   /* removed meanwhile */
+	if (r) {
+		fput(dir);
+		return r;
 	}
-	long ret = fs_set_root(p->fs, d, cwd);
-	if (ret) vfs_root_put(d);
+	/* The cwd inside the new root stays where it is, named from there; one outside
+	 * becomes the new root, so that nothing out of the jail is reached through it
+	 * (Linux leaves such a cwd outside). Shared under CLONE_FS: the tasks sharing it
+	 * move with it, as on Linux. */
+	fs_path_t *was = fs_cwd_get(p->fs);
+	int inside = !stands_in && was->dir && vfs_file_dirpath(was->dir, dir, kp, &top) == 0 && !top;
+	r = fs_set_root(p->fs, d, stands_in ? NULL : vfs_file_hold(dir),
+	                stands_in ? NULL : vfs_file_hold(inside ? was->dir : dir), inside ? kp : "/");
+	if (r) vfs_root_put(d);
+	else fs_settle(p->fs);
 	fs_path_put(was);
-	return ret;
+	fput(dir);
+	return r;
 }
 
 static long sys_pivot_root(const char *new_root, const char *put_old)
 {
 	process_t *p = task_current();
-	if (!capable_own_ns(p, CAP_SYS_ADMIN)) return -EPERM;   /* Linux: CAP_SYS_ADMIN, not uid 0 */
+	/* pivot_root(2): CAP_SYS_ADMIN in the user namespace that owns the mount namespace */
+	if (!ns_capable_task(p, current_mnt_ns()->owner, CAP_SYS_ADMIN)) return -EPERM;
 	if (p->landlock) return -EPERM;   /* Landlock: as mount */
-	char *knew = kmalloc(PATH_MAX);
-	if (!knew) return -ENOMEM;
-	char *kold = kmalloc(PATH_MAX);
-	if (!kold) { kfree(knew); return -ENOMEM; }
-	long ret = 0;
-	int rr;
-	if ((rr = resolve_path(knew, -100, new_root)) || (rr = resolve_path(kold, -100, put_old))) {
-		ret = rr; goto pr_out;
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	vfs_file_t *fnew = NULL, *fold = NULL;
+	int r = resolve_path(kp, AT_FDCWD, new_root);
+	if (!r) r = vfs_open_dir(kp, &fnew);
+	if (!r) r = resolve_path(kp, AT_FDCWD, put_old);
+	if (!r) r = vfs_open_dir(kp, &fold);
+	vfs_dentry_t *dn = r ? NULL : vfs_dir_dentry(fnew), *top;
+	if (!r && !dn) r = -EINVAL;   /* a generated directory: nothing to hold as a root */
+	/* a cwd in the old root's own directory goes to the new root's, any other stays
+	 * where it is (Linux chroot_fs_refs) */
+	fs_path_t *was = fs_cwd_get(p->fs);
+	int moves = !was->dir || (vfs_file_dirpath(was->dir, NULL, kp, &top) == 0 && !top && !kp[1]);
+	if (!r && !vfs_root_get(dn)) r = -ENOENT;   /* removed meanwhile */
+	else if (!r && (r = vfs_pivot(fnew, fold))) vfs_root_put(dn);
+	if (!r) {
+		/* Children inherit the caller's root, so an init that pivot_roots and then
+		 * execs the real init takes the whole process tree along. */
+		mnt_ns_set_root(current_mnt_ns(), dn);   /* where setns() into it puts a task */
+		const char *name = moves ? "/" : vfs_file_dirpath(was->dir, fnew, kp, &top) == 0 && !top ? kp : was->s;
+		if (fs_set_root(p->fs, dn, vfs_file_hold(fnew), vfs_file_hold(moves ? fnew : was->dir), name))
+			fs_set_root(p->fs, dn, vfs_file_hold(fnew), NULL, "/");   /* takes no memory */
 	}
-	vfs_dentry_t *dn = vfs_dentry_resolve(knew);
-	if (!dn || !dn->inode) { ret = -2; goto pr_out; }          /* ENOENT */
-	if (!S_ISDIR(dn->inode->mode)) { ret = -20; goto pr_out; } /* ENOTDIR */
-	if (vfs_dentry_is_volatile(dn)) { ret = -22; goto pr_out; } /* p->root outlives it */
-	vfs_dentry_t *dold = vfs_dentry_resolve(kold);
-	if (!dold || !dold->inode || !S_ISDIR(dold->inode->mode)) { ret = -22; goto pr_out; }
-	/* put_old must lie at or under new_root (as Linux requires) */
-	size_t nl = strlen(knew);
-	if (strncmp(kold, knew, nl) != 0 || (kold[nl] != '/' && kold[nl] != '\0')) {
-		ret = -22; goto pr_out;
-	}
-	/* Switch the caller's root to new_root. Children inherit it, so an init that
-	 * pivot_roots and then execs the real init moves the whole process tree to
-	 * the new root without global mount-tree surgery (initramfs→disk switch). */
-	if (!vfs_root_get(dn)) { ret = -2; goto pr_out; }   /* removed meanwhile */
-	vfs_dentry_t *old_root = p->fs->root;
-	vfs_pivot_paths(old_root, dn, knew, kold);
-	mnt_ns_set_root(current_mnt_ns(), dn);   /* where setns() into it puts a task */
-	p->fs->root = dn;
-	vfs_root_put(old_root);
-	ret = fs_set_cwd(p->fs, "/");
-pr_out:
-	kfree(knew); kfree(kold);
-	return ret;
+	fs_path_put(was);
+	if (fnew) fput(fnew);
+	if (fold) fput(fold);
+	return r;
 }
 
 /* As Linux: a size too small is ERANGE whatever the buffer (0 too, and NULL),
@@ -1160,15 +1076,7 @@ static long sys_getuid(void)  { return (long)from_kuid(current_user_ns(), task_c
 static long sys_geteuid(void) { return (long)from_kuid(current_user_ns(), task_current()->euid); }
 static long sys_getgid(void)  { return (long)from_kgid(current_user_ns(), task_current()->gid); }
 static long sys_getegid(void) { return (long)from_kgid(current_user_ns(), task_current()->egid); }
-static long sys_getppid(void)
-{
-	process_t *p = task_current();
-	pid_namespace_t *ns = current_pid_ns();
-	uint64_t f = spin_lock_irq(&sched_lock);
-	long r = (long)task_pid_nr_ns(proc_find_locked(p->ppid), ns);   /* 0 for none */
-	spin_unlock_irq(&sched_lock, f);
-	return r;
-}
+static long sys_getppid(void) { return (long)__atomic_load_n(&task_current()->ppid_nr, __ATOMIC_RELAXED); }
 static long sys_gettid(void)  { return (long)task_vpid(task_current()); }
 static long sys_getgroups(int size, gid_t *list) {
 	process_t *p = task_current();
