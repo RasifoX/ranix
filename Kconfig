@@ -118,7 +118,7 @@ menu "Modules"
 
 config MODULE_LOAD
 	bool "Load kernel modules from files (experimental, x86_64)"
-	default n
+	default y
 	help
 	  insmod adds a driver to the running kernel. The file must have been built
 	  for exactly this kernel; Linux's .ko files are not taken. On
@@ -290,6 +290,14 @@ config I2C_TOUCHPAD
 	help
 	  Precision Touchpads of the boards in drivers/i2c/lpss_touchpad.c, or
 	  where ranix.i2c_touchpad= says. Tried with an ELAN07C8.
+
+config ACPI_BATTERY
+	bool "Batteries and adapters through the firmware's ACPI methods"
+	depends on LAPTOP
+	default y
+	help
+	  Runs the methods with Intel's ACPICA (x86_64). Off until the kernel is
+	  started with ranix.acpi_battery=1. drivers/acpi/battery.c.
 
 config R8169
 	bool "Realtek 8168 network cards"

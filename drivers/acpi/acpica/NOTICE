@@ -11,4 +11,5 @@ Taken:    source/components/{dispatcher,events,executer,hardware,namespace,
           parser,resources,tables,utilities}/*.c, source/include/*.h and
           source/include/platform/{acenv,acenvex,acgcc,acgccex}.h.
 Left out: compiler, debugger, disassembler, tools, os_specific, other platforms.
-Changes:  none. The Ranix OS layer (acranix.h, osl) will be new files beside it.
+Changes:  three lines in include/platform/acenv.h, which name Ranix as a system.
+          The Ranix OS layer (acranix.h, osl.c) is new, beside this directory.

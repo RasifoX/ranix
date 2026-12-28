@@ -1,10 +1,11 @@
 # drivers/acpi
 
-`acpica/` is Intel's ACPICA interpreter core, imported unchanged (see
-`acpica/NOTICE`). It is **not built yet**: the Makefile does not list this
-directory. Next steps, each separately approved: a Ranix OS layer (acranix.h +
-osl), a kernel build behind a boot flag, then thermal-zone reading. Executing
-`_INI` (which writes EC RAM on the Casper Nirvana) waits for a maintainer's approval.
+`acpica/` is Intel's ACPICA interpreter core (see `acpica/NOTICE`), `osl.c` what it
+asks of a system, `battery.c` the only user: batteries and the adapter in
+`/sys/class/power_supply`, with `ranix.acpi_battery=1`.
+
+ACPI mode, events and `_INI`/`_REG` methods are not run. `osl.c` says what a method
+may write: memory outside the kernel's RAM and the embedded controller, nothing else.
 
 Host check (Pi, userspace): the same release builds as `acpiexec`
 (`generate/unix`, `NOWERROR=TRUE` for GCC 13) and loads Casper's DSDT: 5020

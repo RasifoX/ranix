@@ -175,6 +175,7 @@ WEAK void iwx_init(void) {}
 
 /* I2C_TOUCHPAD */
 WEAK void i2c_touchpad_init(void) {}
+WEAK void acpi_battery_init(void) {}
 
 /* BOOT_SPLASH */
 WEAK int  splash_wanted(void) { return 0; }

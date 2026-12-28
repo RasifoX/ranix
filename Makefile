@@ -308,6 +308,7 @@ endif
 
 # Auto-discovered: every .c in kernel/net is compiled (no textual-includes here).
 SRCS_NET = $(wildcard kernel/net/*.c)
+SRCS_ACPI = $(if $(filter x86_64,$(ARCH)),$(wildcard drivers/acpi/*.c) $(filter-out %/rsdump.c %/rsdumpinfo.c,$(wildcard drivers/acpi/acpica/*/*.c)))
 
 # Optional filesystems: dropped from the build when CONFIG_FS_x != y (their
 # *_register() calls in vfs.c are #if IS_ENABLED(CONFIG_FS_x)-guarded so the
@@ -368,7 +369,7 @@ SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF) $(M
     drivers/block/zram.c \
     drivers/block/loop.c \
     drivers/block/dm.c \
-    $(wildcard drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) \
+    $(wildcard drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) $(SRCS_ACPI) \
     drivers/input/input_core.c \
     drivers/input/input_dev.c \
     drivers/input/input_sysfs.c \
@@ -404,6 +405,7 @@ OPT_ZRAM              = drivers/block/zram.c
 OPT_E1000             = drivers/net/e1000.c
 OPT_IWX               = drivers/net/iwx/%
 OPT_I2C_TOUCHPAD      = drivers/i2c/%
+OPT_ACPI_BATTERY      = drivers/acpi/%
 OPT_R8169             = drivers/net/rtl8168%
 OPT_KVM               = arch/x86_64/kvm% arch/x86_64/vmx%
 OPT_SUSPEND           = kernel/suspend.c arch/x86_64/sleep.c arch/x86_64/wakeup.S
@@ -423,6 +425,9 @@ OPTIONS  = $(patsubst OPT_%,%,$(filter OPT_%,$(.VARIABLES)))
 LEFT_OUT = $(foreach o,$(OPTIONS),$(if $(filter n,$(CONFIG_$(o))),$(OPT_$(o))))
 
 SRCS_C   = $(filter-out $(LEFT_OUT),$(SRCS_KERNEL) $(SRCS_SOUND) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS))
+
+# ACPICA, as Intel wrote it: its own headers, and none of our warnings
+$(BUILD_DIR)/drivers/acpi/%.o: CFLAGS += -D__RANIX__ -DACPI_USE_BUILTIN_STDARG -DACPI_USE_SYSTEM_CLIBRARY -Idrivers/acpi -Idrivers/acpi/acpica/include -Idrivers/acpi/acpica/include/platform -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-format-nonliteral -Wno-error=format-nonliteral
 
 # i915 GT code ported from Linux (MIT) builds against the LinuxKPI shim headers
 $(BUILD_DIR)/drivers/gpu/drm/i915/%.o: CFLAGS += -Idrivers/gpu/linuxkpi/include -Idrivers/gpu/drm/i915
@@ -1340,6 +1345,7 @@ module_kit_install: module-kit
 	install -d $(DESTDIR)/usr/src
 	rm -rf $(DESTDIR)/usr/src/ranix-$(KERNELRELEASE)
 	cp -r $(MODULE_KIT) $(DESTDIR)/usr/src/ranix-$(KERNELRELEASE)
+	if [ -f $(MODULE_KIT)/ranix-nvidia ]; then install -D -m 755 $(MODULE_KIT)/ranix-nvidia $(DESTDIR)/usr/sbin/ranix-nvidia; fi
 	@echo "  INSTALL $(DESTDIR)/usr/src/ranix-$(KERNELRELEASE)"
 
 # Ranix's own user ABI headers as <ranix/*.h>. A libc is built against the

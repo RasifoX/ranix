@@ -119,6 +119,7 @@ void board_drivers_register(void)
 	INITCALL(i2c_touchpad_init);   /* HID over I2C on Intel LPSS: boards in its table */
 	INITCALL(casper_ec_init);      /* one laptop's EC: the one way into it */
 	INITCALL(casper_power_init);   /* its adapter and battery (EC RAM); needs casper_ec_init */
+	INITCALL(acpi_battery_init);   /* others', by ACPI methods: ranix.acpi_battery=1 */
 	INITCALL(acpi_button_start);   /* power button; the SCI (ranix.sci=1) needs the EC's board known */
 	INITCALL(arch_sleep_init);     /* suspend: what blocks S3, /proc/hwdiag power sleep */
 	INITCALL(ec_keys_init);        /* its events (keys, power, lid); off unless asked for */
