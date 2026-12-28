@@ -58,7 +58,7 @@ change ../../arch/nvalloc/unix/src/os.c 1 '
 	/_osAddMappingContext\(&tNvamc, &offset\)/ { near = 8 }
 	near-- > 0 && sub(/if \(status == NV_ERR_NOT_SUPPORTED\)/, "if (status == NV_ERR_NOT_SUPPORTED \\&\\& memArea.numRanges == 1) /* Ranix */") { n++ }'
 for part in nvidia nvidia-modeset; do
-	make -C "$DIR/src/src/$part" -j"${JOBS:-8}" >"$DIR/build.log" 2>&1 || { tail -n 20 "$DIR/build.log"; exit 1; }
+	make -C "$DIR/src/src/$part" TARGET_OS=Linux TARGET_ARCH=x86_64 -j"${JOBS:-8}" >"$DIR/build.log" 2>&1 || { tail -n 20 "$DIR/build.log"; exit 1; }
 done
 ln -sf src/src/nvidia/_out/Linux_x86_64/nv-kernel.o "$DIR/nv-kernel.o"
 # the two share names of their own; only what the system calls is seen from outside

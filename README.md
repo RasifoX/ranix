@@ -1,8 +1,8 @@
 # Ranix
 
 Ranix is a Unix-like kernel. It runs on x86_64 and on 32-bit MIPS; an aarch64
-port is in the tree but not working yet. Debian, Alpine and Void userlands run
-on it as their distributions ship them (docs/DISTRO.md).
+port starts on QEMU's `virt` machine and is at its beginning. Debian, Ubuntu, Arch,
+Alpine and Void userlands run on it as their distributions ship them (docs/DISTRO.md).
 
 Status: experimental. Expect bugs. Do not put it on a machine whose data you
 cannot afford to lose.
@@ -30,6 +30,9 @@ Quit QEMU with `Ctrl-A` then `X`.
 - Putting a distribution on Ranix: `docs/DISTRO.md`
 - NVIDIA graphics cards, experimental: `docs/NVIDIA.md`
 - Kernel modules, experimental: `docs/MODULES.md`
+- Sound: `docs/SOUND.md`
+- Windows programs: `docs/WINDOWS.md`
+- The package for Debian and Ubuntu: `docs/PACKAGE.md`
 - Documentation: https://ranix.org/docs/ (building, running in QEMU, hardware)
 - Releases and signed tarballs: https://ranix.org/releases/
 - Bugs and questions: https://github.com/RasifoX/ranix/issues

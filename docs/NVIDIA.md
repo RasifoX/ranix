@@ -104,6 +104,11 @@ modules, checks both by their SHA-256, builds the module, loads it, and has it l
 at every later start of Ranix, open to every user of the computer (`users=1`, see above).
 Open programs have to be started again to see the card.
 
+Tried from end to end, in a virtual machine that was given an RTX 4060: Debian 13 and
+Arch. Ubuntu has not been tried. On Debian, if Linux uses Debian's own NVIDIA packages,
+have the whole set of them (`nvidia-driver-libs`). With only some of them installed,
+Debian can leave `libEGL.so.1` out of the linker's path, and Vulkan finds no card.
+
 - Cut off in the middle, by a lost connection or the power: run it again. It goes on
   from what is there.
 - **After a kernel update** run it again. The module fits only the kernel it was built

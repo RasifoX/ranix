@@ -156,7 +156,7 @@ menu "Sound"
 
 config SND
 	bool "ALSA sound (experimental)"
-	default n
+	default y
 	help
 	  Sound as alsa-lib, PipeWire and PulseAudio use it: /dev/snd and
 	  /proc/asound, with recording, several rates and every codec of an

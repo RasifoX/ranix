@@ -3,7 +3,8 @@ Description=Ranix: note how the start went
 After=getty.target local-fs.target
 
 [Service]
-Type=oneshot
+# not oneshot: what comes after multi-user.target, a desktop on some systems, must not wait for it
+Type=exec
 RemainAfterExit=yes
 ExecStart=/usr/lib/ranix-kernel/boot-check
 ExecStop=/usr/lib/ranix-kernel/boot-check stop

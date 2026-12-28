@@ -130,8 +130,12 @@ static int alsa_room(struct dev *d, int n)
 static int oss_open(struct dev *d)
 {
 	int v, bits = 0;
+	static int said;
 	d->fd = open("/dev/dsp", (d->dir == RXSND_IN ? O_RDONLY : O_WRONLY) | O_CLOEXEC);
-	if (d->fd < 0) return -1;
+	if (d->fd < 0) {
+		if (errno == EBUSY && !said++) fprintf(stderr, "sound: another program has the sound device, so this one is silent until it is closed\n");
+		return -1;
+	}
 	/* pieces of a period, as many as the length wants */
 	while ((1 << bits) < d->f.period * 4) bits++;
 	int n = d->f.buffer * 4 / (1 << bits);

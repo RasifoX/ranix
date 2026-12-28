@@ -133,8 +133,8 @@ and, where there is more than one, `BOARD`:
 | ARCH | BOARD | Output | State |
 |---|---|---|---|
 | `x86_64` | (one) | `build/ranix.elf` (multiboot2, PVH) | main target |
-| `aarch64` | `raspi4` (default) | `build/ranix.elf`; `make image` -> `kernel8.img` | in the tree, not working yet (README) |
-| `aarch64` | `virt` | `build/ranix.elf` and `build/ranix.bin` | as above |
+| `aarch64` | `raspi4` (default) | `build/ranix.elf`; `make image` -> `kernel8.img` | builds; not known to start |
+| `aarch64` | `virt` | `build/ranix.elf` and `build/ranix.bin` | starts; at its beginning (README) |
 | `mips32` | `malta` (default) | `build/ranix.elf` | in the tree |
 | `mips32` | `bcm63168` | `build/ranix.elf` (started from RAM by a serial loader) | in the tree |
 

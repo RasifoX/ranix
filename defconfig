@@ -41,7 +41,7 @@ CONFIG_NET=y
 #
 # Sound
 #
-# CONFIG_SND is not set
+CONFIG_SND=y
 
 #
 # Filesystems

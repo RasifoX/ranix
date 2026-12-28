@@ -139,17 +139,11 @@ root partition by default.
 
 ### Filesystems for `/`
 
-ext4 is read and written with extents, 64-bit sizes and `metadata_csum`;
-ext3's journal is replayed at mount. From `kernel/fs/ext2.c`: inline data,
-`meta_bg`, `bigalloc` and quota are not supported, and adding a name to a
-hashed (`dir_index`) directory that also has `metadata_csum` fails with
-`EROFS`. A Debian `mkfs.ext4` sets both, and big directories such as
-`/usr/bin` become hashed. Until that is fixed, make the root filesystem with
-
-    mkfs.ext4 -O ^metadata_csum ROOTDEV       # or -O ^dir_index
-
-(the source says a directory without `metadata_csum` loses its index on the
-first new name, as Linux's ext2 does; not measured for this document).
+ext4 is read and written as a distribution's own `mkfs.ext4` makes it, with extents,
+64-bit sizes and `metadata_csum`; the journal is replayed at mount. Inline data,
+`meta_bg`, `bigalloc` and quota are not supported (`kernel/fs/ext2.c`). A hashed
+(`dir_index`) directory loses its index when a name is added to it; Linux still reads it,
+and `e2fsck -D` makes the index again.
 Also in the tree: FAT (vfat), exFAT, NTFS, ISO 9660, tmpfs, overlayfs,
 devtmpfs, procfs, sysfs.
 
@@ -166,10 +160,12 @@ Checked by the test suite on x86_64 under QEMU/KVM:
 - Alpine: `apk add` of local packages into a new root
 - bash, CPython 3.12, curl with TLS, dropbear ssh, strace
 
-Unknown, being measured:
+Started whole from a disk in a virtual machine, with systemd as PID 1:
 
-- systemd as PID 1
-- a full Debian 13 (trixie) system booted from a disk
+- Debian 13 (trixie) and Ubuntu 24.04, with the deb package (docs/PACKAGE.md)
+- Arch, with KDE Plasma on an X server, a browser and sound
+
+On real computers a distribution has only been tried a little. Expect trouble there.
 
 ## Things a distribution will notice
 
@@ -179,15 +175,7 @@ Unknown, being measured:
 - Disks and partitions have Linux's names (`sda3`, `nvme0n1p2`, `vda1`). Refer
   to filesystems by UUID, PARTUUID or label all the same: which disk is `sda`
   depends on the order they are found in.
-- No loadable modules; `/lib/modules/VERSION` holds only the built-in list.
+- Linux's `.ko` files do not load. A module has to be built for exactly this kernel
+  (docs/MODULES.md); `/lib/modules/VERSION` holds only the built-in list.
 - x86_64 needs a 64-bit CPU; aarch64 and mips32 are in the tree, but no
   distribution has been put on them.
-
-## The debian-ranix images
-
-`debian-ranix-headless` and `debian-ranix-graphics` are Debian with the Ranix
-kernel and nothing changed in Debian: Debian 13 (trixie), made with
-`debootstrap --variant=minbase`, Debian's default init (systemd), ssh and
-network tools; the graphics one adds a desktop. They are being made now; the
-scripts that build them are not in this tree yet, and whether they boot is
-not known yet. When they are added, this section will name them.

@@ -128,7 +128,7 @@ remove() {
 
 TOOLS=
 if command -v apt-get >/dev/null; then
-	TOOLS="clang lld llvm make gcc g++ curl ca-certificates xz-utils kmod"
+	TOOLS="clang lld llvm make gcc g++ curl ca-certificates xz-utils kmod libegl1 libgl1"   # NVIDIA's Vulkan needs libEGL.so.1
 	missing() { for p in $TOOLS; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q ' installed' || printf '%s ' "$p"; done; }
 	tools_bytes() { apt-get install --no-install-recommends --print-uris -qq "$@" 2>/dev/null | awk '{ s += $3 } END { printf "%d\n", s }'; }
 	# another apt may be at work, or one that was cut off has left packages half set up
@@ -139,10 +139,13 @@ if command -v apt-get >/dev/null; then
 	tools_fresh() { apt-get update -qq; }
 	tools_hint="sudo apt update"
 elif command -v pacman >/dev/null; then
-	TOOLS="clang lld llvm make gcc curl ca-certificates xz kmod"
+	TOOLS="clang lld llvm make gcc curl ca-certificates xz kmod libglvnd libxext"
 	missing() { for p in $TOOLS; do pacman -Qq "$p" >/dev/null 2>&1 || printf '%s ' "$p"; done; }
 	tools_bytes() { pacman -Sp --print-format %s "$@" 2>/dev/null | awk '{ s += $1 } END { printf "%d\n", s }'; }
-	tools_get() { pacman -S --needed --noconfirm "$@"; }
+	tools_get() {
+		[ -d /etc/pacman.d/gnupg ] || { pacman-key --init && pacman-key --populate; } || return 1   # a fresh image has no keys yet
+		pacman -S --needed --noconfirm "$@"
+	}
 	tools_fresh() { [ -n "$(ls /var/lib/pacman/sync 2>/dev/null)" ] || pacman -Sy; }
 	tools_hint="sudo pacman -Syu"
 fi

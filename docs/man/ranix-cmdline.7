@@ -272,6 +272,11 @@ Suspend to RAM test path.
 Embedded controller features of supported laptops: battery reading (on unless
 0), events and keys (off unless 1), the OS flags at boot (off unless 1).
 .TP
+.BR ranix.acpi_battery= 1
+Batteries and power adapters through the firmware's own ACPI methods, shown in
+/sys/class/power_supply. Off unless 1. The methods can read memory and use the
+embedded controller; other writes are refused.
+.TP
 .BR ranix.hda_automute= 0
 Keep the speakers on when headphones are plugged in.
 .TP
@@ -289,8 +294,7 @@ and the register of its HID descriptor
 .RI ( _DSM ),
 for example
 .IR ranix.i2c_touchpad=00:15.0,15,1 .
-Where no such device answers, nothing is used. This driver has not been tried on
-a device yet.
+Where no such device answers, nothing is used. Tried with an ELAN07C8.
 .TP
 .B ranix.drmcopy
 The display copies frames instead of flipping.

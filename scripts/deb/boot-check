@@ -15,6 +15,8 @@ login_is_up() {
 		'getty@*' 'serial-getty@*' display-manager.service ssh.service ssh.socket | cut -d' ' -f1); do
 		[ -n "$unit" ] && return 0
 	done
+	# a desktop that logs its user in by itself
+	[ -n "$(loginctl list-sessions --no-legend 2>/dev/null)" ] && return 0
 	return 1
 }
 

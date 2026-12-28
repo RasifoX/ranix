@@ -53,6 +53,8 @@ the Windows program as 32-bit code.
 - A program gets the environment without the variables that hold Unix paths or
   mean something else on Windows (`HOME`, `PATH`, `TMPDIR`, ...); it finds
   `USERPROFILE`, `TEMP` and the like of Windows instead.
+- Sound goes to the desktop's sound server and is mixed with what else plays
+  ([SOUND.md](SOUND.md)).
 - The exit code is the program's, its lowest 8 bits as for every process.
 - A redirected file has one position for the shell and every program that writes
   to it, as in `{ ./a.exe; echo end; } > file`.

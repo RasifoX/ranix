@@ -48,7 +48,8 @@ the first entry to GRUB as well.)
 | `ranix-try --status` | what is set, and whether there is a report |
 | `ranix-keep` | Ranix is the default from now on; refused until this very build has reached the login once |
 | `ranix-keep --off` | `GRUB_DEFAULT` holds again |
-| `apt purge ranix-kernel` | takes everything away |
+| `ranix-nvidia` | sets up an NVIDIA card, from the GTX 16 and RTX 20 series on; run under Ranix ([NVIDIA.md](NVIDIA.md)) |
+| `apt purge ranix-kernel` | takes everything away; `ranix-nvidia --remove` first, if it was used |
 
 ## When it does not start
 
