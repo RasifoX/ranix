@@ -1087,15 +1087,13 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		if (sr) return sr;
 		if (vfs_mount_unbindable_at(ksrc)) return -EINVAL;
 		/* kept: a cgroupfs or /proc/PID name gets a dentry the mount can hold */
-		uint32_t under = 0;
-		unsigned long sfl = vfs_path_mnt_flags(ksrc);
-		vfs_dentry_t *src = vfs_dentry_resolve_kept(ksrc);
-		vfs_dentry_t *mp = src ? vfs_mountpoint_kept(ktarget, &under) : NULL;
-		long br = !src || !mp || !src->inode || !mp->inode ? -ENOENT
-		        : S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode) ? -ENOTDIR
-		        : vfs_bind(current_mnt_ns(), mp, src, ktarget, sfl, under, (flags & MS_REC) != 0);
-		if (mp) vfs_dentry_unpin(mp);
-		if (src) vfs_dentry_unpin(src);
+		vfs_place_t src = vfs_place_kept(ksrc, 0), mp = { NULL, NULL };
+		if (src.d) mp = vfs_place_kept(ktarget, 1);
+		long br = !src.d || !mp.d || !src.d->inode || !mp.d->inode ? -ENOENT
+		        : S_ISDIR(src.d->inode->mode) != S_ISDIR(mp.d->inode->mode) ? -ENOTDIR
+		        : vfs_bind(current_mnt_ns(), mp, src, VFS_BIND_AS_SOURCE, (flags & MS_REC) != 0);
+		if (mp.d) vfs_dentry_unpin(mp.d);
+		if (src.d) vfs_dentry_unpin(src.d);
 		return br;
 	}
 

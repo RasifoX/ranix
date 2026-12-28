@@ -488,8 +488,8 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 	int ar = mount_api_allowed();
 	if (ar) return ar;
 	if (vfs_mount_unbindable_at(kp)) return -EINVAL;
-	vfs_mount_t *m = vfs_mount_clone_detached(kp, vfs_path_mnt_flags(kp), (flags & AT_RECURSIVE_) != 0);
-	if (!m) return -ENOENT;
+	vfs_mount_t *m = vfs_mount_clone_detached(kp, (flags & AT_RECURSIVE_) != 0, &ar);
+	if (!m) return ar;
 	vfs_mount_hold(m);   /* across the fd's making: none would free it meanwhile */
 	r = vfs_mount_fd(m, cloexec);
 	vfs_mount_put(m);

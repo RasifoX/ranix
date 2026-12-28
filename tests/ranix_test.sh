@@ -1443,6 +1443,7 @@ check "c-idmap"            "OK"                 "$(timeout 30 /bin/test_idmap 2>
 # a mount made inside a recursive bind covers the copy only (systemd service sandbox)
 check "c-bindctx"          "OK"                 "$(timeout 20 /bin/test_bindctx 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-bindalone"       "OK"                 "$(timeout 30 /bin/test_bindalone 2>&1 | last)"
+check "c-bindcopy"        "OK"                 "$(timeout 60 /bin/test_bindcopy 2>&1 | last)"
 # a name below a directory descriptor inside a bind of "/" finds that bind's mounts (systemd's sandbox; polkit)
 check "c-binddirfd"        "OK"                 "$(timeout 20 /bin/test_binddirfd 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # generic netlink controller (nlctrl, ENOENT for absent families) and IFA_FLAGS on every address

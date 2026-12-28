@@ -595,6 +595,9 @@ typedef struct vfs_dentry {
     uint8_t            shared;   /* its filesystem has other trees that show the same inodes, each with
                                   * dentries of its own (devtmpfs mounted twice, an overlay's upper layer) */
     uint8_t            keeps;    /* and so its inode stays as long as it does: counted in shown */
+    uint8_t            going;    /* a mount is taken off it: set only while they are (mnt_prop_take) */
+    int16_t            named_len;    /* the start of named_in's mnt_path that is this one's; -1: no name */
+    struct vfs_mount  *named_in;     /* set only while the mounts are named (mounts_name), under vfs_lock */
     struct vfs_dentry *grave_next;   /* its own link: next stays what a walker follows */
     struct vfs_dentry **pprev;   /* the link pointing here (parent->child or a sibling's next); NULL if in no list */
     struct vfs_dentry *lru_prev, *lru_next;   /* cache order, newest first; under vfs_lock */
@@ -626,16 +629,30 @@ typedef struct vfs_sb_ops {
     void   (*rest)(void *priv);
 } vfs_sb_ops_t;
 
+/* Something a path walk may still be reading. fn(d) runs once every syscall that
+ * had walked a path when vfs_defer was called has finished, the caller's own
+ * included. d is the caller's. */
+typedef struct vfs_deferred {
+    struct vfs_deferred *next;
+    void               (*fn)(struct vfs_deferred *d);
+} vfs_deferred_t;
+
+/* a mount among those that carry one propagation number (kernel/mnt_prop.c) */
+typedef struct { struct vfs_mount *next, *prev, *more; } vfs_mount_links_t;
+
 typedef struct vfs_mount {
     /* what a walk of the table looks at in every entry, in one cache line */
     vfs_dentry_t      *mountpoint;
     vfs_dentry_t      *root;
     struct vfs_mount  *next;
+    struct vfs_mount  *prev;
+    /* its place in the tree (kernel/mnt_tree.c): it lies on mountpoint of parent, and only
+     * a walk that is in parent sees it there. NULL: the top of a table or of a detached tree */
+    struct vfs_mount  *parent, *hash_next;
+    struct vfs_mount  *kids, *kid_last, *kid_next, *kid_prev;   /* those on it, oldest first */
+    struct mnt_namespace *ns;         /* whose table it is in; NULL: none (detached, or gone) */
+    struct vfs_mount  *twin;          /* its copy, while a tree is copied */
     uint32_t           mnt_id;        /* mountinfo's mount ID, fixed for the entry's life */
-    uint32_t           under_id;      /* made through a bind of a tree into another place: that
-                                       * bind's mnt_id, and only walks that came in through it see
-                                       * this mount (Linux keys mounts by parent mount and dentry;
-                                       * here the dentries are the tree's own). 0: every walk */
     int                pin_root;      /* root belongs to another mount's tree (session views) */
     const char        *fstype;        /* points at fstype_name (self-owned copy) */
     char               fstype_name[32];
@@ -655,24 +672,12 @@ typedef struct vfs_mount {
                                        * filesystem is only ever read, and one that asks is told */
     const char        *fs_opts;       /* the filesystem's own options, comma separated, while its
                                        * mount function runs; NULL: none */
-    char               mnt_path[256]; /* absolute mountpoint path, for flag/fstype lookup */
-    const void        *path_root;     /* the root mnt_path was written from (mount(2), MS_MOVE,
-                                       * pivot_root): mountinfo shows mnt_path to the tasks with
-                                       * that root, so a mount made through a bind of a tree shows
-                                       * where it was made, not where its dentry first appears.
-                                       * Compared, never followed. NULL: by its dentry */
+    char               mnt_path[256]; /* its path from a task's root, while the table is listed */
+    int                shown;         /* and whether there is one */
     void              *bdev;          /* block device under it, counted in its users; else NULL */
     struct vfs_mount  *sb_next, **sb_pprev;   /* the mounts by filesystem (sb_mounts) */
     uint32_t           sdev;          /* st_dev of everything on it, SDEV_MKDEV form: its disk's number,
                                        * else major 0; a bind shares its source's */
-    struct vfs_dentry *over;          /* the old root pivot_root put here (pinned), a directory of the
-                                       * mount over_id: what asks for the mount there gets this one. A walk does not
-                                       * go into it: the new root's tree is all there is to see */
-    uint32_t           over_id;
-    uint8_t            topped;        /* pivot_root made it the root: its mountpoint is in the tree it left, and
-                                       * nothing is above it */
-    int                alone;         /* bound without MS_REC: what is mounted in the tree it shows
-                                       * does not show through it, only what is mounted through it */
     char               source[128];   /* what mount(2) was given (Linux mnt_devname): "/dev/sda3",
                                        * "tmpfs", "none"; a bind keeps its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
@@ -680,7 +685,10 @@ typedef struct vfs_mount {
                                        * the entry readable but, as on Linux, do not keep it mounted */
     uint32_t           writers;       /* of those, open for writing: a read-only remount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
-    int                sb_put;        /* and lets go of its filesystem (kill_sb) */
+    int                sb_keep;       /* the boot's root: its filesystem and it stay for good */
+    int                leaving;       /* while mounts are taken (mnt_take_tree): */
+#define MNT_LEAVES      1             /* it is one of them (or its type changes, mnt_prop_change_marked) */
+#define MNT_LEAVES_WITH 2             /* a copy of one: it goes too if nothing stays on it */
     int                left;          /* taken out of its table (vfs_lock): a bind's root is not pinned
                                        * any more, though who holds the entry may still look at the rest */
     int                detached;      /* made by fsmount/open_tree, in no table yet: the files
@@ -689,11 +697,19 @@ typedef struct vfs_mount {
     int                expire_mark;   /* MNT_EXPIRE seen once (Linux mnt_expiry_mark) */
     /* propagation (kernel/mnt_prop.c): the peer group it is in (0: not shared),
      * the one it receives mount events from (0: not a slave), and whether a
-     * bind of it is refused. Under vfs_lock. */
+     * bind of it is refused; then its links by those two numbers, and, for one event,
+     * the mounts that receive it. Under vfs_lock. */
     uint32_t           prop_group;
     uint32_t           prop_master;
     int                unbindable;
+    vfs_mount_links_t  prop_links[2];
+    struct vfs_mount  *prop_list, *prop_lead, *prop_from, *prop_copy, *prop_to;
+    uint32_t           prop_event, prop_n;
+    struct vfs_deferred defer;        /* a walk may look at it until its call ends */
 } vfs_mount_t;
+
+/* Where a path leads: a directory (or file) of one mount. m NULL: on none */
+typedef struct { vfs_mount_t *m; vfs_dentry_t *d; } vfs_place_t;
 
 /* ── file descriptor table ───────────────────────────────── */
 #define FD_MAX      CONFIG_FD_MAX   /* soft default for RLIMIT_NOFILE; table grows beyond this */
@@ -790,10 +806,10 @@ typedef struct mnt_namespace {
     volatile uint32_t event;   /* mount table changes in this namespace (mountinfo poll) */
     struct poll_src   changed; /* and who waits for one */
     struct mnt_namespace *ns_next;   /* every table, from init_mnt_ns (vfs_lock) */
-    struct vfs_dentry *root;   /* its "/" as pivot_root last made it (held, vfs_root_get);
-                                * NULL: the boot root. setns() moves a joiner there */
+    struct vfs_mount *oldest;  /* the other end of mounts */
+    struct vfs_mount *top;     /* the one all others lie on: "/" for setns(), with what is on it */
+    unsigned int nmounts, coming;   /* how many, and how many an unfinished event adds */
     struct user_namespace *owner;   /* the user namespace it was made for (held); NULL: the first */
-    uint32_t root_view;   /* the bind of a tree pivot_root made "/" (its mnt_id), 0: none */
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
@@ -806,26 +822,22 @@ void             mnt_ns_put(mnt_namespace_t *ns);
  * receives from them instead (slave), as Linux's CL_SHARED_TO_SLAVE. */
 struct user_namespace;
 mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner);
-mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags);
-vfs_dentry_t    *mnt_ns_root_get(mnt_namespace_t *ns);   /* held for a task's root (vfs_root_put); NULL: the boot root */
-void             mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root);   /* pivot_root */
-vfs_mount_t     *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *path,
-                              const char *fstype, void *data, unsigned long flags);
+mnt_namespace_t *mnt_ns_rooted(vfs_place_t root, unsigned long flags);
+int              mnt_ns_root_open(mnt_namespace_t *ns, struct vfs_file **f);   /* an O_PATH file on what is on top of ns, its directory held as a root (vfs_root_get) */
+vfs_mount_t     *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *fstype, void *data, unsigned long flags);
 struct vfs_file;
 mnt_namespace_t *nsfile_to_mnt(struct vfs_file *f);
 int              vfs_move_mount(const char *src, const char *target);   /* MS_MOVE */
 /* The new mount API's detached mounts (kernel/sys/syscall_mountapi.c) */
 vfs_mount_t     *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
                                          const char *source, const char *opts, int *err);   /* fsconfig CMD_CREATE: data as mount(2)'s fill; *err why not, -EBUSY: the disk is another's */
-vfs_mount_t     *vfs_mount_clone_detached(const char *path, unsigned long flags, int rec);   /* open_tree CLONE */
+vfs_mount_t     *vfs_mount_clone_detached(const char *path, int rec, int *err);   /* open_tree CLONE */
 vfs_mount_t     *vfs_mount_clone_detached_of(vfs_mount_t *m, int rec, int *err);   /* the same of a held mount */
 int              vfs_mount_fd(vfs_mount_t *m, int cloexec);   /* an O_PATH fd on its root */
 int              vfs_mount_attach(vfs_mount_t *m, const char *target);   /* move_mount of a detached one */
 vfs_mount_t     *vfs_mount_rooted(const char *path);   /* the mount path is the root of, held; NULL none */
 vfs_mount_t     *vfs_file_mount_hold(struct vfs_file *f);   /* the mount f is the root of, held; NULL none */
-#define VFS_MNT_NONE 0xffffffffu   /* no mnt_id: in the boot tree, below no mount */
-uint32_t         vfs_file_walked_mnt(const vfs_file_t *f);
-void             vfs_mount_hold(vfs_mount_t *m);
+int              vfs_mount_hold(vfs_mount_t *m);   /* 0: it is gone */
 void             vfs_mount_put(vfs_mount_t *m);        /* a detached one goes with its last holder */
 void             vfs_mount_ctx_hold(vfs_mount_t *m);   /* a hold already taken becomes a context's */
 void             vfs_mount_ctx_put(vfs_mount_t *m);    /* a context's hold, released */
@@ -837,9 +849,13 @@ int              vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, un
  * conditions, and the mount paths shown from the root follow. 0: the caller's root
  * is to become new_root; else -errno, nothing changed */
 int              vfs_pivot(vfs_file_t *new_root, vfs_file_t *put_old);
-int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir,
-                          const char *name, unsigned long flags, uint32_t under, int rec);
-vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
+/* In ns, a bind of the place of (its tree with rec), on top of what is at on. flags: MS_* of
+ * its own, or VFS_BIND_AS_SOURCE */
+#define VFS_BIND_AS_SOURCE (~0UL)
+int              vfs_bind(mnt_namespace_t *ns, vfs_place_t on, vfs_place_t of, unsigned long flags, int rec);
+vfs_place_t      vfs_place_top(vfs_place_t at);        /* at, or what is on top of it */
+vfs_place_t      vfs_place_kept(const char *path, int down);   /* d pinned for the caller; down: what is on top */
+vfs_place_t      vfs_place_walked(vfs_dentry_t *d);    /* d, which the task's last walk came to */
 /* mount(2) MS_SHARED, MS_SLAVE, MS_PRIVATE or MS_UNBINDABLE (type) on the
  * mount whose root path is, with rec the mounts below it too: -EINVAL when
  * path is no mount's root */
@@ -854,13 +870,6 @@ int        vfs_mounted_here(const char *path, void *bdev);   /* 1: bdev is alrea
 void       vfs_mounts_changed(void);
 void       vfs_mounts_changed_in(mnt_namespace_t *ns);
 void       vfs_inode_free(vfs_inode_t *in);    /* a lookup result no dentry took; no-op if cached */
-/* Something a path walk may still be reading. fn(d) runs once every syscall that
- * had walked a path when vfs_defer was called has finished, the caller's own
- * included. d is the caller's. */
-typedef struct vfs_deferred {
-    struct vfs_deferred *next;
-    void               (*fn)(struct vfs_deferred *d);
-} vfs_deferred_t;
 void       vfs_defer(vfs_deferred_t *d);
 void       vfs_inode_orphan(vfs_inode_t *in);
 void       vfs_inode_put(vfs_inode_t *in);     /* an open (open_refs) lets go; the last one frees */
@@ -1219,10 +1228,6 @@ extern unsigned long pipe_user_pages_soft, pipe_user_pages_hard;     /* /proc/sy
  * inode means anything, and a dentry kept past that must not be one. */
 vfs_dentry_t *vfs_dentry_resolve(const char *path);
 vfs_dentry_t *vfs_dentry_resolve_kept(const char *path);   /* pinned: vfs_dentry_unpin; for binds */
-/* The same for what a mount goes on: in what is mounted there already, also where the
- * path is "."; path (PATH_MAX) becomes its name, *under the view it is seen in
- * (vfs_mount_t.under_id) */
-vfs_dentry_t *vfs_mountpoint_kept(char *path, uint32_t *under);
 /* names below top come and go by another way too (an overlay's upper layer): what
  * the cache shows there keeps its inodes, as in a filesystem mounted twice */
 void          vfs_dentry_share(vfs_dentry_t *top);

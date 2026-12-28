@@ -1047,7 +1047,6 @@ static long sys_pivot_root(const char *new_root, const char *put_old)
 	if (!r) {
 		/* Children inherit the caller's root, so an init that pivot_roots and then
 		 * execs the real init takes the whole process tree along. */
-		mnt_ns_set_root(current_mnt_ns(), dn);   /* where setns() into it puts a task */
 		const char *name = moves ? "/" : vfs_file_dirpath(was->dir, fnew, kp, &top) == 0 && !top ? kp : was->s;
 		if (fs_set_root(p->fs, dn, vfs_file_hold(fnew), vfs_file_hold(moves ? fnew : was->dir), name))
 			fs_set_root(p->fs, dn, vfs_file_hold(fnew), NULL, "/");   /* takes no memory */

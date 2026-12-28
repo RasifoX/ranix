@@ -25,11 +25,13 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include "../../include/uapi/asess.h"
 
 #ifndef SYS_open_tree
 #define SYS_open_tree 428
@@ -188,6 +190,57 @@ static void by_fsopen(const char *dev)
 	close(f);
 }
 
+/* a bind of the disk says that it is read-only, and a remount to rw is EROFS */
+static void stays_ro(const char *at)
+{
+	struct statvfs v;
+	if (statvfs(at, &v)) FAIL("statvfs %s: %s", at, strerror(errno));
+	else if (!(v.f_flag & ST_RDONLY)) FAIL("%s does not say that it is read-only", at);
+	int r = mount(NULL, at, NULL, MS_REMOUNT, NULL);
+	if (!r) FAIL("remount,rw of %s is answered with 0", at);
+	else if (errno != EROFS) FAIL("remount,rw of %s: %s", at, strerror(errno));
+	no_change(at);
+}
+
+/* the disk below a directory that is bound with all that is mounted in it */
+static void by_rbind(void)
+{
+	mkdir("/m/e", 0755);
+	if (mount("none", "/m/e", "tmpfs", 0, NULL)) { FAIL("tmpfs: %s", strerror(errno)); return; }
+	mkdir("/m/e/a", 0755);
+	mkdir("/m/f", 0755);
+	if (mount("/m/a", "/m/e/a", NULL, MS_BIND, NULL) || mount("/m/e", "/m/f", NULL, MS_BIND | MS_REC, NULL))
+		FAIL("rbind: %s", strerror(errno));
+	stays_ro("/m/f/a");
+	if (mkdir("/m/f/beside", 0755)) FAIL("the directory around the disk: %s", strerror(errno));
+	mount(NULL, "/m/f/a", NULL, MS_REMOUNT | MS_BIND, NULL);
+	no_change("/m/f/a");
+	if (umount("/m/f/a") || umount("/m/f") || umount("/m/e/a") || umount("/m/e")) FAIL("umount: %s", strerror(errno));
+}
+
+/* the disk as the directory an agent session may write to */
+static void by_session(void)
+{
+	struct asess_attr a = { .size = sizeof a, .uid = 1000, .gid = 1000 };
+	struct statvfs v;
+	int st = -1;
+	mkdir("/tmp", 01777); mkdir("/proc", 0755); mkdir("/dev", 0755);
+	a.root = (uintptr_t)"/";
+	a.rw_dir = (uintptr_t)"/m/a";
+	long s = syscall(ASESS_SYSCALL, ASESS_CREATE, -1, &a, sizeof a);
+	if (s < 0) { FAIL("session: %s", strerror(errno)); return; }
+	fflush(stdout);
+	long p = syscall(ASESS_SYSCALL, ASESS_SPAWN, (int)s, NULL, 0);
+	if (!p) {
+		if (statvfs("/m/a", &v)) _exit(3);
+		_exit(!(v.f_flag & ST_RDONLY) ? 4 : mkdir("/m/a/new", 0755) == 0 ? 5 : 0);
+	}
+	if (p < 0) FAIL("session: spawn: %s", strerror(errno));
+	else if (waitpid((pid_t)p, &st, 0) != p || st)
+		FAIL("session: status %#x (4: it does not say that it is read-only, 5: written)", st);
+	close((int)s);
+}
+
 /* every way to a writable mount of dev, each followed by every change */
 static void bad_disk(const char *dev)
 {
@@ -212,7 +265,11 @@ static void bad_disk(const char *dev)
 	way = "bind";
 	mkdir("/m/c", 0755);
 	if (mount("/m/a", "/m/c", NULL, MS_BIND, NULL)) FAIL("bind: %s", strerror(errno));
-	no_change("/m/c");
+	stays_ro("/m/c");
+	way = "rbind of what is around it";
+	by_rbind();
+	way = "session";
+	by_session();
 	way = "bind, remount,bind,rw";
 	said("remount,bind,rw", mount(NULL, "/m/c", NULL, MS_REMOUNT | MS_BIND, NULL));
 	no_change("/m/c");

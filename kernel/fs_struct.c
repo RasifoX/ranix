@@ -161,14 +161,14 @@ void *fs_root_of(struct process *p)
 	return t && t->fs ? t->fs->root : NULL;
 }
 
-void *fs_root_get(struct process *p, uint32_t *mnt)
+void *fs_root_get(struct process *p, vfs_mount_t **mnt)
 {
 	fs_struct_t *fs = p ? ((process_t *)p)->fs : NULL;
-	*mnt = 0;
+	*mnt = NULL;
 	if (!fs || !fs->root) return NULL;
 	uint64_t f = spin_lock_irq(&fs->lock);   /* a sibling's chroot lets go of root_dir */
 	void *root = fs->root;
-	*mnt = vfs_file_walked_mnt(fs->root_dir);
+	*mnt = fs->root_dir ? fs->root_dir->mnt : NULL;
 	spin_unlock_irq(&fs->lock, f);
 	return root;
 }
@@ -189,17 +189,23 @@ fs_struct_t *fs_of_task(struct process *p)
 	return fs;
 }
 
-/* dir (a reference given), called s, becomes the cwd of fs, unless a chdir put
- * another in place of c meanwhile. */
-static void cwd_swap(fs_struct_t *fs, fs_path_t *c, vfs_file_t *dir, const char *s, size_t n)
+/* nc (a reference given) becomes the cwd of fs, unless a chdir put another in place of
+ * c meanwhile. */
+static void cwd_put_in(fs_struct_t *fs, fs_path_t *c, fs_path_t *nc)
 {
-	fs_path_t *nc = path_new(dir, s, n);
-	if (!nc) { fput(dir); return; }
 	uint64_t f = spin_lock_irq(&fs->lock);
 	int swapped = fs->cwd == c;
 	if (swapped) fs->cwd = nc;
 	spin_unlock_irq(&fs->lock, f);
 	fs_path_put(swapped ? c : nc);   /* the fs's reference, or the only one */
+}
+
+/* The same with dir (a reference given), called s; without memory the cwd stays. */
+static void cwd_swap(fs_struct_t *fs, fs_path_t *c, vfs_file_t *dir, const char *s, size_t n)
+{
+	fs_path_t *nc = path_new(dir, s, n);
+	if (nc) cwd_put_in(fs, c, nc);
+	else fput(dir);
 }
 
 /* dir (a reference given) holds the root of fs open in place of was, unless another
@@ -227,14 +233,23 @@ void fs_settle(fs_struct_t *fs)
 	fs_path_put(c);
 }
 
-void fs_enter_mnt_ns(fs_struct_t *fs, const mnt_namespace_t *ns)
+int fs_enter_mnt_ns(fs_struct_t *fs, const mnt_namespace_t *ns)
 {
-	fs_path_t *c = fs_cwd_get(fs);
+	fs_path_t *c = fs_cwd_get(fs), *nc = NULL;
+	vfs_file_t *was = fs->root_dir;   /* fs is the new table's task's own */
 	vfs_file_t *dir = c->dir ? vfs_dir_reopen(c->dir, ns) : NULL;
-	if (dir) cwd_swap(fs, c, dir, c->s, strlen(c->s));
+	if (dir && !(nc = path_new(dir, c->s, strlen(c->s)))) fput(dir);
+	vfs_file_t *root = was ? vfs_dir_reopen(was, ns) : NULL;
+	int short_of = (c->dir && !nc) || (was && !root);
+	if (!short_of) {
+		if (nc) cwd_put_in(fs, c, nc);
+		if (root) root_swap(fs, was, root, fs->root);
+	} else {
+		if (nc) fs_path_put(nc);
+		fput(root);
+	}
 	fs_path_put(c);
-	dir = fs->root_dir ? vfs_dir_reopen(fs->root_dir, ns) : NULL;   /* fs is the new table's task's own */
-	if (dir) root_swap(fs, fs->root_dir, dir, fs->root);
+	return short_of ? -ENOMEM : 0;
 }
 
 /* fs's cwd at or under old is called by its place under new from now on. */

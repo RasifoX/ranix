@@ -45,7 +45,8 @@ typedef struct {
 } ovl_stack_t;
 
 typedef struct {
-	vfs_dentry_t *dent;        /* pinned while it is mounted */
+	vfs_dentry_t *dent;        /* pinned while it is mounted, and the mount it is on held */
+	vfs_mount_t  *on;
 	const void   *fs;          /* i_sb of what is in it */
 	uint64_t      numbers;     /* added to the numbers of that filesystem, see lower_ino */
 } ovl_layer_t;
@@ -61,7 +62,8 @@ typedef struct {
 	vfs_inode_t *upper_root;   /* held */
 	vfs_inode_t *lower_root;   /* the topmost lower layer's */
 	vfs_inode_t *work;         /* where copies are made; NULL: in their own place */
-	vfs_dentry_t *upper_dent, *work_dent;   /* pinned while it is mounted */
+	vfs_dentry_t *upper_dent, *work_dent;   /* the same */
+	vfs_mount_t  *upper_on, *work_on;
 	vfs_dentry_t *root;
 	uint64_t     id;           /* this mount's, see copied_t */
 	uint32_t     mounts;
@@ -1450,12 +1452,18 @@ static void ovl_get_sb(void *priv)
 	atomic_fetch_add32(&sb->mounts, 1);
 }
 
+static void layer_leave(vfs_dentry_t *d, vfs_mount_t *on)
+{
+	if (d) vfs_dentry_unpin(d);
+	if (on) vfs_mount_put(on);
+}
+
 static void layers_unpin(ovl_sb_t *sb)
 {
 	for (uint32_t i = 0; i < sb->nlower; i++)
-		if (sb->lower[i].dent) vfs_dentry_unpin(sb->lower[i].dent);
-	if (sb->upper_dent) vfs_dentry_unpin(sb->upper_dent);
-	if (sb->work_dent) vfs_dentry_unpin(sb->work_dent);
+		layer_leave(sb->lower[i].dent, sb->lower[i].on);
+	layer_leave(sb->upper_dent, sb->upper_on);
+	layer_leave(sb->work_dent, sb->work_on);
 }
 
 static void ovl_kill_sb(void *priv)
@@ -1468,16 +1476,22 @@ static void ovl_kill_sb(void *priv)
 	ovl_sb_put(sb);
 }
 
-/* The directory path, as the option has it, and its dentry in *d, pinned: 0, or why there is
+/* The directory path, as the option has it, and its dentry in *d, pinned,
+ * with the mount it is on held in *on (its filesystem stays, umount says EBUSY): 0, or why there is
  * none (-ENOENT, -EINVAL for a file, ...). path has room for PATH_MAX. */
-static int layer_at(char *path, vfs_dentry_t **d)
+static int layer_at(char *path, vfs_dentry_t **d, vfs_mount_t **on)
 {
 	unescape(path);
 	int r = vfs_path_given(path);   /* relative to the mounter's cwd, as Linux's kern_path on the option */
 	if (r) return r;
-	vfs_dentry_t *at = vfs_dentry_resolve_kept(path);
-	if (at && at->inode && S_ISDIR(at->inode->mode)) { *d = at; return 0; }
-	r = at && at->inode ? -EINVAL : -ENOENT;
+	const vfs_place_t place = vfs_place_kept(path, 0);
+	vfs_dentry_t *at = place.d;
+	if (at && at->inode && S_ISDIR(at->inode->mode) && vfs_mount_hold(place.m)) {
+		*d = at;
+		*on = place.m;
+		return 0;
+	}
+	r = at && at->inode && !S_ISDIR(at->inode->mode) ? -EINVAL : -ENOENT;
 	if (at) vfs_dentry_unpin(at);
 	return r;
 }
@@ -1509,10 +1523,10 @@ static int layers_find(ovl_sb_t *sb, const char *lowers, const char *opts, char 
 		e = upto(p, ':');
 		memcpy(path, p, (size_t)(e - p));
 		path[e - p] = '\0';
-		r = e == p ? -EINVAL : layer_at(path, &sb->lower[i].dent);
+		r = e == p ? -EINVAL : layer_at(path, &sb->lower[i].dent, &sb->lower[i].on);
 	}
-	if (!r && (r = get_opt(opts, "upperdir", path, PATH_MAX)) > 0) r = layer_at(path, &sb->upper_dent);
-	if (!r && sb->upper_dent && (r = get_opt(opts, "workdir", path, PATH_MAX)) > 0) r = layer_at(path, &sb->work_dent);
+	if (!r && (r = get_opt(opts, "upperdir", path, PATH_MAX)) > 0) r = layer_at(path, &sb->upper_dent, &sb->upper_on);
+	if (!r && sb->upper_dent && (r = get_opt(opts, "workdir", path, PATH_MAX)) > 0) r = layer_at(path, &sb->work_dent, &sb->work_on);
 	if (r) return r;
 	const vfs_dentry_t *ud = sb->upper_dent, *wd = sb->work_dent;
 	if (wd && (ovl_below(wd, ud) || ovl_below(ud, wd) || wd->inode->i_sb != ud->inode->i_sb)) return -EINVAL;

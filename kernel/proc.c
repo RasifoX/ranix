@@ -464,8 +464,7 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 	/* CLONE_NEWNS: the child's own copy of the mount table, as unshare makes */
 	if (clone_flags & CLONE_NEWNS) {
 		child->mnt_ns = mnt_ns_clone(parent->mnt_ns, child->user_ns);
-		if (!child->mnt_ns) return -1;
-		fs_enter_mnt_ns(child->fs, child->mnt_ns);
+		if (!child->mnt_ns || fs_enter_mnt_ns(child->fs, child->mnt_ns)) return -1;
 	} else {
 		child->mnt_ns = mnt_ns_get(parent->mnt_ns);
 	}
@@ -1547,22 +1546,6 @@ int fs_shared_outside_group(process_t *p)
 	spin_unlock_irq(&sched_lock, f);
 	return found;
 }
-
-/* 1 if a live task's root lies at or under the dentry top */
-int proc_root_under(const void *top)
-{
-	int found = 0;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = task_next(1); i >= 0 && !found; i = task_next(i + 1)) {
-		process_t *p = proctab[i];
-		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
-		for (vfs_dentry_t *d = fs_root_of((struct process *)p); d && !found; d = d->parent)
-			found = d == top;
-	}
-	spin_unlock_irq(&sched_lock, f);
-	return found;
-}
-
 
 /*
  * Called from assembly after the stack switch (mov sp, x0) in irq_handler and

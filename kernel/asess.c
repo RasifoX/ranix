@@ -47,6 +47,7 @@ typedef struct asess {
 	uint32_t         ever_ran;
 	vfs_dentry_t    *root;
 	mnt_namespace_t *mnt_ns;
+	vfs_mount_t     *from[2];       /* the caller's mounts root and the bound directory are in: busy as long */
 	void            *cg;
 	int             *keep;          /* fds surviving into the child */
 	uint32_t         nkeep;
@@ -223,6 +224,12 @@ int asess_file_allowed(vfs_file_t *f)
 	       (major == 1 && minor == 3);   /* /dev/null */
 }
 
+static void mounts_let_go(asess_t *s)
+{
+	for (int i = 0; i < 2; i++)
+		if (s->from[i]) vfs_mount_put(s->from[i]);
+}
+
 static void asess_put(asess_t *s)
 {
 	uint64_t f = spin_lock_irq(&asess_lock);
@@ -235,6 +242,7 @@ static void asess_put(asess_t *s)
 	mnt_ns_put(s->mnt_ns);
 	cgroup_put(s->cg);
 	vfs_root_put(s->root);
+	mounts_let_go(s);
 	kfree(s->keep);
 	kfree(s);
 }
@@ -428,7 +436,7 @@ static vfs_mount_t *view_mount(asess_t *s, const char *path, const char *fstype,
 {
 	vfs_dentry_t *mp = vfs_dentry_child(s->root, path + 1);
 	if (!mp || !mp->inode || !S_ISDIR(mp->inode->mode)) return NULL;
-	vfs_mount_t *m = vfs_mount_at(s->mnt_ns, mp, path, fstype, data, flags);
+	vfs_mount_t *m = vfs_mount_at(s->mnt_ns, mp, fstype, data, flags);
 	if (!m) *err = -12;
 	return m;
 }
@@ -444,9 +452,10 @@ static void put_decimal(char *out, unsigned v)
 /* The dentry rel names in the view, not following symlinks: the caller named a
  * real location, and a link in the path could aim it elsewhere. A missing name is
  * made where the view is writable, which means /tmp. */
-static vfs_dentry_t *view_walk(asess_t *s, const char *rel, int *err)
+static vfs_place_t view_walk(asess_t *s, const char *rel, int *err)
 {
-	vfs_dentry_t *cur = s->root;
+	const vfs_place_t none = { NULL, NULL };
+	vfs_place_t cur = { s->mnt_ns->top, s->root };
 	char name[256];
 	int in_view_fs = 0;
 	while (*rel) {
@@ -455,24 +464,25 @@ static vfs_dentry_t *view_walk(asess_t *s, const char *rel, int *err)
 		size_t n = (size_t)(end - rel);
 		if (n == 0 || n >= sizeof(name) || (rel[0] == '.' && (n == 1 || (n == 2 && rel[1] == '.')))) {
 			*err = -22;
-			return NULL;
+			return none;
 		}
 		memcpy(name, rel, n);
 		name[n] = '\0';
 		rel = *end ? end + 1 : end;
 
-		vfs_dentry_t *top = vfs_follow_in(s->mnt_ns, cur);
-		in_view_fs |= top != cur;
+		cur = vfs_place_top(cur);
+		vfs_dentry_t *top = cur.d;
+		in_view_fs |= cur.m != s->mnt_ns->top;
 		vfs_dentry_t *c = vfs_dentry_child(top, name);
 		if (!c && in_view_fs && top->inode->iops->mkdir &&
 		    top->inode->iops->mkdir(top->inode, name, 0755) == 0) {
 			c = vfs_dentry_child(top, name);
 			if (c && c->inode) { c->inode->uid = s->uid; c->inode->gid = s->gid; }
 		}
-		if (!c || !c->inode) { *err = -2; return NULL; }
-		if (S_ISLNK(c->inode->mode)) { *err = -40; return NULL; }
-		if (!S_ISDIR(c->inode->mode)) { *err = -20; return NULL; }
-		cur = c;
+		if (!c || !c->inode) { *err = -2; return none; }
+		if (S_ISLNK(c->inode->mode)) { *err = -40; return none; }
+		if (!S_ISDIR(c->inode->mode)) { *err = -20; return none; }
+		cur.d = c;
 	}
 	return cur;
 }
@@ -482,14 +492,12 @@ static vfs_dentry_t *view_walk(asess_t *s, const char *rel, int *err)
  * that. Walk the canonical path again through vfs_dentry_child, which always
  * makes real dentries. Where that cannot be done (no_cache, a symlink, "." or
  * ".." in the path) the slot is returned and the caller refuses it as before. */
-static vfs_dentry_t *resolve_stable(const char *path)
+static vfs_place_t resolve_stable(const char *path)
 {
-	vfs_dentry_t *cur = vfs_dentry_resolve("/");   /* first: a walk takes the slot of the one before */
-	int real = cur && !vfs_dentry_is_volatile(cur);
-	vfs_dentry_t *d = vfs_dentry_resolve(path);
-	if (!d || !vfs_dentry_is_volatile(d) || !real) return d;
-	vfs_dentry_t *v = d;   /* a no_cache tree has no real dentries: stays volatile */
-	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_place_t cur = vfs_place_walked(vfs_dentry_resolve("/"));   /* first: a walk takes the slot of the one before */
+	int real = cur.d && !vfs_dentry_is_volatile(cur.d);
+	vfs_place_t v = vfs_place_walked(vfs_dentry_resolve(path));   /* a no_cache tree has no real dentries: stays volatile */
+	if (!v.d || !vfs_dentry_is_volatile(v.d) || !real) return v;
 	char name[256];
 	const char *p = path;
 	while (*p) {
@@ -502,23 +510,23 @@ static vfs_dentry_t *resolve_stable(const char *path)
 		memcpy(name, p, n);
 		name[n] = '\0';
 		p = end;
-		cur = vfs_follow_in(ns, cur);
-		if (!cur->inode || !S_ISDIR(cur->inode->mode) || !vfs_may_search(cur->inode)) return v;
-		vfs_dentry_t *c = vfs_dentry_child(cur, name);
+		cur = vfs_place_top(cur);
+		if (!cur.d->inode || !S_ISDIR(cur.d->inode->mode) || !vfs_may_search(cur.d->inode)) return v;
+		vfs_dentry_t *c = vfs_dentry_child(cur.d, name);
 		if (!c || !c->inode || S_ISLNK(c->inode->mode)) return v;
-		cur = c;
+		cur.d = c;
 	}
-	return vfs_follow_in(ns, cur);
+	return vfs_place_top(cur);
 }
 
 /* dir is the place in the view; src, if given, the host directory bound there.
  * Without src the place binds to itself. */
 static int view_bind(asess_t *s, const char *root, const char *dir, const char *src)
 {
-	vfs_dentry_t *d = resolve_stable(src ? src : dir);
-	if (!d || !d->inode) return -ENOENT;
-	if (!S_ISDIR(d->inode->mode)) return -ENOTDIR;
-	if (vfs_dentry_is_volatile(d)) return -EINVAL;   /* the slot is reused, the mount outlives it */
+	vfs_place_t of = resolve_stable(src ? src : dir);
+	if (!of.d || !of.d->inode) return -ENOENT;
+	if (!S_ISDIR(of.d->inode->mode)) return -ENOTDIR;
+	if (vfs_dentry_is_volatile(of.d)) return -EINVAL;   /* the slot is reused, the mount outlives it */
 
 	size_t l = strlen(root);
 	while (l && root[l - 1] == '/') l--;
@@ -528,19 +536,20 @@ static int view_bind(asess_t *s, const char *root, const char *dir, const char *
 	if (rel[0] == '/') rel++;
 
 	int err = 0;
-	vfs_dentry_t *mp = view_walk(s, rel, &err);
-	if (!mp) return err;
-	if (vfs_follow_in(s->mnt_ns, mp) != mp) return -EBUSY;   /* the view has a mount there */
-	if (src && mp == s->root) return -EBUSY;   /* staging the whole root is not supported */
-	return vfs_bind(s->mnt_ns, mp == d && !src ? NULL : mp, d, rel[0] ? rel - 1 : "/",
-	                MS_NOSUID | MS_NODEV, 0, 1);
+	vfs_place_t mp = view_walk(s, rel, &err);
+	if (!mp.d) return err;
+	if (vfs_place_top(mp).m != mp.m) return -EBUSY;   /* the view has a mount there */
+	if (src && mp.d == s->root) return -EBUSY;   /* staging the whole root is not supported */
+	if (!vfs_mount_hold(of.m)) return -ENOENT;   /* taken away meanwhile */
+	s->from[1] = of.m;
+	return vfs_bind(s->mnt_ns, mp, of, MS_NOSUID | MS_NODEV, 0);   /* the caller's mounts stay out of the view */
 }
 
-static int view_build(asess_t *s, unsigned tmp_mib)
+static int view_build(asess_t *s, vfs_place_t root, unsigned tmp_mib)
 {
 	const unsigned long hard = MS_NOSUID | MS_NODEV;
 	int err = 0;
-	s->mnt_ns = mnt_ns_rooted(s->root, MS_RDONLY | hard);
+	s->mnt_ns = mnt_ns_rooted(root, MS_RDONLY | hard);
 	if (!s->mnt_ns) return -ENOMEM;
 
 	char opt[24];
@@ -652,7 +661,8 @@ static long asess_create(const void *uattr, size_t size)
 
 	char *path = path_in(a.root, &r);
 	if (!path) goto fail;
-	vfs_dentry_t *d = resolve_stable(path);
+	const vfs_place_t root = resolve_stable(path);
+	vfs_dentry_t *d = root.d;
 	r = -2;
 	if (!d || !d->inode) goto fail_path;
 	r = -20;
@@ -662,8 +672,10 @@ static long asess_create(const void *uattr, size_t size)
 	r = -2;
 	if (!vfs_root_get(d)) goto fail_path;   /* removed meanwhile */
 	s->root = d;
+	if (!vfs_mount_hold(root.m)) goto fail_path;
+	s->from[0] = root.m;
 
-	r = view_build(s, a.tmp_mib ? a.tmp_mib : ASESS_DEFAULT_TMP_MIB);
+	r = view_build(s, root, a.tmp_mib ? a.tmp_mib : ASESS_DEFAULT_TMP_MIB);
 	if (r) goto fail_path;
 	r = -22;
 	if (a.rw_src && !a.rw_dir) goto fail_path;
@@ -699,6 +711,7 @@ fail_path:
 fail:
 	if (s->mnt_ns) mnt_ns_put(s->mnt_ns);
 	vfs_root_put(s->root);
+	mounts_let_go(s);
 	kfree(s->keep);
 	kfree(s);
 	return r;

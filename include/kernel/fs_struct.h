@@ -20,6 +20,7 @@
  * place under the lock, and a reader takes a reference (fs_cwd_get), so a
  * sibling's chdir can never be read half-written.
  */
+struct vfs_mount;
 struct vfs_file;
 struct mnt_namespace;
 typedef struct fs_path {
@@ -57,15 +58,15 @@ int          fs_set_cwd(fs_struct_t *fs, struct vfs_file *dir, const char *path)
  * are let go. An error changes nothing else. */
 int          fs_set_root(fs_struct_t *fs, void *root, struct vfs_file *root_dir, struct vfs_file *dir, const char *cwd);
 void         fs_settle(fs_struct_t *fs);     /* a root or a cwd known by name only: opened, as the caller's root is now */
-void         fs_enter_mnt_ns(fs_struct_t *fs, const struct mnt_namespace *ns);   /* fs's task has a table of its own: root and cwd go over to it */
+int          fs_enter_mnt_ns(fs_struct_t *fs, const struct mnt_namespace *ns);   /* fs's task gets this copy of its table: root and cwd go over to it, or -ENOMEM and stay */
 void         fs_rename_cwds(void *root, const char *old, const char *new);   /* after a directory rename */
 void         fs_move_cwds(void *root, const void *mnt_ns, const char *old, const char *new);   /* after MS_MOVE */
 
 /* the calling task's (or any task's own) view, NULL-safe for kernel tasks */
 void        *fs_root_of(struct process *p);
-/* The root (NULL: the boot root) and the mount it was opened through, as one: its mnt_id,
- * VFS_MNT_NONE when it was reached through none, 0 when that is not known */
-void        *fs_root_get(struct process *p, uint32_t *mnt);
+/* The root (NULL: the boot root) and the mount it was opened through, as one:
+ * NULL when nobody opened it */
+void        *fs_root_get(struct process *p, struct vfs_mount **mnt);
 mode_t       fs_umask_of(struct process *p);
 /* another task's fs, held against its exit; release with fs_put */
 fs_struct_t *fs_of_task(struct process *p);

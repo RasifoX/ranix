@@ -131,16 +131,27 @@ static long sys_unshare(unsigned long flags)
 		int e = fs_unshare(p);
 		if (e) return e;
 	}
-	if (flags & CLONE_NEWUSER) {
+	user_namespace_t *user = NULL;
+	mnt_namespace_t *mnt = NULL;
+	if ((flags & CLONE_NEWUSER) && !(user = user_ns_create_child(p))) return -ENOMEM;
+	/* the root and cwd go over with the table: made and entered before anything else changes */
+	if (flags & CLONE_NEWNS) {
+		mnt = mnt_ns_clone(p->mnt_ns, user ? user : p->user_ns);
+		if (!mnt || fs_enter_mnt_ns(p->fs, mnt)) {
+			mnt_ns_put(mnt);
+			if (user) user_ns_put(user);
+			return -ENOMEM;
+		}
+	}
+	if (user) {
 		/* moves the caller into a new user namespace and makes it all-powerful
 		 * there (rootless-container basis); uid_map is written afterwards. It comes
 		 * first, as Linux create_new_namespaces: the other namespaces made
 		 * with it belong to it. */
-		user_namespace_t *ns = user_ns_create_child(p);
-		if (!ns) return -ENOMEM;
-		ns_switch(p, PROC_NS_USER, ns);
+		ns_switch(p, PROC_NS_USER, user);
 		p->cap_effective = p->cap_permitted = CAP_FULL;
 	}
+	if (mnt) ns_switch(p, PROC_NS_MNT, mnt);
 	if (flags & CLONE_NEWUTS) {
 		uts_namespace_t *ns = uts_ns_clone(p->uts_ns, p->user_ns);
 		if (!ns) return -ENOMEM;
@@ -159,12 +170,6 @@ static long sys_unshare(unsigned long flags)
 			if (!ns) return -ENOMEM;
 			ns_switch(p, PROC_NS_TIME_CHILDREN, ns);
 		}
-	}
-	if (flags & CLONE_NEWNS) {
-		mnt_namespace_t *ns = mnt_ns_clone(p->mnt_ns, p->user_ns);
-		if (!ns) return -ENOMEM;
-		ns_switch(p, PROC_NS_MNT, ns);
-		fs_enter_mnt_ns(p->fs, ns);
 	}
 	if (flags & CLONE_NEWNET) {
 		/* moves the caller into a new network namespace (only loopback) */
@@ -244,14 +249,21 @@ static int setns_may(process_t *p, int kind, void *ns)
 	return p->fs && p->fs->users > 1 ? -EINVAL : 0;
 }
 
-/* p joins ns (whose reference it takes) */
-static void setns_commit(process_t *p, int kind, void *ns)
+/* All that joining ns takes memory for, before anything changes: for a mount namespace
+ * its root in *top, held */
+static int setns_open(int kind, void *ns, vfs_file_t **top)
+{
+	return kind == PROC_NS_MNT ? mnt_ns_root_open(ns, top) : 0;
+}
+
+/* p joins ns (whose reference it takes, and top's) */
+static void setns_commit(process_t *p, int kind, void *ns, vfs_file_t *top)
 {
 	/* like unshare(CLONE_NEWPID): the caller's own pid ns is unchanged; the
 	 * joined ns becomes the ns for its future children */
 	void *old = proc_swap_ns(p, kind, ns);
 	if (kind == PROC_NS_MNT) {
-		fs_set_root(p->fs, mnt_ns_root_get(ns), NULL, NULL, "/");   /* takes no memory: 0 */
+		fs_set_root(p->fs, vfs_dir_dentry(top), top, NULL, "/");   /* takes no memory: 0 */
 		fs_settle(p->fs);
 	}
 	if (old) ns_put_kind(kind, old);
@@ -259,9 +271,11 @@ static void setns_commit(process_t *p, int kind, void *ns)
 
 static long setns_one(process_t *p, int kind, void *ns)
 {
+	vfs_file_t *top = NULL;
 	int r = setns_may(p, kind, ns);
+	if (!r) r = setns_open(kind, ns, &top);
 	if (r) { ns_put_kind(kind, ns); return r; }
-	setns_commit(p, kind, ns);
+	setns_commit(p, kind, ns, top);
 	return 0;
 }
 
@@ -274,6 +288,7 @@ static long setns_pidfd(process_t *p, vfs_file_t *f, int nstype)
 	pid_t pid = (pid_t)(uint64_t)f->inode->priv;
 	if (pidfd_ended(f)) return -ESRCH;
 	void *ns[SETNS_KINDS] = { 0 };
+	vfs_file_t *top = NULL;
 	long r = 0;
 	for (int i = 0; i < SETNS_KINDS && !r; i++) {
 		if (!(nstype & setns_kinds[i].flag)) continue;
@@ -281,10 +296,12 @@ static long setns_pidfd(process_t *p, vfs_file_t *f, int nstype)
 		r = !ns[i] ? -ESRCH : setns_may(p, setns_kinds[i].kind, ns[i]);
 	}
 	if (!r && pidfd_ended(f)) r = -ESRCH;   /* these may be the next owner's of the pid */
+	for (int i = 0; i < SETNS_KINDS && !r; i++)   /* last: from here on nothing fails */
+		if (ns[i]) r = setns_open(setns_kinds[i].kind, ns[i], &top);
 	for (int i = 0; i < SETNS_KINDS; i++) {
 		if (!ns[i]) continue;
 		if (r) ns_put_kind(setns_kinds[i].kind, ns[i]);
-		else setns_commit(p, setns_kinds[i].kind, ns[i]);
+		else setns_commit(p, setns_kinds[i].kind, ns[i], top);
 	}
 	return r;
 }

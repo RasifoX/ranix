@@ -466,7 +466,7 @@ typedef struct process {
 	struct { struct vfs_file *dir; struct vfs_dentry *top; uint32_t len; } walk_from[4];
 	uint8_t         nwalk_from;
 	const void     *walk_end;      /* the dentry its last walk ended at (compared, never followed), */
-	uint32_t        walk_mnt;      /* and the mnt_id of the mount it came there through (walked_mnt in vfs.c) */
+	struct vfs_mount *walk_mnt;    /* and the mount it is on there (walked_mnt in vfs.c) */
 	uint8_t         walk_to_exit;  /* walks paths outside a syscall: a core dump, until it has exited; vfs_kernel_walk */
 	uint32_t        walk_gen;
 
@@ -798,7 +798,6 @@ int        proc_thread_count(pid_t tgid);
  * stops at and returns the first thread fn answers nonzero for, else NULL */
 process_t *proc_other_threads_locked(process_t *p, int (*fn)(process_t *t, void *arg), void *arg);
 
-int        proc_root_under(const void *top);
 void       proc_reap(process_t *child);
 void       proc_reap_auto(process_t *p);   /* its process's ignored children, gone to zombie */
 void       proc_wake_waiters(pid_t tgid);

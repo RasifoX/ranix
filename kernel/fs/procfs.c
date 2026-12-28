@@ -1602,7 +1602,7 @@ static const struct {
 #pragma weak wdog_deadline_left
 #pragma weak wdog_deadline_set
 #define PROCFS_MAX_ORDER 8   /* 4 KB << 8 = 1 MB: the most one /proc file renders */
-#define PROCFS_MAPS_ORDER 12 /* 16 MB for maps and smaps: 65530 mappings (vm.max_map_count) fit */
+#define PROCFS_MAPS_ORDER 12 /* 16 MB for maps, smaps and mounts: 65530 mappings (vm.max_map_count) fit */
 
 /* /proc/sysvipc/{shm,sem,msg}: one line per object, the columns Linux prints */
 static int fill_sysvipc(char *buf, size_t sz, int kind)
@@ -1987,7 +1987,9 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	 * slice: a process with 20000 mappings read its maps in 12 s, quadratic in
 	 * their number. */
 	procfs_snap_t *sn = f->priv;
-	int maxo = pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ? PROCFS_MAPS_ORDER : PROCFS_MAX_ORDER;
+	int longer = pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ||
+	             pr->type == PROC_F_MOUNTS || pr->type == PROC_F_P_MOUNTINFO;
+	int maxo = longer ? PROCFS_MAPS_ORDER : PROCFS_MAX_ORDER;
 	return textsnap_read(&sn->text, f, buf, len, procfs_fill_text, pr, maxo);
 }
 
