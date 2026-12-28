@@ -669,7 +669,7 @@ static int drm_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	(void)flags;
 	uint32_t other = in->rdev & 0x7f;
 	if (other ? other > CARDS || !cards[other - 1] : !drm_ready) return -ENODEV_;
-	if (other && cards[other - 1]->admin && !capable_task(task_current(), CAP_SYS_ADMIN)) return -EACCES_;
+	if (other && cards[other - 1]->may_open && !cards[other - 1]->may_open()) return -EACCES_;
 	drm_filep_t *fp = kmalloc(sizeof(*fp));
 	if (!fp) return -ENOMEM_;
 	memset(fp, 0, sizeof(*fp));

@@ -330,7 +330,7 @@ static long open_deep(long a, long b, long c)
 	((vfs_file_t *)a)->priv = o;
 	return 0;
 }
-static int ms_open(vfs_inode_t *in, vfs_file_t *f, int flags) { (void)in; (void)flags; return os_is_administrator() ? (int)nvk_deep(open_deep, (long)f, 0, 0) : -EACCES; }
+static int ms_open(vfs_inode_t *in, vfs_file_t *f, int flags) { (void)in; (void)flags; return nvk_may_open() ? (int)nvk_deep(open_deep, (long)f, 0, 0) : -EACCES; }
 static long close_deep(long a, long b, long c) { (void)b; (void)c; close_one((struct nvkms_per_open *)a); return 0; }
 static int ms_close(vfs_file_t *f)
 {

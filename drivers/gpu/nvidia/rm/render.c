@@ -271,7 +271,10 @@ static int do_offset(drm_filep_t *fp, void *d)
 			frees_wait();
 			at = (uint64_t)nvk_deep(window_deep, (long)r, (long)mem_of(o), 0);
 		}
-		if (!at || at & (PAGE_SIZE - 1)) e = -ENOMEM;
+		const nv_aperture_t *all = r->gpu->nv.fb;
+		uint64_t size = (uint64_t)o->npages * PAGE_SIZE;
+		if (!at || at & (PAGE_SIZE - 1) || at < all->cpu_address || size > all->size ||
+		    at - all->cpu_address > all->size - size) e = -ENOMEM;
 		else for (uint32_t i = o->npages; i--; ) o->pages[i] = at + (uint64_t)i * PAGE_SIZE;
 	}
 	mutex_unlock(&r->lock);
@@ -339,7 +342,7 @@ void nvk_render_start(void)
 		r->lock = (mutex_t)MUTEX_INIT;
 		r->gpu = g;
 		r->card = (drm_card_t){ .drv = &driver, .name = "nvidia-drm", .desc = "NVIDIA DRM driver", .bus = g->bus, .dev = g->dev,
-		                        .fn = g->fn, .mode = 0600, .admin = 1 };
+		                        .fn = g->fn, .mode = 0600, .may_open = nvk_may_open };
 		unsigned v[3] = { 0 };
 		const char *s = NV_VERSION_STRING;
 		for (int k = 0; *s && k < 3; s++) { if (*s == '.') k++; else v[k] = v[k] * 10 + (unsigned)(*s - '0'); }

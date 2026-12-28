@@ -26,6 +26,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/elf.h>
 #include <kernel/vfs.h>
+#include <kernel/work.h>
 #include <kernel/vfs_acl.h>
 #include <kernel/sysvipc.h>
 #include <kernel/cmdline.h>
@@ -367,9 +368,14 @@ void vm_unmap_region(process_t *p, uint64_t va, uint64_t len)
 	if (!p->vm) return;
 	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
 	vma_clip_locked(p->vm, va, len);
+	p->vm->going_lo = va;            /* for a walk that finds no region here (space_unmap_file) */
+	p->vm->going_hi = va + len;
 	spin_unlock_irq(&p->vm->fault_lock, f);
 	filecopy_drop(p->vm, va, len);   /* a shared copy of a file writes back while its pages are here */
 	vm_unmap_range(p->vm, va, va + len);
+	f = spin_lock_irq(&p->vm->fault_lock);
+	p->vm->going_lo = p->vm->going_hi = 0;
+	spin_unlock_irq(&p->vm->fault_lock, f);
 	vma_reap(p->vm);
 }
 

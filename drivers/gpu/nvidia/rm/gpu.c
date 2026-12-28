@@ -228,12 +228,19 @@ void nvk_gpu_put(nvk_gpu_t *g)
 
 /* ---- events ---- */
 
+#define EVENTS_MAX 4096                  /* in one file; a program that never reads them stops there */
+
 void nv_post_event(nv_event_t *ev, NvHandle handle, NvU32 index, NvU32 info32, NvU16 info16, NvBool data)
 {
 	nvk_file_t *f = (nvk_file_t *)ev->nvfp;
 	nvk_event_t *e = data ? kmalloc(sizeof(*e)) : NULL;
 	if (data && !e) return;
 	uint64_t fl = spin_lock_irq(&f->lock);
+	if (e && f->waiting == EVENTS_MAX) {     /* nobody takes them: this one is lost */
+		spin_unlock_irq(&f->lock, fl);
+		kfree(e);
+		return;
+	}
 	if (e) {
 		e->ev = *ev;
 		e->ev.hObject = handle;
@@ -242,6 +249,7 @@ void nv_post_event(nv_event_t *ev, NvHandle handle, NvU32 index, NvU32 info32, N
 		e->ev.info16 = info16;
 		if (f->last) f->last->next = e; else f->first = e;
 		f->last = e;
+		f->waiting++;
 	} else {
 		f->pending = 1;
 	}
@@ -256,6 +264,7 @@ NvS32 nv_get_event(nv_file_private_t *nvfp, nv_event_t *ev, NvU32 *more)
 	nvk_event_t *e = f->first;
 	if (e) {
 		f->first = e->next;
+		f->waiting--;
 		if (!f->first) f->last = NULL;
 		*more = f->first != NULL;
 	}
@@ -321,6 +330,7 @@ void nv_release_file_va(nv_file_private_t *nvfp, NvBool write)
 	if (write && f->maps && !f->seen) {
 		nvk_mem_t *m = f->gpu == &nvk_ctl ? f->maps->context.alloc : NULL;
 		f->seen = 1;
+		if (f->gpu != &nvk_ctl) nvk_live_add(f);
 		if (m && !m->user) {
 			nv_inc_alloc_refcount(m);
 			f->held = m;
@@ -367,10 +377,16 @@ static long open_deep(long a, long b, long c)
 	file->priv = f;
 	return 0;
 }
+
+static int users;                        /* users=1: the files' owner and mode decide */
+static int apart;                        /* ... and every card is up with windows that go away */
+int nvk_may_open(void)
+{
+	return os_is_administrator() || (users && nvk_wait_core() && apart);
+}
 static int nvk_open(vfs_inode_t *in, vfs_file_t *file, int flags)
 {
-	/* asked here: the mode of a node is changed by udev, or by hand */
-	if (!os_is_administrator()) return -EACCES;
+	if (!nvk_may_open()) return -EACCES;
 	return (int)nvk_deep(open_deep, (long)in, (long)file, flags);
 }
 
@@ -399,6 +415,7 @@ static long close_deep(long a, long b, long c)
 	/* an event on its way still has the file */
 	while (__atomic_load_n(&f->nvfp.event_posting_refcount, __ATOMIC_ACQUIRE)) ksleep_ms(1);
 	for (nvk_event_t *e = f->first, *n; e; e = n) { n = e->next; kfree(e); }
+	nvk_live_del(f);
 	for (nv_alloc_mapping_list_node_t *m = f->maps, *n; m; m = n) {
 		n = m->pNext;
 		if (m->context.memArea.pRanges) os_free_mem(m->context.memArea.pRanges);
@@ -697,12 +714,16 @@ static void options(void)
 		if (option(p->name, val, sizeof(val)) && val[0]) *p->data = os_strtoul(val, NULL, 0);
 		rm_write_registry_dword(&nvk_sp, NULL, p->name, *p->data);
 	}
+	/* no window over all of the card's memory: it would never be taken back (mem.c) */
+	rm_write_registry_dword(&nvk_sp, NULL, "RMForceStaticBar1", 0);
 }
 
 static long bring_up_deep(long a, long b, long c)
 {
 	(void)a; (void)b; (void)c;
 	char lvl[8] = "";
+	if (option("users", lvl, sizeof(lvl))) users = lvl[0] == '1' && !lvl[1];
+	lvl[0] = 0;
 	if (option("debug", lvl, sizeof(lvl)) && lvl[0]) nvk_debug_level = os_strtoul(lvl, NULL, 0);
 	workq_start(&nvk_queue.q, "nv_core", 1);
 	workq_start(&nvk_loader, "nv_loader", 1);
@@ -720,6 +741,19 @@ static long bring_up_deep(long a, long b, long c)
 		kprintf(KERN_ERR "nvidia: the core did not start\n");
 	}
 	if (core_up) nvk_modeset_start();
+	if (core_up && users) {
+		/* the cards start now and stay on: only then is it known how their windows are */
+		int up = 0, good = 0;
+		for (int i = 0; i < NVK_MAX_GPUS; i++) {
+			nvk_gpu_t *g = nvk_gpus[i];
+			if (!g || g->minor < 0) continue;
+			up++;
+			good += !nvk_gpu_get(g) && nvk_windows_apart(g->nv.fb->cpu_address);
+		}
+		apart = up && good == up;
+		kprintf(KERN_INFO "nvidia: users=1: %s\n", apart ? "whoever the files let in can use the card"
+		        : "refused, for root only: the card did not start, or its windows are not apart");
+	}
 	nvk_lock_give(&ready, 1);
 	return 0;
 }

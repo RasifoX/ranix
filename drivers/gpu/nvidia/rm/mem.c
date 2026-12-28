@@ -184,14 +184,110 @@ typedef struct {
 	NvU64       nr;
 	uint64_t    size;
 	int         ro;
+	int         gone;       /* the card's memory was freed: no page any more */
+	vfs_file_t *own;        /* the file of its own */
+	struct nvk_live_file live;
 } map_t;
+
+/* The card's memory is reached through windows that the core hands out, and gives to
+ * the next buffer when one is freed. A program can free a buffer it still has mapped,
+ * so what is mapped, and what an open file names for the next mmap, is on a list:
+ * before a window goes, the pages leave every program, and the next touch is SIGBUS.
+ * A window that two buffers share goes with the last. */
+static struct nvk_live_file *live_files, *live_maps;
+static spinlock_t live_lock;
+#define LIVE_OF(p, type) ((type *)((char *)(p) - offsetof(type, live)))
+
+static void live_link(struct nvk_live_file **list, struct nvk_live_file *l)
+{
+	l->next = *list;
+	l->prev = list;
+	if (l->next) l->next->prev = &l->next;
+	*list = l;
+}
+static void live_unlink(struct nvk_live_file *l)
+{
+	if (!l->prev) return;
+	*l->prev = l->next;
+	if (l->next) l->next->prev = l->prev;
+	l->prev = NULL;
+}
+void nvk_live_add(void *nvk_file)
+{
+	nvk_file_t *f = nvk_file;
+	uint64_t fl = spin_lock_irq(&live_lock);
+	live_link(&live_files, &f->live);
+	spin_unlock_irq(&live_lock, fl);
+}
+void nvk_live_del(void *nvk_file)
+{
+	nvk_file_t *f = nvk_file;
+	uint64_t fl = spin_lock_irq(&live_lock);
+	live_unlink(&f->live);
+	spin_unlock_irq(&live_lock, fl);
+}
+static int touches(const MemoryRange *r, NvU64 n, NvU64 start, NvU64 size)
+{
+	for (NvU64 i = 0; i < n; i++)
+		if (r[i].start < start + size && start < r[i].start + r[i].size) return 1;
+	return 0;
+}
+static map_t *live_next(NvU64 start, NvU64 size)
+{
+	for (struct nvk_live_file *l = live_maps; l; l = l->next) {
+		map_t *m = LIVE_OF(l, map_t);
+		if (!m->gone && touches(m->r, m->nr, start, size)) return m;
+	}
+	return NULL;
+}
+/* the core, with its locks held, before the window is anybody else's */
+void nv_window_gone(NvU64 start, NvU64 size)
+{
+	map_t *m;
+	uint64_t fl = spin_lock_irq(&live_lock);
+	for (struct nvk_live_file *l = live_files; l; l = l->next) {
+		nvk_file_t *f = LIVE_OF(l, nvk_file_t);
+		const MemoryArea *a = &f->maps->context.memArea;
+		if (touches(a->pRanges, a->numRanges, start, size)) f->gone = 1;
+	}
+	while ((m = live_next(start, size))) {
+		vfs_file_t *own = m->own;
+		volatile uint32_t *refs = (volatile uint32_t *)&own->refcount;
+		uint32_t n = __atomic_load_n(refs, __ATOMIC_RELAXED);
+		__atomic_store_n(&m->gone, 1, __ATOMIC_SEQ_CST);        /* first: a fault under way sees it, or is seen */
+		/* the last fput leaves 0, or FILE_GONE for a file a descriptor has shown (remap_file_pages) */
+		while ((int32_t)n > 0 && !__atomic_compare_exchange_n(refs, &n, n + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) ;
+		if ((int32_t)n <= 0) continue;                          /* mapped nowhere, on its way out */
+		spin_unlock_irq(&live_lock, fl);
+		vm_unmap_file_beyond(own->inode, 0);
+		/* this thread is in the core: what ends here closes later (map_close too) */
+		nvk_fput(own);
+		fl = spin_lock_irq(&live_lock);
+	}
+	spin_unlock_irq(&live_lock, fl);
+}
+/* The core has set up a card's windows; whole: one over all its memory, never taken back.
+ * One such card is enough to keep them all closed, for good. */
+static uint64_t apart[NVK_MAX_GPUS];
+static int one_whole;
+int nvk_windows_apart(uint64_t fb)
+{
+	for (int i = 0; i < NVK_MAX_GPUS && !one_whole; i++) if (fb && apart[i] == fb) return 1;
+	return 0;
+}
+void nv_window_kind(NvU64 fb, NvBool whole)
+{
+	if (whole) one_whole = 1;
+	else for (int i = 0; i < NVK_MAX_GPUS && apart[i] != fb; i++) if (!apart[i]) { apart[i] = fb; break; }
+	if (whole) kprintf(KERN_ERR "nvidia: one window over the card's whole memory: a mapping outlives the memory it shows\n");
+}
 
 static uint64_t map_page(vfs_file_t *f, off_t off, int sw)
 {
 	const map_t *m = f->inode->priv;
 	uint64_t at = (uint64_t)off;
 	(void)sw;
-	if (off < 0 || at >= m->size) return 0;
+	if (off < 0 || at >= m->size || __atomic_load_n(&m->gone, __ATOMIC_SEQ_CST)) return 0;
 	if (m->mem) {
 		uint64_t pa = m->mem->pa[m->first + at / PAGE_SIZE];
 		if (!m->mem->io) pmm_hold((void *)pa);     /* the mapping's */
@@ -214,10 +310,13 @@ static int map_check(vfs_file_t *f, uint64_t off, uint64_t len, int rd, int wr)
 static int map_close(vfs_file_t *f)
 {
 	map_t *m = f->inode->priv;
+	uint64_t fl = spin_lock_irq(&live_lock);
+	live_unlink(&m->live);
+	spin_unlock_irq(&live_lock, fl);
 	f->inode->priv = NULL;
 	nvk_mem_put(m->mem);
 	kfree(m->r);
-	if (m->dev) fput(m->dev);
+	if (m->dev) nvk_fput(m->dev);    /* a space that a walk was the last to hold ends inside the core */
 	kfree(m);
 	return 0;
 }
@@ -281,6 +380,14 @@ vfs_file_t *nvk_mmap_file(vfs_file_t *f, uint64_t off, int *err)
 	own->sdev = f->sdev;
 	strcpy(path, name);
 	own->lpath = path;                      /* the name in /proc/PID/maps */
+	m->own = own;
+	if (!m->mem) {
+		uint64_t fl = spin_lock_irq(&live_lock);
+		if (nf->gone) *err = -EINVAL;   /* freed since the ioctl */
+		else live_link(&live_maps, &m->live);
+		spin_unlock_irq(&live_lock, fl);
+		if (*err) goto no;
+	}
 	if (!m->mem) {
 		__atomic_add_fetch((volatile uint32_t *)&f->refcount, 1, __ATOMIC_ACQ_REL);
 		m->dev = f;

@@ -112,6 +112,8 @@ typedef struct vm_space {
 	 * (Linux mm->exe_file): set by exec, kept by fork, let go with the space.
 	 * NULL for one the kernel loaded from memory */
 	struct vfs_file *exe_file;
+	uint64_t   going_lo, going_hi; /* munmap took the regions here off the list, the pages follow; fault_lock */
+	uint32_t   walkers;    /* walks that take a file's pages from here: no mremap moves any meanwhile; fault_lock */
 	uint32_t   file_walks; /* vm_file_walks_done before fork copied the pages here */
 	/* leaf tables shared after fork (arch_pte_own), under fault_lock */
 	uint64_t   pt_spare;   /* a free page for a copy that must not fail (vm_table_room), 0: none */

@@ -288,7 +288,7 @@ static int page_others(const vma_t *v, page_t *pg)
 	return pg && (pmm_shared(pg) || (v && v->file && !(pg->flags & PG_ANON)));
 }
 
-static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep_own);
+static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep);
 
 /* An arch whose fork copies every table: each is its space's own. */
 __attribute__((weak)) int arch_pte_own(vm_space_t *vs, uint64_t va, uint64_t **w)
@@ -1098,9 +1098,17 @@ static int pte_own(uint64_t e)
 	return pg ? pg->flags & PG_ANON : swp_pte_is(e);
 }
 
-/* keep_own: only pages of the file go, not a private mapping's copies. */
+/* What unmap_range leaves: nothing, a private mapping's own copies, or every page
+ * that the mapping holds, so that only device memory goes. */
+enum { KEEP_NONE, KEEP_OWN, KEEP_HELD };
+static int pte_kept(uint64_t e, int keep)
+{
+	/* a page that is not held is mapped VM_NOFREE, and arch_pte_page has 0 for it */
+	if (keep == KEEP_HELD) return arch_pte_page(e) || swp_pte_is(e);
+	return keep && pte_own(e);
+}
 #define TABLE_SPAN  HUGE_PAGE_SIZE   /* what a leaf table covers, on every arch */
-static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep_own)
+static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep)
 {
 	lo &= PAGE_MASK;
 	for (uint64_t va = lo; va < hi; ) {
@@ -1111,7 +1119,7 @@ static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep_own)
 		uint64_t *w, first = 0, past = 0;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		for (int look = 0; n < VM_UNMAP_BATCH && look < 4096 && (pte = arch_pte_next(vs, &va, hi)); look++) {
-			long all = keep_own || (va & (TABLE_SPAN - 1)) ? -1 : arch_table_leave(vs, va, hi);
+			long all = keep || (va & (TABLE_SPAN - 1)) ? -1 : arch_table_leave(vs, va, hi);
 			if (all >= 0) {
 				if (!past) first = va;
 				left += all;
@@ -1119,7 +1127,7 @@ static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep_own)
 				look += 63;
 				continue;
 			}
-			if (*pte && !(keep_own && pte_own(*pte))) {
+			if (*pte && !pte_kept(*pte, keep)) {
 				if ((r = own_or_room(vs, va, &w))) break;
 				if (!past) first = va;
 				old[n++] = *w;
@@ -1143,7 +1151,7 @@ static void unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi, int keep_own)
 		if (r) vm_table_room(vs);
 		cond_resched();
 	}
-	for (uint64_t v = lo; !keep_own; v += PAGE_SIZE) {
+	for (uint64_t v = lo; !keep; v += PAGE_SIZE) {
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		v = vm_next_huge(vs, v, hi);
 		spin_unlock_irq(&vs->fault_lock, lf);
@@ -1634,6 +1642,13 @@ static uint32_t file_walks, file_walks_done;
 uint32_t vm_file_walks(void) { return __atomic_load_n(&file_walks, __ATOMIC_SEQ_CST); }
 uint32_t vm_file_walks_done(void) { return __atomic_load_n(&file_walks_done, __ATOMIC_SEQ_CST); }
 
+/* Can the pages of what v maps be taken away by a walk? */
+static int walk_takes(const vma_t *v)
+{
+	const vfs_inode_t *in = v->file ? v->file->inode : NULL;
+	return in && in->fops->mmap_page && (S_ISREG(in->mode) || in->fops->mmap_keep_pages);
+}
+
 /* Every page of a file leaves vs, but not its own copies: they fault in again. */
 void vm_file_pages_forget(vm_space_t *vs)
 {
@@ -1642,7 +1657,7 @@ void vm_file_pages_forget(vm_space_t *vs)
 		hi = 0;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		for (vma_t *v = vs->vmas; v && !hi; v = v->next)
-			if (v->vaddr >= at && v->file && S_ISREG(v->file->inode->mode) && v->file->inode->fops->mmap_page) {
+			if (v->vaddr >= at && walk_takes(v)) {
 				lo = v->vaddr;
 				hi = v->vaddr + v->size;
 			}
@@ -1662,20 +1677,36 @@ static int same_file(const vfs_inode_t *i, const vfs_inode_t *in)
 static void space_unmap_file(vm_space_t *vs, const vfs_inode_t *in, uint64_t from, uint64_t to, int keep_own)
 {
 	uint64_t lo[8], hi[8], at = 0;
-	int k;
+	uint64_t going_lo, going_hi;
+	int k, found = 0;
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	vs->walkers++;
+	spin_unlock_irq(&vs->fault_lock, lf);
 	do {   /* eight mappings at a time, as many times as it takes */
 		k = 0;
-		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		lf = spin_lock_irq(&vs->fault_lock);
 		for (vma_t *v = vs->vmas; v && k < 8; v = v->next) {
 			if (v->vaddr < at || !v->file || v->pgoff + v->size <= from || v->pgoff >= to) continue;
 			if (!same_file(v->file->inode, in)) continue;
 			lo[k] = v->vaddr + (from > v->pgoff ? from - v->pgoff : 0);
 			hi[k++] = v->vaddr + (to - v->pgoff < v->size ? to - v->pgoff : v->size);
 		}
+		going_lo = vs->going_lo;
+		going_hi = vs->going_hi;
 		spin_unlock_irq(&vs->fault_lock, lf);
 		for (int j = 0; j < k; j++) unmap_range(vs, lo[j], hi[j], keep_own);
 		if (k) at = hi[k - 1];
+		found |= k;
 	} while (k == 8);
+	lf = spin_lock_irq(&vs->fault_lock);
+	vs->walkers--;
+	spin_unlock_irq(&vs->fault_lock, lf);
+	/* Memory of a device is not held by its mappings and may be another's at once. So
+	 * here it is not left to a munmap or madvise that is still at it, nor to a flush
+	 * of theirs that is still on its way. */
+	if (!in->fops || !in->fops->mmap_keep_pages) return;
+	if (going_lo < going_hi) unmap_range(vs, going_lo, going_hi, KEEP_HELD);
+	if ((found || going_lo < going_hi) && vm_tlb_elsewhere(vs)) arch_tlb_flush_range(vs, 0, 0);
 }
 
 /* The pages of in's bytes [from, to) leave every mapping, but not the mappings
@@ -1709,6 +1740,7 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 {
 	unmap_file(in, (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1), ~(uint64_t)0, 0);
 }
+EXPORT(vm_unmap_file_beyond);
 
 /* The file has other pages at [from, to) than it had: a hole there got a block, and
  * a mapping that read the hole has a page of zeros, or the blocks went and it has

@@ -188,11 +188,12 @@ typedef struct {
 	vma_t   *spare[2];
 } mremap_t;
 
-enum { MOVE_NO_TABLES = 1, MOVE_TAKEN = 2 };
+enum { MOVE_NO_TABLES = 1, MOVE_TAKEN = 2, MOVE_LATER = 3 };
 
 /* One try at the move, all of it or nothing. fault_lock held. 0 or an error;
  * MOVE_NO_TABLES: no memory for page tables; MOVE_TAKEN: the place asked for is
- * not free any more (a stack grew into it). */
+ * not free any more (a stack grew into it); MOVE_LATER: a walk is taking pages of
+ * files away here (space_unmap_file), and would miss one that went where it has been. */
 static long mremap_move_locked(process_t *p, mremap_t *m)
 {
 	vm_space_t *vs = p->vm;
@@ -200,6 +201,7 @@ static long mremap_move_locked(process_t *p, mremap_t *m)
 	vma_t *v = vma_whole_locked(vs, old, end);
 	if (!v) return -EFAULT;
 	if (v->flags & VMA_SEALED) return -EPERM;
+	if (v->file && vs->walkers) return MOVE_LATER;
 	uint32_t pieces = (v->vaddr < old) + (end < v->vaddr + v->size);
 	if (pieces && vs->map_count + pieces > (uint32_t)vm_max_map_count) return -ENOMEM;
 	uint64_t span = m->copied ? m->old_size : m->new_size;
@@ -252,6 +254,12 @@ static long mremap_move(process_t *p, mremap_t *m, uint32_t vfl)
 		if (!r && others) vs->tlb_moved++;
 		spin_unlock_irq(&vs->fault_lock, f);
 		if (m->copied) filecopy_move_end();
+		if (r == MOVE_LATER) {
+			/* killed: the walk may be waiting for the memory that this gives back */
+			if (fatal_signal_pending(p)) { r = -EINTR; break; }
+			ksleep_ms(1);
+			continue;
+		}
 		if (r == MOVE_TAKEN && !(r = munmap_locked(p, m->to, m->old_size))) continue;
 		if (r != MOVE_NO_TABLES) break;
 		vm_tables_settle(vs);

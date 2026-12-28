@@ -156,7 +156,7 @@ typedef struct drm_card {
 	uint32_t version_major, version_minor, version_patch;
 	uint8_t  bus, dev, fn;
 	uint16_t mode;                            /* of its nodes */
-	uint8_t  admin;                           /* opened with CAP_SYS_ADMIN only, whatever the mode says by then */
+	int    (*may_open)(void);                 /* asked at every open besides the mode, which udev or a hand changes */
 	int      minor;                           /* N, from drm_card_add */
 	drm_filep_t *master;
 	device_t node[2];
