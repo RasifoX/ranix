@@ -537,6 +537,7 @@ typedef struct vfs_inode {
     int          flock_sh;   /* count of shared flock holders */
     struct vfs_file *leases; /* open files holding an F_SETLEASE lease on it (lease_lock) */
     uint32_t     write_refs; /* open files opened for writing: a read lease, an exec (vfs_deny_write) */
+    uint8_t      plocked;    /* a record lock (fcntl) was put on it at some time: a close looks for the caller's */
     uint8_t      born_open;  /* memfd, shmem: its first open file writes and is not in write_refs */
     int          in_grave;   /* queued for iops->evict */
     void        *retired_by; /* who queued it: a debugging aid */
@@ -561,6 +562,7 @@ typedef struct vfs_file {
     uint8_t      path_held;     /* O_PATH, counted by its filesystem's path_hold */
     uint8_t      mnt_writer;    /* counted in its mount's writers */
     uint8_t      looked;        /* was in a table several threads share: one may look at it still (file_hold_seen) */
+    uint8_t      plocked;       /* it has owned a record lock (F_OFD_SETLK): its last put looks for them */
     uint8_t      pos_held;      /* fdget_pos: 1 one call has the position, 2 and others may wait for it */
     uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
     struct vfs_file *lease_next; /* the inode's next leased file */
@@ -1009,6 +1011,7 @@ void       vfs_file_set_owner(vfs_file_t *f, int owner, int type); /* records th
 int        vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end);
 void       vfs_posix_unlock(void *inode, long pid, int64_t start, int64_t end);
 int        vfs_posix_getlk(void *inode, long pid, int *type, int64_t *start, int64_t *end, int *holder_pid);
+int        vfs_posix_locks(void);
 void       vfs_posix_drop_pid(int pid);
 void       vfs_posix_drop_pid_inode(void *inode, int pid);
 void       vfs_posix_drop_ofd(vfs_file_t *f);
@@ -1185,6 +1188,8 @@ static inline void fdput(fdref_t *r) { if (r->counted) fput(r->file); }
 fdref_t     fdget_pos(int fd);
 void        fdput_pos(fdref_t *r);
 #define FDGET_POS(name, fd) fdref_t name __attribute__((cleanup(fdput_pos))) = fdget_pos(fd)
+int         fd_close(fd_table_t *t, int fd);   /* what close(fd) does; -1: not open */
+int         fd_names(fd_table_t *t, int fd, const vfs_file_t *f);
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */
 vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *f); /* the same, only while fd still holds f */
 

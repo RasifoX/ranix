@@ -2786,9 +2786,7 @@ static void exec_close_cloexec(process_t *p)
 	if (!p->fds) return;
 	for (int i = 0; i < fd_table_cap(p->fds); i++) {
 		if (!fd_is_cloexec(p->fds, i)) continue;
-		vfs_file_t *xf = fd_remove(p->fds, i);   /* atomic detach + clears cloexec */
-		if (xf) fput(xf);
-		else    fd_set_cloexec(p->fds, i, 0);    /* stale bit, slot not open */
+		if (fd_close(p->fds, i)) fd_set_cloexec(p->fds, i, 0);   /* stale bit, slot not open */
 	}
 }
 

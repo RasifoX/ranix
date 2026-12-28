@@ -502,7 +502,8 @@ typedef struct process {
 	struct process **at;   /* what points at it in the list of all tasks (next); NULL: not on it */
 
 	int             fault_nowhere;   /* its last fault found no region there (vm.c vm_user_fault) */
-	uint64_t        walk_since;    /* CLOCK_MONOTONIC when walking was set */
+	uint64_t        walk_since;    /* kernel_ticks when walking was set */
+	uint64_t        walk_limit;    /* vfs_walk_limit's answer for this walk; 0: not asked yet */
 	/* a run of first touches, page after page (vm.c fault_resolve): where it goes on,
 	 * the end of its region, and how many pages it has so far */
 	uint64_t touch_next, touch_end;

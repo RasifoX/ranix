@@ -73,9 +73,10 @@ static void one(const char *name, int conn, int rebind)
 		char b[8] = {0};
 		long n = recv(srv2, b, sizeof b, MSG_DONTWAIT);
 		/* woken at the close, the name may not be bound yet (Linux: refused
-		 * then), or it is and the new socket gets it: either, never lost */
+		 * then, or no such name between the unlink and the bind), or it is
+		 * and the new socket gets it: any of them, never lost */
 		int got = res == 4 && n == 4 && !memcmp(b, "late", 4);
-		int refused = res == -1 && err_no == ECONNREFUSED && n < 0;
+		int refused = res == -1 && (err_no == ECONNREFUSED || err_no == ENOENT) && n < 0;
 		if (!got && !refused) { printf("FAIL %s: sent %ld (%s), new socket got %ld\n", name, res, strerror(err_no), n); fails++; }
 	} else if (res != -1 || err_no != ECONNREFUSED) {
 		printf("FAIL %s: %ld (%s), Linux ECONNREFUSED\n", name, res, strerror(err_no)); fails++;

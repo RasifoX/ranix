@@ -712,7 +712,7 @@ static int flock_out(uint64_t arg, const k_flock *fl, int old32)
 
 /* F_GETLK/F_SETLK/F_SETLKW and the F_OFD_ forms on a pinned file; old32: the
  * 32-bit off_t struct flock of the ABI (flock_in) */
-static long fcntl_lock(vfs_file_t *f, int cmd, uint64_t arg, int old32)
+static long fcntl_lock(int fd, vfs_file_t *f, int cmd, uint64_t arg, int old32)
 {
 	if (!f->inode) return -EBADF;
 	k_flock fl;
@@ -755,6 +755,11 @@ static long fcntl_lock(vfs_file_t *f, int cmd, uint64_t arg, int old32)
 		int r = vfs_posix_setlk(f->inode, pid, type, start, end);
 		if (r == 0 || cmd != F_SETLKW) {   /* F_SETLK: EAGAIN on conflict */
 			if (!ofd) plock_wait_set(me, 0);
+			/* closed by another thread meanwhile: that close did not find this lock */
+			if (r == 0 && !ofd && !fd_names(task_current()->fds, fd, f)) {
+				vfs_posix_unlock(f->inode, pid, start, end);
+				return -EBADF;
+			}
 			return r;
 		}
 		if (!ofd) {   /* OFD locks have no deadlock check, as on Linux */
@@ -919,7 +924,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 	case F_SETLK:
 	case F_SETLKW:
 	case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
-		return fcntl_lock(f, cmd, arg, old32);
+		return fcntl_lock(fd, f, cmd, arg, old32);
 	case F_SETOWN: case F_GETOWN: case F_SETSIG: case F_GETSIG:
 	case F_SETOWN_EX: case F_GETOWN_EX:
 		return fcntl_owner(f, cmd, arg);

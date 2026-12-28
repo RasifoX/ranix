@@ -1898,6 +1898,22 @@ static poll_later_t *exit_later(pid_t tgid) { return &exit_src[(uint32_t)tgid % 
 
 struct poll_src *proc_exit_src(pid_t tgid) { return &exit_later(tgid)->src; }
 
+/* The process's fcntl record locks are the thread group's and go with its last
+ * thread: the one that finds all others on their way out, too. Threads that end
+ * together may all find that, and each lets go what is there. Before the parent
+ * is told. p->exiting is set. */
+static void exit_record_locks(process_t *p)
+{
+	smp_mb();   /* p->exiting before the look at the locks: the later of two threads sees the other's */
+	if (!vfs_posix_locks()) return;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	int last = 1;
+	for_each_group_task(c, p->tgid)
+		if (!c->exiting) { last = 0; break; }
+	spin_unlock_irq(&sched_lock, f);
+	if (last) vfs_posix_drop_pid((int)p->tgid);
+}
+
 /* The end of the current task, whatever brought it here: exit(2), a signal's
  * default action, another thread's exit_group, a kernel thread that is done.
  * It gives the memory back and waits for locks and disks, and nothing returns
@@ -1916,10 +1932,7 @@ void task_exit(void)
 	ptrace_exit_stop(p);
 	p->exiting = 1;
 	vfork_release(p);
-	/* release the process's fcntl record locks: they are the thread group's,
-	 * so only the last thread using its fd table lets them go */
-	if (!p->fds || (int32_t)p->fds->refcount <= 1)
-		vfs_posix_drop_pid((int)p->tgid);
+	exit_record_locks(p);
 	/* SEM_UNDO: the last task holding the list applies it */
 	sem_undo_put(p);
 

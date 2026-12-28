@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -37,6 +38,16 @@ static int drain(int l)
 	int n = 0, c;
 	while ((c = accept(l, NULL, NULL)) >= 0) { n++; close(c); }
 	return n;
+}
+
+/* how many wait to be accepted: what TCP_INFO calls unacked on a listener */
+static int queued(int l)
+{
+	struct tcp_info t;
+	socklen_t n = sizeof t;
+	memset(&t, 0, sizeof t);
+	if (getsockopt(l, IPPROTO_TCP, TCP_INFO, &t, &n)) FAIL("tcp info: %s", strerror(errno));
+	return (int)t.tcpi_unacked;
 }
 
 static int tcp_listener(int port, int backlog)
@@ -64,8 +75,11 @@ static void part_tcp(void)
 		connect(fds[i], (void *)&a, sizeof a);
 	}
 	sleep(3);
-	int acc = drain(l);
-	if (acc < 1 || acc > 3) FAIL("tcp listen(1): %d queued, want 2", acc);
+	/* Asked before the drain: each accept makes room, and a SYN sent again at that
+	 * moment takes it. */
+	int acc = queued(l), got = drain(l);
+	if (acc != 2) FAIL("tcp listen(1): %d queued, want 2", acc);
+	if (got < acc) FAIL("tcp listen(1): %d queued, %d accepted", acc, got);
 	/* the others were held off, not refused: one retries its way in */
 	int refused = 0;
 	for (int i = 0; i < N; i++) {
@@ -74,7 +88,7 @@ static void part_tcp(void)
 		if (e == ECONNREFUSED) refused++;
 	}
 	if (refused) FAIL("tcp: %d connects refused, a busy listener drops SYNs", refused);
-	int more = 0;
+	int more = got > acc;
 	for (int t = 0; t < 100 && !more; t++) { usleep(100000); more = drain(l); }
 	if (!more) FAIL("tcp: no waiting connect got in after the queue drained");
 	for (int i = 0; i < N; i++) close(fds[i]);

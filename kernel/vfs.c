@@ -15,6 +15,8 @@
 #include <kernel/landlock.h>
 #include <kernel/sync.h>
 #include <kernel/look.h>
+#include <kernel/percpu.h>
+#include <kernel/smp.h>
 #include <kernel/poll.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
@@ -357,9 +359,20 @@ struct vfs_dirpos {
 	vfs_dentry_t *d;
 	const char   *way;       /* NULL: d is the directory; else "/123/fd" */
 };
-static uint32_t   walk_gen, walkers[2];
+/* The walks under way, by the generation they began in (its lowest bit). Each CPU counts
+ * those that began and those that ended on it: every open, stat and exec begins and ends
+ * one, and a count they all write was a cache line all CPUs waited for. A walk may end on
+ * another CPU than it began on, so only the sums say something. */
+static uint32_t   walk_gen;
+typedef struct { uint32_t in[2], out[2]; } __attribute__((aligned(64))) walks_t;
+static DEFINE_PER_CPU(walks_t, walks);
 static grave_t    grave_new, grave_old;
-static int grave_none(const grave_t *g) { return !g->in && !g->de && !g->call && !g->fr; }
+/* Also asked without grave_lock (vfs_walk_done) */
+static int grave_none(const grave_t *g)
+{
+	return !__atomic_load_n(&g->in, __ATOMIC_RELAXED) && !__atomic_load_n(&g->de, __ATOMIC_RELAXED) &&
+	       !__atomic_load_n(&g->call, __ATOMIC_RELAXED) && !__atomic_load_n(&g->fr, __ATOMIC_RELAXED);
+}
 
 /* Something still names d: a mount (pins), an open directory (holds), or a
  * dentry whose parent it is (ups). Caller holds grave_lock. */
@@ -469,6 +482,30 @@ static void grave_free(grave_t g)
 static vfs_deferred_t *grave_calls;
 static int             grave_freeing, grave_shut;
 
+/* A full barrier behind an atomic step: on x86 the step is one */
+static inline void walk_order(void)
+{
+#ifndef ARCH_STRONG_ORDER
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* Is a walk of generation g under way that may have found what is in the grave? The
+ * ends are summed first: a walk whose end is seen has its begin seen too, so equal sums
+ * mean that each one seen is over. One not seen began after its CPU's count was read,
+ * and what the caller has retired had left the tree before: that walk cannot meet it.
+ * Caller holds grave_lock, taken after what it asks for was retired. */
+static int walks_in(uint32_t g)
+{
+	uint32_t in = 0, out = 0;
+	for (int c = 0; c < smp_ncpus; c++)
+		if (percpu_present(c)) out += __atomic_load_n(&per_cpu(walks, c).out[g & 1], __ATOMIC_ACQUIRE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	for (int c = 0; c < smp_ncpus; c++)
+		if (percpu_present(c)) in += __atomic_load_n(&per_cpu(walks, c).in[g & 1], __ATOMIC_ACQUIRE);
+	return in != out;
+}
+
 static void grave_calls_add(vfs_deferred_t *c)
 {
 	while (c) {
@@ -486,14 +523,16 @@ static void grave_advance(void)
 		grave_t a = { 0 }, b = { 0 };
 		uint64_t f = spin_lock_irq(&grave_lock);
 		if (grave_shut) { spin_unlock_irq(&grave_lock, f); return; }   /* who shut it comes back here */
-		if (!walkers[0] && !walkers[1]) {
-			a = grave_old; b = grave_new;
-			grave_old = grave_new = (grave_t){ 0 };
-		} else if (!walkers[(walk_gen & 1) ^ 1]) {
+		if (!walks_in(walk_gen + 1)) {   /* none is left from before this generation */
 			a = grave_old;
-			grave_old = grave_new;
+			if (!walks_in(walk_gen)) {
+				b = grave_new;
+				grave_old = (grave_t){ 0 };
+			} else {
+				grave_old = grave_new;
+				__atomic_store_n(&walk_gen, walk_gen + 1, __ATOMIC_RELEASE);
+			}
 			grave_new = (grave_t){ 0 };
-			walk_gen++;
 		}
 		grave_calls_add(a.call);
 		grave_calls_add(b.call);
@@ -522,13 +561,14 @@ static void walk_begin(void)
 {
 	process_t *p = task_current();
 	if (!p || !(p->in_syscall || p->walk_to_exit) || p->walking) return;
-	uint64_t now = mono_ns();
-	uint64_t f = spin_lock_irq(&grave_lock);
 	p->walking = 1;
-	p->walk_since = now;
-	p->walk_gen = walk_gen;
-	walkers[walk_gen & 1]++;
-	spin_unlock_irq(&grave_lock, f);
+	p->walk_since = kernel_ticks;   /* the clock is read by who asks (vfs_walk_limit) */
+	p->walk_limit = 0;
+	/* The generation may move on before the walk is counted: it then stands among those
+	 * of the one before, and keeps the grave as it is until it ends. */
+	p->walk_gen = __atomic_load_n(&walk_gen, __ATOMIC_ACQUIRE) & 1;
+	__atomic_fetch_add(&this_cpu_ptr(&walks)->in[p->walk_gen], 1, __ATOMIC_SEQ_CST);
+	walk_order();   /* counted, then the first look at the tree */
 }
 
 void vfs_defer(vfs_deferred_t *d)
@@ -646,14 +686,13 @@ void vfs_walk_done(process_t *p)
 {
 	if (!p->walking) return;
 	p->walk_end = p->walk_mnt = NULL;   /* the mount may go from here on */
-	uint64_t f = spin_lock_irq(&grave_lock);
 	p->walking = 0;
-	walkers[p->walk_gen & 1]--;
-	int none = grave_none(&grave_old) && grave_none(&grave_new);
-	spin_unlock_irq(&grave_lock, f);
+	__atomic_fetch_add(&this_cpu_ptr(&walks)->out[p->walk_gen], 1, __ATOMIC_SEQ_CST);
+	walk_order();
 	/* with nothing retired no generation has to pass: whoever retires something
-	 * advances it, or the end of the next walk does */
-	if (!none) grave_advance();
+	 * advances it, or the end of the next walk does. Who retires writes the grave and then
+	 * reads the counts, this the other way round: one of the two sees the other. */
+	if (!grave_none(&grave_old) || !grave_none(&grave_new)) grave_advance();
 }
 
 /* Caller holds grave_lock. */
@@ -758,6 +797,11 @@ int vfs_dir_dead(const vfs_inode_t *dir) { return dir_dead(dir); }
 void vfs_inode_put(vfs_inode_t *in)
 {
 	if (!in) return;
+	/* Not the last: whoever still has it open judges it when they let go, and nothing
+	 * else about it changes here. */
+	uint32_t n = __atomic_load_n(&in->open_refs, __ATOMIC_RELAXED);
+	while (n > 1)
+		if (__atomic_compare_exchange_n(&in->open_refs, &n, n - 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
 	uint64_t f = spin_lock_irq(&grave_lock);
 	if (in->open_refs == 0) {                   /* a file that never counted as an open */
 		int mine = inode_claim(in);
@@ -1891,22 +1935,6 @@ static uint32_t dentry_mnt_id(vfs_dentry_t *d)
 	return id;
 }
 
-/* The block device under d's filesystem, held for the caller; NULL if none. An open
- * file keeps it after a lazy unmount, so the disk's name is not given to other
- * hardware while the old filesystem can still read. */
-static void *dentry_bdev_get(vfs_dentry_t *d)
-{
-	vfs_file_t *jf = jumped_file(d);
-	if (jf && jf->bdev) block_fs_get(jf->bdev);
-	if (jf) return jf->bdev;
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	vfs_mount_t *m = dentry_mount(d);
-	void *bd = m ? m->bdev : NULL;
-	if (bd) block_fs_get(bd);
-	spin_unlock_irq(&vfs_lock, f);
-	return bd;
-}
-
 /* st_dev of what d is on: each mount numbers its own, a bind and a namespace copy
  * keep their source's, so find -xdev, du -x and tools reading /proc/self/mountinfo
  * see mount points. A filesystem with several numbers of its own says which. */
@@ -2142,6 +2170,30 @@ int vfs_mount_hold(vfs_mount_t *m)
 	if (stays) m->files++;
 	spin_unlock_irq(&vfs_lock, f);
 	return stays;
+}
+
+/* What an open file keeps of where it is: the mount it was reached through (on, else that
+ * of the open file d leads to, else at), counted as vfs_mount_hold does, the disk under d
+ * (it keeps its name after a lazy unmount, for as long as the old filesystem can read)
+ * and the st_dev it shows. All of it is read in one hold of vfs_lock. 0: the mount was
+ * taken away since the walk, and f is as it was. */
+static int file_mount_set(vfs_file_t *f, vfs_dentry_t *d, vfs_mount_t *on, vfs_mount_t *at)
+{
+	vfs_file_t *jf = jumped_file(d);
+	vfs_mount_t *m = on ? on : jf ? jf->mnt : at;
+	uint64_t fl = spin_lock_irq(&vfs_lock);
+	if (m && m->gone && !m->files) {
+		spin_unlock_irq(&vfs_lock, fl);
+		return 0;
+	}
+	if (m) m->files++;
+	f->mnt = m;
+	vfs_mount_t *dm = d && !jf ? dentry_mount(d) : NULL;
+	f->bdev = jf ? jf->bdev : dm ? dm->bdev : NULL;
+	if (f->bdev) block_fs_get(f->bdev);
+	f->sdev = on ? on->sdev : d ? dentry_sdev_locked(d) : 0;
+	spin_unlock_irq(&vfs_lock, fl);
+	return 1;
 }
 
 static void mount_release(vfs_mount_t *m);
@@ -3093,6 +3145,14 @@ static void walk_missing(walk_t *w, const char *name, int len, const char *end)
 	if (w->link == WALK_LINK_NAME) rp_push(w->rp, &w->rl, name, len);
 }
 
+/* The flags of the mount the walk ended on, or of the last directory it reached.
+ * Caller holds vfs_lock. */
+static void walk_end_flags(const walk_t *w, unsigned long *mflags)
+{
+	if (w->jump) *mflags |= file_mnt_flags(w->jump);
+	else if (!w->d || !w->nomount) *mflags |= w->at ? w->at->flags : 0;
+}
+
 /* The end of a walk: the mount flags and the path it took, for those who asked,
  * and the volatile dentry moved out of w, which dies with the caller's frame. */
 static vfs_dentry_t *walk_finish(walk_t *w, unsigned long *mflags, char *rp)
@@ -3100,8 +3160,7 @@ static vfs_dentry_t *walk_finish(walk_t *w, unsigned long *mflags, char *rp)
 	process_t *p = task_current();
 	if (mflags) {
 		uint64_t f = spin_lock_irq(&vfs_lock);
-		if (w->jump) *mflags |= file_mnt_flags(w->jump);
-		else if (!w->d || !w->nomount) *mflags |= w->at ? w->at->flags : 0;
+		walk_end_flags(w, mflags);
 		spin_unlock_irq(&vfs_lock, f);
 	}
 	if (rp) {
@@ -3233,6 +3292,10 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 	/* prev_volatile (if set) is the FINAL component's inode, which walk_finish hands on */
 	if (w.lfile && !walk_at_file(&w, w.lfile)) w.d = NULL;   /* the name is another file's now */
 	if (w.keep && w.d && w.d != &w.volatile_dentry) w.d->pins++;   /* the caller's, until its mount pins it */
+	if (mflags && !w.lfile) {   /* here, not in a second hold of the lock; walk_link_end may change the end */
+		walk_end_flags(&w, mflags);
+		mflags = NULL;
+	}
 	spin_unlock_irq(&vfs_lock, w.f);
 out:
 	if (w.lfile) walk_link_end(&w);
@@ -5493,6 +5556,15 @@ vfs_file_t *fd_remove(fd_table_t *t, int fd)
 	return f;
 }
 
+/* Does fd still name f? */
+int fd_names(fd_table_t *t, int fd, const vfs_file_t *f)
+{
+	uint64_t fl = spin_lock_irq(&t->lock);
+	int same = fd_slot(t, fd) == f;
+	spin_unlock_irq(&t->lock, fl);
+	return same;
+}
+
 vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *want)
 {
 	if (!t) return NULL;
@@ -5550,9 +5622,9 @@ static int open_path(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
                      const char *path, int flags, mode_t mode)
 {
 	/* where the walk really went, for f->path: see resolve_walk_rp */
-	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
+	char *rp = path[0] == '/' ? pathbuf_get() : NULL;
 	int r = open_path_rp(fp, uid, gid, umask, path, flags, mode, rp);
-	kfree(rp);
+	pathbuf_release(rp);
 	return r;
 }
 
@@ -6038,21 +6110,16 @@ static int open_file(vfs_file_t **fp, vfs_dentry_t *d, vfs_inode_t *inode, int f
                      unsigned long mflags, int opath, int tmpfile, const char *path,
                      const char *rp, walk_mnts_t *msp, int notrunc, vfs_mount_t *on)
 {
-	vfs_file_t *f = kmalloc(sizeof(*f));
-	vfs_mount_t *m = on ? on : jumped_file(d) ? jumped_file(d)->mnt : d ? msp->at : NULL;
-	if (!f || !vfs_mount_hold(m)) {
+	vfs_file_t *f = kmalloc(sizeof(*f));   /* zeroed */
+	if (!f || !file_mount_set(f, d, on, d ? msp->at : NULL)) {
 		if (tmpfile) vfs_inode_orphan(inode);   /* nameless: it goes with its last hold */
 		if (f) kfree(f);
 		return f ? -ESTALE : -ENOMEM;
 	}
-	memset(f, 0, sizeof(*f));
 	f->inode    = inode;
-	f->mnt      = m;
 	f->flags    = flags & ~O_OPEN_ONLY;   /* fops->open below is given them all */
 	f->refcount = 1;
 	f->ll_notrunc = notrunc;
-	f->bdev     = d ? dentry_bdev_get(d) : NULL;
-	f->sdev     = on ? on->sdev : d ? dentry_sdev(d) : 0;
 	f->mnt_flags = mflags | (f->mnt ? f->mnt->flags & MS_RDONLY : 0);
 	mount_writer_take(f);
 	vfs_file_t *jf = jumped_file(d);
@@ -6543,6 +6610,8 @@ int vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end)
 		if (l->end > end) end = l->end;
 	}
 	if (pl_cut(inode, pid, start, end)) { spin_unlock_irq(&plock_lock, f); kfree(nl); return -ENOMEM; }
+	__atomic_store_n(&((vfs_inode_t *)inode)->plocked, 1, __ATOMIC_RELAXED);
+	if (pid < 0) __atomic_store_n(&((vfs_file_t *)pid)->plocked, 1, __ATOMIC_RELAXED);
 	nl->inode = inode; nl->pid = pid; nl->type = type;
 	nl->start = start; nl->end = end;
 	nl->next = g_plocks; g_plocks = nl;
@@ -6586,18 +6655,31 @@ static void plock_drop(void *inode, long pid, int all)
 	spin_unlock_irq(&plock_lock, f);
 }
 
+/* Is there any record lock at all? */
+int  vfs_posix_locks(void)                    { return __atomic_load_n(&g_plocks, __ATOMIC_RELAXED) != NULL; }
 void vfs_posix_drop_pid(int pid)              { plock_drop(NULL, pid, 1); }
-void vfs_posix_drop_pid_inode(void *in, int pid) { plock_drop(in, pid, 0); }
-void vfs_posix_drop_ofd(vfs_file_t *f)        { plock_drop(NULL, (long)(uintptr_t)f, 1); }
-
-int vfs_close(int fd)
+/* Every close asks these two, and nearly no file has ever had such a lock: the marks
+ * vfs_posix_setlk leaves say so without the lock and the list all closes share. A lock
+ * set before the close took the descriptor away has left its mark; one set after
+ * finds the descriptor gone and is undone (fcntl_lock): the table's lock orders them. */
+void vfs_posix_drop_pid_inode(void *in, int pid)
 {
-	process_t  *p = task_current();
-	vfs_file_t *f = fd_remove(p->fds, fd);   /* atomic detach: only one close wins */
+	if (__atomic_load_n(&((vfs_inode_t *)in)->plocked, __ATOMIC_RELAXED)) plock_drop(in, pid, 0);
+}
+void vfs_posix_drop_ofd(vfs_file_t *f)
+{
+	if (__atomic_load_n(&f->plocked, __ATOMIC_RELAXED)) plock_drop(NULL, (long)(uintptr_t)f, 1);
+}
+
+int fd_close(fd_table_t *t, int fd)
+{
+	vfs_file_t *f = fd_remove(t, fd);   /* atomic detach: only one close wins */
 	if (!f) return -1;
-	fd_closed(p->fds, f);
+	fd_closed(t, f);
 	return 0;
 }
+
+int vfs_close(int fd) { return fd_close(task_current()->fds, fd); }
 EXPORT(vfs_close);
 
 /* A read moves the file's atime, as Linux's touch_atime: never on a noatime or
@@ -7364,8 +7446,11 @@ uint32_t vfs_rename_turns;
 
 uint64_t vfs_walk_limit(void)
 {
-	const process_t *p = task_current();
-	return p && p->walking ? p->walk_since + 30000000000ULL : 0;
+	process_t *p = task_current();
+	if (!p || !p->walking) return 0;
+	if (!p->walk_limit)
+		p->walk_limit = mono_ns() + 30000000000ULL - (kernel_ticks - p->walk_since) * (1000000000ULL / TIMER_HZ);
+	return p->walk_limit;
 }
 
 int vfs_renaming(void)
