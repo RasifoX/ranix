@@ -24,10 +24,18 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 - **Laptops.** I2C touchpads, tried with an ELAN07C8. HD Audio through `/dev/snd`
   and PipeWire, on by default. Wi-Fi with Intel's AX211, at up to 54 Mb/s for
   now. The brightness of screens on Intel graphics, and with `ranix.acpi_battery=1`
-  the battery and the charger; both tried on an HP Victus 16. Sleep and wake have
-  been tried in virtual machines only.
+  the battery and the charger; both tried on an HP Victus 16. Sleep and wake
+  work in virtual machines; that laptop did not wake up again, so do not let one
+  sleep (`AllowSuspend=no` in systemd's `sleep.conf`).
 - **The start-up files of Debian, Ubuntu and Arch** (initramfs) are read and reach
   the installed system. Plymouth's boot and shutdown screens work.
+- Batteries, the clock, terminals and display connectors stand in `/sys` as Linux has
+  them, so a desktop finds the battery; the light of Caps Lock follows the desktop.
+- A screen without 3D has no render node, as on Linux: KWin's overview and the gestures
+  that open it work there.
+- 63 virtual terminals, and Ctrl+Alt+F1 to F6 between them and a desktop. On a
+  virtio screen a panic is shown over the desktop too.
+- `/sys/class/dmi/id`: the computer's maker and model.
 - Loadable modules for this kernel (`docs/MODULES.md`). Linux's own `.ko` files do
   not load.
 
@@ -41,6 +49,8 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
   reads and writes by runs and syncs one file at a time.
 - Partitions have Linux's numbers, logical ones included. Every disk of every
   AHCI and NVMe controller is found, and every virtio disk.
+- A program that waits for a file lock (`F_SETLKW`, `flock`) sleeps instead of
+  using a processor.
 - `mount`, `umount` and `pivot_root` hold more of Linux's rules, and an
   `umount` no longer waits for walks elsewhere.
 
@@ -90,14 +100,13 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 - Receiving from the network in a virtual machine is far behind Linux.
 - AVX-512 is not enabled. A program that picks its instructions by the CPU's
   model instead of asking what is enabled can stop with `SIGILL`.
+- The arguments of a program and its environment are at most 128 KB together
+  (Linux: 2 MB): a command given some thousand file names, as `rm *` in a full
+  directory, says "Argument list too long". `xargs` and `find -delete` work.
 - Loop devices stand at most 8 above one another.
 - `setfont` cannot change the console's font.
 - NTFS is read only. There is no Bluetooth, and Intel and AMD graphics draw
   without 3D acceleration.
-- In a virtual machine with a virtio screen the text console does not come back
-  once a graphical program has drawn: Ctrl+Alt+F3 leaves the desktop's last picture
-  there (Ctrl+Alt+F1 returns to it). If a boot screen stays, start without `quiet
-  splash` to see the messages.
 - `docker run` does not work. `podman` runs a container with the host's network, if
   it is started with `--cgroups=disabled` or `--privileged`.
 - On a file system that Linux left uncleanly and that uses ext4's `orphan_file`,

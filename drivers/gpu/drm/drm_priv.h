@@ -320,6 +320,7 @@ int drm_ioctl_crtc_queue_sequence(drm_filep_t *fp, void *d);
 /* drm_sysfs_root ("dev/char" or "class/drm") is declared in kernel/vfs.h, the boot
  * framebuffer in kernel/fb.h, kernel_ticks and mono_ns in kernel/time.h */
 int drm_is_ready(void);
+int drm_renders(void);                    /* the card with the screen draws: it has a render node */
 
 /* PCI function of the display, for sysfs and the busid */
 extern int     drm_pci_found;

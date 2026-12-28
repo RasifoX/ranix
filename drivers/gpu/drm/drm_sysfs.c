@@ -46,11 +46,12 @@ enum {
 
 typedef struct { const char *name; int node; } child_t;
 
+/* the render node is the last of its list, and left out where the card does not draw */
 static const child_t ch_devchar[] = { { "226:0", L_CARD0 }, { "226:128", L_RENDER } };
-static const child_t ch_class[]   = { { "card0", L_CARD0 }, { "renderD128", L_RENDER }, { "card0-X-1", L_CONNL },
+static const child_t ch_class[]   = { { "card0", L_CARD0 }, { "card0-X-1", L_CONNL },
                                       { "version", F_VERSION }, { "ranix_flip", F_FLIP },
                                       { "ranix_gt", F_GT }, { "ranix_power", F_POWER },
-                                      { "ranix_acpi_tables", F_ACPI } };
+                                      { "ranix_acpi_tables", F_ACPI }, { "renderD128", L_RENDER } };
 static const child_t ch_node0[]   = { { "dev", F_DEV0 }, { "uevent", F_UEV0 }, { "subsystem", L_SUBDRM },
                                       { "device", L_DEVICE }, { "card0-X-1", N_CONN } };
 static const child_t ch_node1[]   = { { "dev", F_DEV1 }, { "uevent", F_UEV1 }, { "subsystem", L_SUBDRM }, { "device", L_DEVICE } };
@@ -77,19 +78,21 @@ static uint32_t node_mode(int node)
 
 static const child_t *children(int node, int *n)
 {
+#define R(a) do { *n = (int)(sizeof(a) / sizeof(a[0])) - !drm_renders(); return a; } while (0)
 #define C(a) do { *n = (int)(sizeof(a) / sizeof(a[0])); return a; } while (0)
 	int ready = drm_is_ready();
 	switch (node) {
-	case N_DEVCHAR: if (!ready) break; C(ch_devchar);
-	case N_CLASS:   if (!ready) { *n = 1; return &ch_class[3]; } C(ch_class);
+	case N_DEVCHAR: if (!ready) break; R(ch_devchar);
+	case N_CLASS:   if (!ready) { *n = 1; return &ch_class[2]; } R(ch_class);
 	case N_NODE0:   C(ch_node0);
 	case N_NODE1:   C(ch_node1);
 	case N_PLAT:    C(ch_plat);
-	case N_PCIDRM:  C(ch_pcidrm);
+	case N_PCIDRM:  R(ch_pcidrm);
 	case N_CONN:    C(ch_conn);
 	case N_PLATROOT: C(ch_platroot);
 	}
 #undef C
+#undef R
 	*n = 0;
 	return NULL;
 }

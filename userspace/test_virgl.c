@@ -932,10 +932,13 @@ int main(int argc, char **argv)
 	char name[32] = "";
 	struct version ver = { .name_len = 31, .name = name };
 	struct param p = { 1, (uintptr_t)&v };
+	int node = fd >= 0;
+	if (!node) fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 	if (fd < 0 || io(fd, VERSION, &ver) || strcmp(name, "virtio_gpu") || io(fd, GETPARAM, &p) || !v) {
 		struct exec e = {0};
 		int r = fd >= 0 && !strcmp(name, "virtio_gpu") ? io(fd, EXEC, &e) : -ENOSYS;
 		CHECK(r == -ENOSYS || r == -EINVAL, "EXECBUFFER without 3D: %d", r);      /* Linux: ENOSYS; here such a card has no calls of its own */
+		CHECK(!node || strcmp(name, "virtio_gpu"), "a render node on a card that does not draw");
 		if (!fails) fprintf(stderr, "no 3D: skipped\n");
 		puts(fails ? "FAIL" : "OK");
 		return fails != 0;

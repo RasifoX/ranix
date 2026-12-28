@@ -377,6 +377,7 @@ int main(int argc, char **argv)
 {
 	if (argc > 1) seconds = atof(argv[1]);
 	fd = open(argc > 2 ? argv[2] : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+	if (fd < 0 && argc < 3) fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);   /* one that does not draw has no render node */
 	struct cap c = { 0x14, 0 };
 	if (fd < 0 || io(GET_CAP, &c) || !c.value) { fprintf(stderr, "no timeline syncobjs: skipped\n"); puts("OK"); return 0; }
 	threads = (int)sysconf(_SC_NPROCESSORS_ONLN) * 2;

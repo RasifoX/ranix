@@ -669,6 +669,7 @@ static int drm_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	(void)flags;
 	uint32_t other = in->rdev & 0x7f;
 	if (other ? other > CARDS || !cards[other - 1] : !drm_ready) return -ENODEV_;
+	if ((in->rdev & 0xff) == DRM_MINOR_RENDER && !drm_renders()) return -ENODEV_;   /* a node made by hand */
 	if (other && cards[other - 1]->may_open && !cards[other - 1]->may_open()) return -EACCES_;
 	drm_filep_t *fp = kmalloc(sizeof(*fp));
 	if (!fp) return -ENOMEM_;
@@ -1160,12 +1161,18 @@ void drm_init(void)
 	drm_kms_start();
 	drm_ready = 1;
 	devfs_register_device_gid("dri/card0", S_IFCHR | 0660, DEVFS_GID_VIDEO, (DRM_MAJOR << 8) | 0, &drm_fops);
-	devfs_register_device_gid("dri/renderD128", S_IFCHR | 0660, DEVFS_GID_VIDEO, (DRM_MAJOR << 8) | DRM_MINOR_RENDER, &drm_fops);
+	if (drm_renders()) devfs_register_device_gid("dri/renderD128", S_IFCHR | 0660, DEVFS_GID_VIDEO, (DRM_MAJOR << 8) | DRM_MINOR_RENDER, &drm_fops);
 	tick_register(drm_kms_tick);
-	kprintf("drm: %s on /dev/dri/card0 and renderD128\n", drm_driver_name);
+	kprintf("drm: %s on /dev/dri/card0%s\n", drm_driver_name, drm_renders() ? " and renderD128" : ", which shows and does not draw");
 }
 
 int drm_is_ready(void) { return drm_ready; }
+
+/* Does the card with the screen draw? A driver that does takes work by calls of its own.
+ * Only then is there a render node (Linux: DRIVER_RENDER): a program that finds one
+ * expects to draw with it. Mesa took a display's for a GPU and asked it for buffers it
+ * may not give, and KWin's overview stayed empty. */
+int drm_renders(void) { return drm_drv && drm_drv->nioctls; }
 
 static void card_release(device_t *d) { (void)d; }   /* cards stay */
 

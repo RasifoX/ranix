@@ -192,7 +192,9 @@ static void test_sysfs(int fd)
 		CHECK(f && fscanf(f, "%x", &v) == 1 && v, "vendor");
 		if (f) fclose(f);
 	}
-	CHECK(stat("/sys/class/drm/renderD128/device/drm/card0", &st) == 0, "class/drm/renderD128");
+	int render = access("/dev/dri/renderD128", F_OK) == 0;     /* only on a card that draws */
+	CHECK((stat("/sys/class/drm/renderD128/device/drm/card0", &st) == 0) == render, "class/drm/renderD128");
+	CHECK((stat("/sys/dev/char/226:128/dev", &st) == 0) == render, "dev/char/226:128");
 }
 
 int main(int argc, char **argv)
@@ -360,13 +362,14 @@ int main(int argc, char **argv)
 		}
 		struct drm_prime_handle ih = { .fd = ph.fd };
 		CHECK(xioctl(fd, IOC_PRIME_FD2H, &ih) == 0 && ih.handle == A.handle, "PRIME import same file");
-		int fd2 = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-		CHECK(fd2 >= 0, "open renderD128");
+		int fd2 = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC), render = fd2 >= 0;
+		CHECK(render || errno == ENOENT, "open renderD128");
+		if (!render) fd2 = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 		if (fd2 >= 0) {
 			struct drm_prime_handle ih2 = { .fd = ph.fd };
 			CHECK(xioctl(fd2, IOC_PRIME_FD2H, &ih2) == 0 && ih2.handle, "PRIME import render node");
 			struct drm_mode_card_res r2 = {0};
-			CHECK(xioctl(fd2, IOC_GETRES, &r2) == -EACCES, "render node refuses KMS");
+			CHECK(!render || xioctl(fd2, IOC_GETRES, &r2) == -EACCES, "render node refuses KMS");
 			struct drm_version v2 = {0};
 			CHECK(xioctl(fd2, IOC_VERSION, &v2) == 0 && v2.name_len, "render VERSION");
 			struct drm_gem_close g2 = { .handle = ih2.handle };
