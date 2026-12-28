@@ -1151,6 +1151,7 @@ fdref_t     fdget_raw(int fd);
 #define FDGET(name, fd)     fdref_t name __attribute__((cleanup(fdput))) = fdget(fd)
 #define FDGET_RAW(name, fd) fdref_t name __attribute__((cleanup(fdput))) = fdget_raw(fd)
 vfs_file_t *fget(fd_table_t *t, int fd);
+vfs_file_t *fget_locked(fd_table_t *t, int fd);   /* closes nothing: for a caller inside a lock of a close */
 vfs_file_t *fget_raw(fd_table_t *t, int fd);
 int         fd_is_open(fd_table_t *t, int fd);   /* whether fd names a file, an O_PATH one too: now, not a moment later */
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */

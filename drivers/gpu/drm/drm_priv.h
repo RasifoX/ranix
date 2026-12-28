@@ -4,8 +4,8 @@
  */
 /*
  * Ranix DRM: shared state of the core (drm_core.c), syncobjs (drm_syncobj.c), KMS
- * (drm_kms.c) and the /sys tree (drm_sysfs.c). One device: card0 (226:0) and
- * renderD128 (226:128). What a hardware driver fills in is drm_display_t (its name
+ * (drm_kms.c) and the /sys tree (drm_sysfs.c). card0 (226:0) and renderD128
+ * (226:128) are the one with the screen; other cards only draw (drm_card_t). What a hardware driver fills in is drm_display_t (its name
  * and version, the screen) and drm_driver_t (its ioctls and hooks); what it calls
  * is under "core" below, and drm_fence.h for the end of its work.
  */
@@ -17,6 +17,8 @@
 #include <kernel/sync.h>
 #include <kernel/fb.h>
 #include <kernel/time.h>
+#include <kernel/device.h>
+#include <kernel/work.h>
 #include "drm_uapi.h"
 #include "drm_fence.h"
 
@@ -63,6 +65,9 @@ typedef struct drm_gem {
 	uint32_t  ggtt_slots;
 	uint64_t  modifier;     /* its layout, for a framebuffer that names none (I915_GEM_SET_TILING); 0: linear */
 	uint32_t  stride;       /* and the row length that goes with it; a dumb buffer's; 0: not known */
+	struct drm_card *card;  /* whose it is, NULL: the one with the screen */
+	struct drm_import *import;  /* the pages are another card's object's, held by this */
+	uint8_t   io;           /* the pages are a card's memory, not RAM: mapped write-combined, never imported */
 	void     *priv;         /* the driver's own state for it, freed in its gem_free */
 	drm_use_t *uses, use0[2];   /* under drm_lock: at most one per timeline (drm_gem_use) */
 	uint32_t  nuses, cap_uses;
@@ -99,6 +104,7 @@ typedef struct drm_filep {
 	wait_queue_t    wq;
 	int             universal_planes, atomic, stereo, aspect;
 	uint32_t        magic;
+	struct drm_card *card;          /* NULL: the one with the screen */
 	void           *driver_priv;    /* i915: contexts, address space */
 } drm_filep_t;
 
@@ -140,7 +146,23 @@ typedef struct {
 	uint32_t ntilings;
 	void (*gem_free)(drm_gem_t *o);           /* the last reference is gone: call drm_gem_free_pages(o) once the device lets go of the pages, now or later, from any context */
 } drm_driver_t;
-extern const drm_driver_t *drm_drv;
+extern const drm_driver_t *drm_drv;           /* of the card with the screen */
+
+/* A card that draws and has no screen of ours: cardN and renderD(128+N), without KMS.
+ * Its pictures reach a screen as dma-bufs that the other card imports. */
+typedef struct drm_card {
+	const drm_driver_t *drv;
+	const char *name, *desc;                  /* DRM_IOCTL_VERSION */
+	uint32_t version_major, version_minor, version_patch;
+	uint8_t  bus, dev, fn;
+	uint16_t mode;                            /* of its nodes */
+	uint8_t  admin;                           /* opened with CAP_SYS_ADMIN only, whatever the mode says by then */
+	int      minor;                           /* N, from drm_card_add */
+	drm_filep_t *master;
+	device_t node[2];
+	char     base[64], devname[2][24];
+} drm_card_t;
+int drm_card_add(drm_card_t *c);              /* stays for good; 0 or -errno */
 
 extern mutex_t     drm_lock;
 extern spinlock_t  drm_ev_lock;

@@ -7,19 +7,28 @@ your kernel and load with `insmod`.
 
 ## What works, and where it was tried
 
-- One card so far: GeForce RTX 4060 Laptop GPU, with driver 620.85.02.
-- Only in a virtual machine that was given the card (vfio), not yet on a real
-  machine. There the module was loaded with `insmod` on a kernel with the usual
-  16 KB stacks, with one and four processors.
-- `nvidia-smi` names the card. A Vulkan program draws off screen, and its picture
-  is the same as under Linux.
+Tried: one card, GeForce RTX 4060 Laptop GPU, with driver 620.85.02.
+
+- In a virtual machine that was given the card (vfio): `nvidia-smi`, Vulkan and
+  OpenGL programs off screen and in windows of an X server, Direct3D 11 programs
+  through Ranix's own Windows libraries.
+- On the laptop itself: the module loads and the card starts. Nothing longer has
+  been tried there yet.
+
+Expected to work, not tried: other cards of the Turing generation (GTX 16, RTX 20)
+and later. The driver has nothing made for one card, but no other one has been seen
+running. Cards before Turing (GTX 10 and older) cannot work: NVIDIA's open modules
+do not support them. The kernel log says so, and the card is left alone.
+
+The screen belongs to another driver. A window's picture is drawn by the card and
+copied to the screen by the program or the X server.
 
 What does not work yet:
 
-- No picture on a screen, no desktop and no windows on the card.
-- No CUDA (`nvidia-uvm`), no DRM device, no sharing of buffers with another card.
+- No screen that is wired to the card itself.
+- No CUDA (`nvidia-uvm`).
 - `vulkaninfo` crashes where it asks for displays.
-- Suspend and long runs have not been tried.
+- Wayland, suspend and long runs have not been tried.
 
 Known fault: after a guest was killed, the card did not start in 2 of 60 following
 guests, and one of those guests ended without a message. The card worked again in
@@ -28,15 +37,20 @@ mended, and 62 of 62 starts were good since. The guest that ended is not explain
 
 ## Only for root, for now
 
-`/dev/nvidiactl` and `/dev/nvidia0` can be opened by root only. Do not change that
-on a machine with users you do not trust. These points are open:
+The module makes five device files: `/dev/nvidiactl`, `/dev/nvidia0`,
+`/dev/nvidia-modeset`, and a `card` and a `renderD` file in `/dev/dri`. Only a process
+with `CAP_SYS_ADMIN` can open them. The driver asks at every open, so `chmod` or a
+udev rule does not change it. A file that root has opened and passed on can be used
+by the program that got it.
 
+The module is never loaded by itself. These are the reasons, all of them open:
+
+- NVIDIA's core and this driver have not been examined with a hostile ordinary
+  user in mind.
 - It has not been shown that a mapping of the card's memory ends when that memory is
   freed, so one program might reach memory that another one gets later.
 - Without an IOMMU, only the card's own page tables keep a program's work away from
   the machine's memory.
-- A program that registers its own memory with the card and maps memory through the
-  same open file can leave both allocated after it ends, until the next start.
 - Memory held for the card is not counted against a memory cgroup or
   `RLIMIT_MEMLOCK`.
 - A program waiting inside NVIDIA's core may not end at once when it is killed.
@@ -46,7 +60,8 @@ on a machine with users you do not trust. These points are open:
 Nothing of NVIDIA's comes with Ranix: no source, no firmware, no libraries.
 
 1. **The core of the open kernel modules**, version 620.85.02. The script below
-   downloads the source from NVIDIA's GitHub page, checks its SHA-256 and builds it.
+   downloads the source from NVIDIA's GitHub page, checks its SHA-256, changes one
+   line that decides how the card reads memory, and builds it.
    Its licence is MIT. It becomes part of the module: if you pass that file
    on, keep NVIDIA's copyright and licence text with it.
 2. **NVIDIA's driver package of exactly the same version**, 620.85.02, installed on
@@ -80,6 +95,9 @@ The module takes 14 MB and stays until the next start; `rmmod` says it is in use
 
 The kernel log has lines that begin with `nvidia:` (Ranix) and `NVRM:` (NVIDIA's
 core). If the firmware is missing, the log names the file.
+
+`RM Access Sys Cap creation failed: 0x56` at every start is harmless: the core looks
+for the files with which NVIDIA divides server cards among users, and Ranix has none.
 
 Options, given to `insmod` as `NAME=VALUE`, or on the kernel command line as
 `nvidia.NAME=VALUE`:

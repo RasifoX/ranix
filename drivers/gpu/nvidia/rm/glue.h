@@ -73,7 +73,9 @@ typedef struct {
 	nvk_event_t *first, *last;
 	int          pending;           /* an event without data */
 	nvk_lock_t   va_lock;
-	nv_alloc_mapping_list_node_t *maps;
+	nv_alloc_mapping_list_node_t *maps;   /* one at most, until the close */
+	nvk_mem_t   *held;              /* the system memory in it, which the core may let go of before the mmap */
+	uint8_t      seen;              /* the memory in maps has been looked at */
 	NvU32       *attached;
 	size_t       nattached;
 } nvk_file_t;
@@ -105,6 +107,12 @@ int  nvk_stacks_init(void);
 extern nvk_gpu_t nvk_ctl;
 extern nvk_gpu_t *nvk_gpus[NVK_MAX_GPUS];
 nvk_gpu_t *nvk_gpu_by_id(NvU32 gpu_id);
+int  nvk_gpu_get(nvk_gpu_t *g);         /* starts it for the first; 0 or -errno */
+void nvk_gpu_put(nvk_gpu_t *g);
+int  nvk_wait_core(void);
+void nvk_modeset_device(void);          /* modeset.c */
+void nvk_modeset_start(void);
+void nvk_render_start(void);            /* render.c */
 extern NvU32 nvk_debug_level;           /* the core's messages from this level on */
 #define NVK_GPU(nvp) ((nvk_gpu_t *)(nvp))
 
@@ -112,5 +120,6 @@ extern struct os_work_queue nvk_queue;  /* work that belongs to no GPU */
 extern workq_t nvk_loader;              /* reads the firmware files */
 vfs_file_t *nvk_mmap_file(vfs_file_t *f, uint64_t off, int *err);
 int  nvk_is_file(const vfs_file_t *f);
+void nvk_fput(vfs_file_t *f);           /* from inside the core: a last one closes later, on a thread of its own */
 
 #endif

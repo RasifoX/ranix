@@ -21,7 +21,19 @@ echo "$SHA256  $tar" | sha256sum -c -
 rm -rf "$DIR/src"
 mkdir "$DIR/src"
 tar -xzf "$tar" -C "$DIR/src" --strip-components=1
-make -C "$DIR/src/src/nvidia" -j"${JOBS:-8}" >"$DIR/build.log" 2>&1 || { tail -n 20 "$DIR/build.log"; exit 1; }
+# One change. Ranix maps system memory write-back only, so the card has to look in the
+# caches at every access. The core sees to that when it finds itself in a virtual
+# machine, and lets the card pass them by on a real one: here it is the first always.
+f=$DIR/src/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c
+awk '/Disable NOSNOOP bit for Passthrough/ { near = 4 }
+     near-- > 0 && sub(/if \(IS_PASSTHRU\(pGpu\)\)/, "if (NV_TRUE) /* Ranix: always */") { n++ }
+     { print } END { exit n != 1 }' "$f" >"$f.new" || { echo "$f: not the source this was written for" >&2; exit 1; }
+mv "$f.new" "$f"
+for part in nvidia nvidia-modeset; do
+	make -C "$DIR/src/src/$part" -j"${JOBS:-8}" >"$DIR/build.log" 2>&1 || { tail -n 20 "$DIR/build.log"; exit 1; }
+done
 ln -sf src/src/nvidia/_out/Linux_x86_64/nv-kernel.o "$DIR/nv-kernel.o"
+# the two share names of their own; only what the system calls is seen from outside
+objcopy -w --keep-global-symbol='nvKms*' "$DIR/src/src/nvidia-modeset/_out/Linux_x86_64/nv-modeset-kernel.o" "$DIR/nv-modeset-kernel.o"
 echo "$VERSION" >"$DIR/version"
 echo "$DIR/nv-kernel.o"

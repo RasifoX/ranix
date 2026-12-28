@@ -211,7 +211,7 @@ static void gpu_stop(nvk_gpu_t *g)
 	rm_unref_dynamic_power(&nvk_sp, nv, NV_DYNAMIC_PM_COARSE);
 }
 
-static int gpu_get(nvk_gpu_t *g)
+int nvk_gpu_get(nvk_gpu_t *g)
 {
 	nvk_lock_take(&g->lock, 1);
 	int r = g->users ? 0 : gpu_start(g);
@@ -219,7 +219,7 @@ static int gpu_get(nvk_gpu_t *g)
 	nvk_lock_give(&g->lock, 1);
 	return r;
 }
-static void gpu_put(nvk_gpu_t *g)
+void nvk_gpu_put(nvk_gpu_t *g)
 {
 	nvk_lock_take(&g->lock, 1);
 	if (!--g->users) gpu_stop(g);
@@ -270,15 +270,38 @@ NvS32 nv_get_event(nv_file_private_t *nvfp, nv_event_t *ev, NvU32 *more)
 
 static vfs_fops_t nvk_fops;
 
+typedef struct { work_t w; vfs_file_t *f; } put_t;
+static workq_t closes = WORKQ_INIT(closes);
+
+static void put_run(work_t *w)
+{
+	fput(((put_t *)w)->f);
+	kfree(w);
+}
+
+/* A close takes the core's locks, and the caller holds them. */
+void nvk_fput(vfs_file_t *f)
+{
+	volatile uint32_t *refs = (volatile uint32_t *)&f->refcount;
+	uint32_t n = __atomic_load_n(refs, __ATOMIC_RELAXED);
+	while (n > 1)
+		if (__atomic_compare_exchange_n(refs, &n, n - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+	put_t *p;
+	while (!(p = kmalloc(sizeof(*p)))) ksleep_ms(10);
+	work_init(&p->w, put_run);
+	p->f = f;
+	work_queue(&closes, &p->w);
+}
+
 nv_file_private_t *nv_get_file_private(NvS32 fd, void **os_private)
 {
-	vfs_file_t *f = fget(task_current()->fds, fd);
+	vfs_file_t *f = fget_locked(task_current()->fds, fd);
 	if (!f) return NULL;
-	if (f->inode->fops != &nvk_fops) { fput(f); return NULL; }
+	if (f->inode->fops != &nvk_fops) { nvk_fput(f); return NULL; }
 	*os_private = f;
 	return &((nvk_file_t *)f->priv)->nvfp;
 }
-void nv_put_file_private(void *os_private) { fput(os_private); }
+void nv_put_file_private(void *os_private) { nvk_fput(os_private); }
 nv_state_t *nv_get_state_ptr_from_nvfp(nv_file_private_t *nvfp)
 {
 	return nvfp && ((nvk_file_t *)nvfp)->gpu ? &((nvk_file_t *)nvfp)->gpu->nv : NULL;
@@ -292,7 +315,18 @@ nv_alloc_mapping_list_node_t **nv_acquire_file_va(nv_file_private_t *nvfp, NvBoo
 }
 void nv_release_file_va(nv_file_private_t *nvfp, NvBool write)
 {
-	nvk_lock_give(&((nvk_file_t *)nvfp)->va_lock, write ? NVK_RW_UNITS : 1);
+	nvk_file_t *f = (nvk_file_t *)nvfp;
+	/* The core has just said what the next mmap maps, and has the memory still. It says
+	 * so once for a file; at a later release the memory may be gone. */
+	if (write && f->maps && !f->seen) {
+		nvk_mem_t *m = f->gpu == &nvk_ctl ? f->maps->context.alloc : NULL;
+		f->seen = 1;
+		if (m && !m->user) {
+			nv_inc_alloc_refcount(m);
+			f->held = m;
+		}
+	}
+	nvk_lock_give(&f->va_lock, write ? NVK_RW_UNITS : 1);
 }
 
 void nv_acquire_mmap_lock(nv_state_t *nv) { nvk_lock_take(&NVK_GPU(nv)->mmap_lock, 1); }
@@ -300,15 +334,22 @@ void nv_release_mmap_lock(nv_state_t *nv) { nvk_lock_give(&NVK_GPU(nv)->mmap_loc
 NvBool nv_get_all_mappings_revoked_locked(nv_state_t *nv) { return NVK_GPU(nv)->revoked ? NV_TRUE : NV_FALSE; }
 void nv_set_safe_to_mmap_locked(nv_state_t *nv, NvBool safe) { NVK_GPU(nv)->safe_to_mmap = safe; }
 
+/* until the core runs and the cards are known; 0: it did not start */
+int nvk_wait_core(void)
+{
+	nvk_lock_take(&ready, 1);
+	nvk_lock_give(&ready, 1);
+	return core_up;
+}
+
 static long open_deep(long a, long b, long c)
 {
 	vfs_file_t *file = (vfs_file_t *)b;
 	unsigned minor = (unsigned)(((vfs_inode_t *)a)->rdev & 0xff);
 	(void)c;
-	nvk_lock_take(&ready, 1);
-	nvk_lock_give(&ready, 1);
+	int runs = nvk_wait_core();
 	nvk_gpu_t *g = minor == NVK_CTL_MINOR ? &nvk_ctl : minor < NVK_MAX_GPUS ? nvk_gpus[minor] : NULL;
-	if (!core_up || !g || g->minor < 0) return -ENODEV;
+	if (!runs || !g || g->minor < 0) return -ENODEV;
 	nvk_file_t *f = kmalloc(sizeof(*f));
 	if (!f) return -ENOMEM;
 	wait_queue_init(&f->wait);
@@ -320,7 +361,7 @@ static long open_deep(long a, long b, long c)
 		g->nv.flags |= NV_FLAG_INITIALIZED | NV_FLAG_CONTROL;
 		nvk_lock_give(&g->lock, 1);
 	} else {
-		int r = gpu_get(g);
+		int r = nvk_gpu_get(g);
 		if (r) { kfree(f); return r; }
 	}
 	file->priv = f;
@@ -328,6 +369,8 @@ static long open_deep(long a, long b, long c)
 }
 static int nvk_open(vfs_inode_t *in, vfs_file_t *file, int flags)
 {
+	/* asked here: the mode of a node is changed by udev, or by hand */
+	if (!os_is_administrator()) return -EACCES;
 	return (int)nvk_deep(open_deep, (long)in, (long)file, flags);
 }
 
@@ -343,7 +386,7 @@ static long close_deep(long a, long b, long c)
 		nvk_gpu_t *a = f->attached[i] ? nvk_gpu_by_id(f->attached[i]) : NULL;
 		if (!a) continue;
 		rm_set_external_kernel_client_count(&nvk_sp, &a->nv, NV_FALSE);
-		gpu_put(a);
+		nvk_gpu_put(a);
 	}
 	kfree(f->attached);
 	if (g == &nvk_ctl) {
@@ -351,7 +394,7 @@ static long close_deep(long a, long b, long c)
 		if (!--g->users) g->nv.flags &= ~NV_FLAG_INITIALIZED;
 		nvk_lock_give(&g->lock, 1);
 	} else {
-		gpu_put(g);
+		nvk_gpu_put(g);
 	}
 	/* an event on its way still has the file */
 	while (__atomic_load_n(&f->nvfp.event_posting_refcount, __ATOMIC_ACQUIRE)) ksleep_ms(1);
@@ -361,6 +404,7 @@ static long close_deep(long a, long b, long c)
 		if (m->context.memArea.pRanges) os_free_mem(m->context.memArea.pRanges);
 		os_free_mem(m);
 	}
+	nvk_mem_put(f->held);
 	file->priv = NULL;
 	kfree(f);
 	return 0;
@@ -413,7 +457,7 @@ static int attach(nvk_file_t *f, const NvU32 *ids, size_t n)
 	for (i = 0; i < n && !r; i++) {
 		if (!ids[i]) continue;
 		nvk_gpu_t *g = nvk_gpu_by_id(ids[i]);
-		r = g ? gpu_get(g) : -ENODEV;
+		r = g ? nvk_gpu_get(g) : -ENODEV;
 		if (r) break;
 		rm_set_external_kernel_client_count(&nvk_sp, &g->nv, NV_TRUE);
 		own[i] = ids[i];
@@ -427,7 +471,7 @@ static int attach(nvk_file_t *f, const NvU32 *ids, size_t n)
 		nvk_gpu_t *g = own[i] ? nvk_gpu_by_id(own[i]) : NULL;
 		if (!g) continue;
 		rm_set_external_kernel_client_count(&nvk_sp, &g->nv, NV_FALSE);
-		gpu_put(g);
+		nvk_gpu_put(g);
 	}
 	kfree(own);
 	return r;
@@ -662,6 +706,7 @@ static long bring_up_deep(long a, long b, long c)
 	if (option("debug", lvl, sizeof(lvl)) && lvl[0]) nvk_debug_level = os_strtoul(lvl, NULL, 0);
 	workq_start(&nvk_queue.q, "nv_core", 1);
 	workq_start(&nvk_loader, "nv_loader", 1);
+	workq_start(&closes, "nv_close", 1);
 	if (rm_init_rm(&nvk_sp) && rm_init_event_locks(&nvk_sp, &nvk_ctl.nv)) {
 		options();
 		core_up = 1;
@@ -674,6 +719,7 @@ static long bring_up_deep(long a, long b, long c)
 	} else {
 		kprintf(KERN_ERR "nvidia: the core did not start\n");
 	}
+	if (core_up) nvk_modeset_start();
 	nvk_lock_give(&ready, 1);
 	return 0;
 }
@@ -681,7 +727,8 @@ static void bring_up(void *arg) { (void)arg; nvk_deep(bring_up_deep, 0, 0, 0); }
 
 static int nv_start(void)
 {
-	char name[16], v[4];
+	static char names[NVK_MAX_GPUS][12];     /* devfs keeps them by address */
+	char v[4];
 	int cards = 0;
 	for (int i = 0; i < pci_func_count(); i++) {
 		uint8_t b, d, fn;
@@ -702,9 +749,10 @@ static int nv_start(void)
 	}
 	/* from here on nothing fails; a program that opens one waits for the thread */
 	devfs_register_device("nvidiactl", S_IFCHR | 0600, NVK_MAJOR << 8 | NVK_CTL_MINOR, &nvk_fops);
+	nvk_modeset_device();
 	for (int i = 0; i < cards && i < NVK_MAX_GPUS; i++) {
-		ksnprintf(name, sizeof(name), "nvidia%d", i);
-		devfs_register_device(name, S_IFCHR | 0600, (dev_t)(NVK_MAJOR << 8 | i), &nvk_fops);
+		ksnprintf(names[i], sizeof(names[i]), "nvidia%d", i);
+		devfs_register_device(names[i], S_IFCHR | 0600, (dev_t)(NVK_MAJOR << 8 | i), &nvk_fops);
 	}
 	return 0;
 }

@@ -94,6 +94,8 @@ static NV_STATUS mem_at(const NvU64 *pa, size_t n, int each, NvU32 cache, void *
 	for (size_t i = 0; i < n; i++) m->pa[i] = each ? pa[i] : pa[0] + i * PAGE_SIZE;
 	m->cache = cache;
 	m->io = !paddr_to_page(m->pa[0]);
+	for (size_t i = 1; i < n; i++)            /* RAM is counted, registers are not: never both */
+		if ((!paddr_to_page(m->pa[i])) != m->io) { nvk_mem_put(m); return NV_ERR_INVALID_ARGUMENT; }
 	*priv = m;
 	return NV_OK;
 }
@@ -174,7 +176,8 @@ void nv_set_dma_address_size(nv_state_t *nv, NvU32 bits) { nv->dma_mask = (1UL <
 /* The core allows one mapping at a time on an open file (an ioctl fills in what),
  * and mmap makes it. Each is a file of its own that holds what it maps. */
 typedef struct {
-	vfs_file_t *dev;
+	vfs_file_t *dev;        /* the open file, for ranges of the card's: system memory needs none, and
+	                         * the file may be what keeps the program's own pages, and so this mapping */
 	nvk_mem_t  *mem;        /* system memory, from page first */
 	NvU64       first;
 	MemoryRange *r;         /* or ranges of the card's */
@@ -214,7 +217,7 @@ static int map_close(vfs_file_t *f)
 	f->inode->priv = NULL;
 	nvk_mem_put(m->mem);
 	kfree(m->r);
-	fput(m->dev);
+	if (m->dev) fput(m->dev);
 	kfree(m);
 	return 0;
 }
@@ -240,9 +243,10 @@ vfs_file_t *nvk_mmap_file(vfs_file_t *f, uint64_t off, int *err)
 
 	nvk_lock_take(&nf->va_lock, 1);
 	const nv_alloc_mapping_context_t *c = nf->maps ? &nf->maps->context : NULL;
-	if (c && nf->gpu == &nvk_ctl && c->alloc) {
-		nvk_mem_t *mem = c->alloc;
-		if (c->page_index < mem->n) {
+	if (c && nf->gpu == &nvk_ctl) {
+		nvk_mem_t *mem = nf->held;       /* c->alloc may be gone */
+		/* a program registered pages of its own: they go when it takes them back */
+		if (mem && c->page_index < mem->n) {
 			nv_inc_alloc_refcount(mem);
 			m->mem = mem;
 			m->first = c->page_index;
@@ -277,13 +281,25 @@ vfs_file_t *nvk_mmap_file(vfs_file_t *f, uint64_t off, int *err)
 	own->sdev = f->sdev;
 	strcpy(path, name);
 	own->lpath = path;                      /* the name in /proc/PID/maps */
-	__atomic_add_fetch((volatile uint32_t *)&f->refcount, 1, __ATOMIC_ACQ_REL);
-	m->dev = f;
+	if (!m->mem) {
+		__atomic_add_fetch((volatile uint32_t *)&f->refcount, 1, __ATOMIC_ACQ_REL);
+		m->dev = f;
+	}
 	return own;
 no:
 	if (m) { nvk_mem_put(m->mem); kfree(m->r); }
 	kfree(m); kfree(in); kfree(own); kfree(path);
 	return NULL;
+}
+
+/* on Linux a list of struct page; render.c reads this one */
+NV_STATUS nv_get_phys_pages(void *priv, void *pages, NvU32 *n)
+{
+	const nvk_mem_t *m = priv;
+	if (!n || !pages || m->io || m->user) return NV_ERR_INVALID_ARGUMENT;
+	if (*n > m->n) *n = (NvU32)m->n;
+	memcpy(pages, m->pa, *n * sizeof(*m->pa));
+	return NV_OK;
 }
 
 /* the address the core tells a program for a buffer: names it, is not used */

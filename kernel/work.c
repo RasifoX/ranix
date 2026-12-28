@@ -184,6 +184,7 @@ int work_queue_after(workq_t *q, work_t *w, uint64_t ns)
 	spin_unlock_irq(&q->lock, f);
 	return r;
 }
+EXPORT(work_queue_after);
 
 int work_cancel(work_t *w)
 {

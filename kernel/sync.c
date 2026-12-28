@@ -820,6 +820,7 @@ void mutex_lock(mutex_t *m)
 	}
 }
 EXPORT(mutex_lock);
+EXPORT(mutex_lock_killable);
 
 int mutex_lock_killable(mutex_t *m)
 {

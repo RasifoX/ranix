@@ -31,7 +31,7 @@ static void once(uint8_t *said, const char *name)
 	X(nv_alias_pages) X(nv_bpmp_send_mrq) X(nv_dma_import_dma_buf) X(nv_dma_import_from_fd) X(nv_dma_import_sgt) \
 	X(nv_dma_init_sysmem_window_for_fabric_access) X(nv_dma_map_peer) X(nv_emit_tracepoint_gpu_op_event) \
 	X(nv_enable_clk) X(nv_get_carveout_info) X(nv_get_current_irq_priv_data) X(nv_get_device_memory_config) \
-	X(nv_get_egm_info) X(nv_get_max_freq) X(nv_get_num_dpaux_instances) X(nv_get_phys_pages) \
+	X(nv_get_egm_info) X(nv_get_max_freq) X(nv_get_num_dpaux_instances) \
 	X(nv_get_syncpoint_aperture) X(nv_get_tegra_brightness_level) X(nv_i2c_bus_status) X(nv_i2c_transfer) \
 	X(nv_imp_enable_disable_rfl) X(nv_imp_get_import_data) X(nv_imp_get_uefi_data) X(nv_imp_icc_set_bw) \
 	X(nv_indicate_idle) X(nv_indicate_not_idle) X(nv_pci_read_gpu_pdi_from_dvsec) X(nv_register_sgt) \

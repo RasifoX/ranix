@@ -20,11 +20,14 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
+#include <kernel/capabilities.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
 #include <kernel/tick.h>
 #include <kernel/sync.h>
 #include <kernel/pci.h>
+#include <kernel/export.h>
+#include <kernel/lib/kfmt.h>
 #include "drm_priv.h"
 #include <kernel/poll.h>
 
@@ -100,12 +103,62 @@ drm_gem_t *drm_gem_alloc(uint64_t size)
 	return o;
 }
 
+/* An object of one card in the hands of another: its own object there, on the same
+ * pages. The device may let go of those in an interrupt, so the source is put later. */
+typedef struct drm_import { work_t work; drm_gem_t *src; } drm_import_t;
+
+static workq_t imports = WORKQ_INIT(imports);
+
+static void import_put(work_t *w)
+{
+	drm_import_t *i = (drm_import_t *)w;     /* its first member */
+	mutex_lock(&drm_lock);
+	drm_gem_put(i->src);
+	mutex_unlock(&drm_lock);
+	kfree(i);
+}
+
+static int gem_import(drm_filep_t *fp, drm_gem_t *src, drm_gem_t **out)
+{
+	if (src->io) return -EINVAL_;            /* another card cannot be sure to reach it */
+	drm_gem_t *o = kmalloc(sizeof(*o));
+	drm_import_t *i = kmalloc(sizeof(*i));
+	uint64_t *pages = kmalloc(src->npages * sizeof(*pages));
+	if (!o || !i || !pages) { kfree(o); kfree(i); kfree(pages); return -ENOMEM_; }
+	memset(o, 0, sizeof(*o));
+	memset(i, 0, sizeof(*i));
+	memcpy(pages, src->pages, src->npages * sizeof(*pages));
+	work_init(&i->work, import_put);
+	i->src = src;
+	drm_gem_get(src);
+	o->refcount = 1;
+	o->npages = src->npages;
+	o->size = src->size;
+	o->pages = pages;
+	o->modifier = src->modifier;
+	o->stride = src->stride;
+	o->uses = o->use0;
+	o->cap_uses = sizeof(o->use0) / sizeof(o->use0[0]);
+	o->card = fp->card;
+	o->import = i;
+	*out = o;
+	return 0;
+}
+
 void drm_gem_free_pages(drm_gem_t *o)
 {
+	if (o->import) {
+		work_queue(&imports, &o->import->work);
+		kfree(o->pages);
+		kfree(o);
+		return;
+	}
 	for (uint32_t i = 0; i < o->npages; i++) pmm_free((void *)o->pages[i]);
 	kfree(o->pages);
 	kfree(o);
 }
+
+static const drm_driver_t *driver_of(const drm_card_t *c) { return c ? c->drv : drm_drv; }
 
 void drm_gem_get(drm_gem_t *o) { if (o) o->refcount++; }
 
@@ -117,7 +170,8 @@ void drm_gem_put(drm_gem_t *o)
 		if (*pp == o) { *pp = o->next; break; }
 	for (uint32_t i = 0; i < o->nuses; i++) drm_fence_put(o->uses[i].f);
 	if (o->uses != o->use0) kfree(o->uses);
-	if (drm_drv && drm_drv->gem_free) drm_drv->gem_free(o);
+	const drm_driver_t *v = driver_of(o->card);
+	if (v && v->gem_free) v->gem_free(o);
 	else drm_gem_free_pages(o);
 }
 
@@ -217,7 +271,7 @@ drm_gem_t *drm_gem_lookup(drm_filep_t *fp, uint32_t h)
 static uint32_t gem_handle_of(drm_filep_t *fp, drm_gem_t *o)
 {
 	for (uint32_t i = 0; i < fp->nhandles; i++)
-		if (fp->handles[i] == o) return i + 1;
+		if (fp->handles[i] == o || (fp->handles[i] && fp->handles[i]->import && fp->handles[i]->import->src == o)) return i + 1;
 	return 0;
 }
 
@@ -244,8 +298,9 @@ int drm_gem_handle_new(drm_filep_t *fp, drm_gem_t *o, uint32_t *handle)
 		if (e) return e;
 	}
 	fp->free_from = i;
-	if (drm_drv && drm_drv->handle_open) {
-		int e = drm_drv->handle_open(fp, i + 1, o);
+	const drm_driver_t *v = driver_of(fp->card);
+	if (v && v->handle_open) {
+		int e = v->handle_open(fp, i + 1, o);
 		if (e) return e;
 	}
 	fp->handles[i] = o;
@@ -259,7 +314,8 @@ static int gem_handle_delete(drm_filep_t *fp, uint32_t h)
 {
 	drm_gem_t *o = drm_gem_lookup(fp, h);
 	if (!o) return -EINVAL_;
-	if (drm_drv && drm_drv->handle_close) drm_drv->handle_close(fp, h, o);
+	const drm_driver_t *v = driver_of(fp->card);
+	if (v && v->handle_close) v->handle_close(fp, h, o);
 	fp->handles[h - 1] = NULL;
 	if (h - 1 < fp->free_from) fp->free_from = h - 1;
 	drm_gem_put(o);
@@ -385,7 +441,7 @@ static uint64_t object_page(const drm_gem_t *o, off_t off)
 {
 	if (off < 0 || (uint64_t)off >= o->size) return 0;
 	uint64_t phys = o->pages[(uint64_t)off / PAGE_SIZE];
-	pmm_hold((void *)phys);                  /* the mapping's */
+	if (!o->io) pmm_hold((void *)phys);      /* the mapping's */
 	return phys;
 }
 
@@ -408,10 +464,11 @@ static int map_close(vfs_file_t *f)
 }
 
 static vfs_fops_t map_fops = { .mmap_page = map_page, .mmap_mode = 1, .close = map_close };
+static vfs_fops_t map_io_fops = { .mmap_page = map_page, .mmap_mode = 1, .close = map_close, .mmap_keep_pages = 1, .mmap_wc = 1 };
 
 vfs_file_t *drm_gem_file(drm_gem_t *o, uint64_t ino, int mode)
 {
-	vfs_file_t *f = anon_file(&map_fops, o, ino, mode);
+	vfs_file_t *f = anon_file(o->io ? &map_io_fops : &map_fops, o, ino, mode);
 	if (!f) return NULL;
 	f->refcount = 1;
 	drm_gem_get(o);
@@ -459,6 +516,15 @@ static uint64_t dmabuf_mmap_page(vfs_file_t *f, off_t off, int sw)
 	(void)sw;
 	dmabuf_t *b = f->inode->priv;            /* the mapping holds the file, and it the object */
 	return object_page(b->o, off);
+}
+
+/* A card's memory is mapped through the card that has it, write-combined: here it
+ * would be a second mapping of another kind. */
+static int dmabuf_mmap_check(vfs_file_t *f, uint64_t off, uint64_t len, int rd, int wr)
+{
+	const dmabuf_t *b = f->inode->priv;
+	(void)off; (void)len; (void)rd; (void)wr;
+	return b->o->io ? -ENODEV_ : 0;
 }
 
 static off_t dmabuf_seek(vfs_file_t *f, off_t off, int whence)
@@ -582,6 +648,7 @@ static int dmabuf_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 
 static vfs_fops_t dmabuf_fops = {
 	.mmap_page = dmabuf_mmap_page,
+	.mmap_check = dmabuf_mmap_check,
 	.mmap_mode = 1,
 	.seek      = dmabuf_seek,
 	.close     = dmabuf_close,
@@ -592,10 +659,17 @@ static vfs_fops_t dmabuf_fops = {
 
 /* ── the card / render fd ────────────────────────────────────── */
 
+#define CARDS 8
+static drm_card_t *cards[CARDS];             /* besides the one with the screen; they stay */
+
+static drm_filep_t **master_of(const drm_filep_t *fp) { return fp->card ? &fp->card->master : &drm_master; }
+
 static int drm_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
-	if (!drm_ready) return -ENODEV_;
+	uint32_t other = in->rdev & 0x7f;
+	if (other ? other > CARDS || !cards[other - 1] : !drm_ready) return -ENODEV_;
+	if (other && cards[other - 1]->admin && !capable_task(task_current(), CAP_SYS_ADMIN)) return -EACCES_;
 	drm_filep_t *fp = kmalloc(sizeof(*fp));
 	if (!fp) return -ENOMEM_;
 	memset(fp, 0, sizeof(*fp));
@@ -603,7 +677,8 @@ static int drm_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	fp->ev_space = EVENT_SPACE;
 	wait_queue_init(&fp->wq);
 	if (mutex_lock_killable(&drm_lock)) { kfree(fp); return -EINTR_; }
-	if (!fp->render && !drm_master) drm_master = fp;   /* first opener of the card */
+	if (in->rdev & 0x7f) fp->card = cards[(in->rdev & 0x7f) - 1];
+	if (!fp->render && !*master_of(fp)) *master_of(fp) = fp;   /* first opener of the card */
 	mutex_unlock(&drm_lock);
 	f->priv = fp;
 	return 0;
@@ -614,7 +689,8 @@ static int drm_close(vfs_file_t *f)
 	drm_filep_t *fp = f->priv;
 	if (!fp) return 0;
 	mutex_lock(&drm_lock);
-	if (drm_drv && drm_drv->close) drm_drv->close(fp);   /* contexts, address space: before the handles go */
+	const drm_driver_t *v = driver_of(fp->card);
+	if (v && v->close) v->close(fp);   /* contexts, address space: before the handles go */
 	drm_kms_file_close(fp);                  /* its framebuffers, its pending vblank events */
 	uint64_t fl = spin_lock_irq(&drm_ev_lock);
 	drm_pending_t *q = fp->evq;
@@ -624,7 +700,7 @@ static int drm_close(vfs_file_t *f)
 	for (uint32_t i = 0; i < fp->nhandles; i++) drm_gem_put(fp->handles[i]);
 	kfree(fp->handles);
 	drm_syncobj_file_close(fp);
-	if (drm_master == fp) drm_master = NULL;
+	if (*master_of(fp) == fp) *master_of(fp) = NULL;
 	mutex_unlock(&drm_lock);
 	f->priv = NULL;
 	kfree(fp);
@@ -682,8 +758,16 @@ static int put_str(uint64_t uptr, uint64_t *ulen, const char *s)
 
 static int ioc_version(drm_filep_t *fp, void *d)
 {
-	(void)fp;
 	struct drm_version *v = d;
+	const drm_card_t *c = fp->card;
+	if (c) {
+		v->version_major = (int)c->version_major;
+		v->version_minor = (int)c->version_minor;
+		v->version_patchlevel = (int)c->version_patch;
+		int e = put_str(v->name, &v->name_len, c->name);
+		if (!e) e = put_str(v->date, &v->date_len, "20261228");
+		return e ? e : put_str(v->desc, &v->desc_len, c->desc);
+	}
 	const drm_display_t *hw = drm_display();
 	v->version_major = hw ? (int)hw->version_major : 1;
 	v->version_minor = hw ? (int)hw->version_minor : 0;
@@ -694,13 +778,13 @@ static int ioc_version(drm_filep_t *fp, void *d)
 	return put_str(v->desc, &v->desc_len, hw ? hw->desc : "Ranix firmware framebuffer");
 }
 
-static void busid(char *o)
+static void busid(char *o, uint8_t bus, uint8_t dev, uint8_t fn)
 {
 	const char *h = "0123456789abcdef";
 	memcpy(o, "0000:00:00.0", 13);
-	o[5] = h[drm_pci_bus >> 4]; o[6] = h[drm_pci_bus & 15];
-	o[8] = h[drm_pci_dev >> 4]; o[9] = h[drm_pci_dev & 15];
-	o[11] = (char)('0' + drm_pci_fn);
+	o[5] = h[bus >> 4]; o[6] = h[bus & 15];
+	o[8] = h[dev >> 4]; o[9] = h[dev & 15];
+	o[11] = (char)('0' + fn);
 }
 
 /* The bus id appears once a client has asked for interface 1.1+ through
@@ -710,11 +794,13 @@ static int busid_set;
 
 static int ioc_get_unique(drm_filep_t *fp, void *d)
 {
-	(void)fp;
 	struct drm_unique *u = d;
 	char b[24] = "";
-	if (busid_set) {
-		if (drm_pci_found) { memcpy(b, "pci:", 4); busid(b + 4); }
+	if (fp->card) {
+		memcpy(b, "pci:", 4);
+		busid(b + 4, fp->card->bus, fp->card->dev, fp->card->fn);
+	} else if (busid_set) {
+		if (drm_pci_found) { memcpy(b, "pci:", 4); busid(b + 4, drm_pci_bus, drm_pci_dev, drm_pci_fn); }
 		else strcpy(b, "simplefb");
 	}
 	return put_str(u->unique, &u->unique_len, b);
@@ -724,14 +810,14 @@ struct drm_set_version { int32_t di_major, di_minor, dd_major, dd_minor; };
 
 static int ioc_set_version(drm_filep_t *fp, void *d)
 {
-	(void)fp;
 	struct drm_set_version *v = d;
 	const drm_display_t *hw = drm_display();
 	int dd_major = hw ? (int)hw->version_major : 1, dd_minor = hw ? (int)hw->version_minor : 0;
+	if (fp->card) { dd_major = (int)fp->card->version_major; dd_minor = (int)fp->card->version_minor; }
 	int e = 0;
 	if (v->di_major != -1) {
 		if (v->di_major != 1 || v->di_minor < 0 || v->di_minor > 4) e = -EINVAL_;
-		else if (v->di_minor >= 1) busid_set = 1;
+		else if (v->di_minor >= 1 && !fp->card) busid_set = 1;
 	}
 	if (!e && v->dd_major != -1 && (v->dd_major != dd_major || v->dd_minor < 0 || v->dd_minor > dd_minor)) e = -EINVAL_;
 	v->di_major = 1; v->di_minor = 4;
@@ -750,30 +836,34 @@ static int ioc_get_magic(drm_filep_t *fp, void *d)
 static int ioc_auth_magic(drm_filep_t *fp, void *d)
 {
 	struct drm_auth *a = d;
-	if (fp != drm_master) return -EACCES_;
+	if (fp != *master_of(fp)) return -EACCES_;
 	return a->magic ? 0 : -EINVAL_;          /* libdrm's drmIsMaster asks with 0 */
 }
 
 static int ioc_set_master(drm_filep_t *fp, void *d)
 {
 	(void)d;
-	if (drm_master && drm_master != fp) return -EBUSY_;
-	drm_master = fp;
+	if (*master_of(fp) && *master_of(fp) != fp) return -EBUSY_;
+	*master_of(fp) = fp;
 	return 0;
 }
 
 static int ioc_drop_master(drm_filep_t *fp, void *d)
 {
 	(void)d;
-	if (drm_master != fp) return -EINVAL_;
-	drm_master = NULL;
+	if (*master_of(fp) != fp) return -EINVAL_;
+	*master_of(fp) = NULL;
 	return 0;
 }
 
 static int ioc_get_cap(drm_filep_t *fp, void *d)
 {
-	(void)fp;
 	struct drm_get_cap *c = d;
+	if (fp->card)
+		switch (c->capability) {         /* the rest is about a screen */
+		case DRM_CAP_PRIME: case DRM_CAP_TIMESTAMP_MONOTONIC: case DRM_CAP_SYNCOBJ: case DRM_CAP_SYNCOBJ_TIMELINE: break;
+		default: return -EOPNOTSUPP_;
+		}
 	switch (c->capability) {
 	case DRM_CAP_DUMB_BUFFER:          c->value = 1; break;
 	case DRM_CAP_VBLANK_HIGH_CRTC:     c->value = 1; break;
@@ -831,7 +921,7 @@ static int ioc_gem_open(drm_filep_t *fp, void *d)
 	struct drm_gem_open *a = d;
 	if (!a->name) return -ENOENT_;
 	for (drm_gem_t *o = gem_named; o; o = o->next)
-		if (o->name == a->name) {
+		if (o->name == a->name && o->card == fp->card) {
 			int e = drm_gem_handle_new(fp, o, &a->handle);
 			if (e) return e;
 			a->size = o->size;
@@ -911,7 +1001,10 @@ static int ioc_prime_fd_to_handle(drm_filep_t *fp, void *d)
 	if (f->inode && f->inode->fops == &dmabuf_fops && f->inode->priv) {
 		drm_gem_t *o = ((dmabuf_t *)f->inode->priv)->o;
 		uint32_t h = gem_handle_of(fp, o);
-		e = h ? 0 : drm_gem_handle_new(fp, o, &h);
+		drm_gem_t *in = o;
+		e = h || o->card == fp->card ? 0 : gem_import(fp, o, &in);
+		if (!e && !h) e = drm_gem_handle_new(fp, in, &h);
+		if (in != o) drm_gem_put(in);    /* the handle holds it now */
 		if (!e) a->handle = h;
 	}
 	mutex_unlock(&drm_lock);
@@ -995,11 +1088,13 @@ static int drm_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	uint32_t nr = DRM_IOC_NR(cmd);
 	const drm_ioctl_desc_t *dsc;
 	if (nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END) {
-		if (!drm_drv || nr - DRM_COMMAND_BASE >= drm_drv->nioctls) return -EINVAL_;
-		dsc = &drm_drv->ioctls[nr - DRM_COMMAND_BASE];
+		const drm_driver_t *v = driver_of(fp->card);
+		if (!v || nr - DRM_COMMAND_BASE >= v->nioctls) return -EINVAL_;
+		dsc = &v->ioctls[nr - DRM_COMMAND_BASE];
 	} else dsc = &drm_ioctls[nr];
 	if (!dsc->fn) return -EINVAL_;
 	if (fp->render && !(dsc->flags & F_RENDER)) return -EACCES_;
+	if (fp->card && (dsc->flags & F_CARD)) return -EOPNOTSUPP_;   /* no screen */
 
 	uint8_t kbuf[256] __attribute__((aligned(8)));
 	uint32_t usize = DRM_IOC_SIZE(cmd), dir = DRM_IOC_DIR(cmd);
@@ -1013,12 +1108,13 @@ static int drm_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 		r = dsc->fn(fp, kbuf);
 	} else {
 		if (mutex_lock_killable(&drm_lock)) return -EINTR_;
-		if ((dsc->flags & F_MASTER) && drm_master != fp) {
+		drm_filep_t **m = master_of(fp);
+		if ((dsc->flags & F_MASTER) && *m != fp) {
 			/* nobody holds the card: whoever modesets now becomes master, as on Linux
 			 * when the previous master has closed */
-			if (!drm_master) drm_master = fp;
+			if (!*m) *m = fp;
 		}
-		r = ((dsc->flags & F_MASTER) && drm_master != fp) ? -EACCES_ : dsc->fn(fp, kbuf);
+		r = ((dsc->flags & F_MASTER) && *m != fp) ? -EACCES_ : dsc->fn(fp, kbuf);
 		give_t *g = gives;
 		gives = NULL;
 		mutex_unlock(&drm_lock);
@@ -1055,7 +1151,7 @@ void drm_init(void)
 		if (hw->driver) drm_drv = hw->driver();   /* GEM/execbuffer ioctls; the GPU itself starts on first use */
 		/* a driver of the PCI function says so there (sysfs driver link, DRIVER=) */
 		if (drm_pci_found && hw->sysfs_driver && strncmp(hw->sysfs_driver, "pci/drivers/", 12) == 0)
-			pci_set_driver(b, dv, fn, hw->sysfs_driver + 12);
+			pci_set_driver(drm_pci_bus, drm_pci_dev, drm_pci_fn, hw->sysfs_driver + 12);   /* a probe may have found another than b:dv.fn */
 	}
 #if IS_ENABLED(CONFIG_DRM_I915_MOCK)
 	strcpy(drm_driver_name, "i915");
@@ -1070,3 +1166,50 @@ void drm_init(void)
 }
 
 int drm_is_ready(void) { return drm_ready; }
+
+static void card_release(device_t *d) { (void)d; }   /* cards stay */
+
+int drm_card_add(drm_card_t *c)
+{
+	int n = 0;
+	mutex_lock(&drm_lock);
+	while (n < CARDS && cards[n]) n++;
+	int e = n == CARDS ? -ENOSPC_ :
+	        sysfs_pci_devpath(c->bus << 8 | c->dev << 3 | c->fn, c->base, sizeof(c->base)) < 0 ? -ENODEV_ : 0;
+	if (!e) {
+		if (!n) workq_start(&imports, "drm_import", 1);
+		c->minor = n + 1;
+		cards[n] = c;                    /* its nodes can be opened from here on */
+	}
+	mutex_unlock(&drm_lock);
+	if (e) return e;
+	for (int i = 0; i < 2; i++) {            /* the card, its render node */
+		device_t *d = &c->node[i];
+		int m = c->minor + (i ? DRM_MINOR_RENDER : 0);
+		ksnprintf(c->devname[i], sizeof(c->devname[i]), i ? "dri/renderD%d" : "dri/card%d", m);
+		ksnprintf(d->name, sizeof(d->name), "%s", c->devname[i] + 4);
+		d->base = c->base;
+		d->cls = "drm";
+		d->type = "drm_minor";
+		d->devt = device_mkdev(DRM_MAJOR, (unsigned)m);
+		d->devt_valid = 1;
+		d->devname = c->devname[i];
+		d->devmode = c->mode;
+		d->devgid = DEVFS_GID_VIDEO;
+		d->fops = &drm_fops;
+		d->release = card_release;
+		device_init(d);
+		e = device_add(d);
+		if (e) return e;
+	}
+	kprintf("drm: %s on /dev/%s and %s\n", c->name, c->devname[0], c->devname[1]);
+	return 0;
+}
+EXPORT(drm_card_add);
+EXPORT(drm_gem_lookup);
+EXPORT(drm_gem_get);
+EXPORT(drm_gem_put);
+EXPORT(drm_gem_free_pages);
+EXPORT(drm_gem_handle_new);
+EXPORT(drm_gem_mmap_offset);
+EXPORT(drm_lock);

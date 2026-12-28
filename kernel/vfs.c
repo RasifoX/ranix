@@ -5544,6 +5544,21 @@ vfs_file_t *fget(fd_table_t *t, int fd)
 }
 EXPORT(fget);
 
+/* As fget, for a caller inside a lock that a close takes. fget may find that the
+ * descriptor was closed meanwhile and hold the last reference, whose return closes
+ * the file there and then. Under the table lock the table still has its own. */
+vfs_file_t *fget_locked(fd_table_t *t, int fd)
+{
+	if (!t) return NULL;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	vfs_file_t *f = fd_slot(t, fd);
+	if (f && (f->flags & O_PATH)) f = NULL;
+	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	spin_unlock_irq(&t->lock, fl);
+	return f;
+}
+EXPORT(fget_locked);
+
 /* Atomically detach fd and return its file (the caller fputs it), so two
  * concurrent closes can't both drop the slot's reference. */
 vfs_file_t *fd_remove(fd_table_t *t, int fd)
