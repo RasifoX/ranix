@@ -16,6 +16,7 @@
  * a part, so the nesting is one deep. A timeline's lock covers its list only: the
  * fences are signaled after it is released.
  */
+#include <kernel/export.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/vm.h>
@@ -543,3 +544,13 @@ static vfs_fops_t syncfile_fops = {
 	.ioctl = syncfile_ioctl,
 	.close = syncfile_close,
 };
+
+/* for a card's module */
+EXPORT(drm_fence_init);
+EXPORT(drm_fence_get);
+EXPORT(drm_fence_put);
+EXPORT(drm_fence_signal);
+EXPORT(drm_fence_fd);
+EXPORT(drm_fence_from_fd);
+EXPORT(drm_fence_add_cb);
+EXPORT(drm_fence_want);

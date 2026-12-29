@@ -91,7 +91,16 @@ void nvkms_log(const int level, const char *gpu, const char *msg)
 	else if (level == NVKMS_LOG_LEVEL_WARN) kprintf(KERN_WARN "nvidia-modeset: %s%s\n", gpu, msg);
 	else kprintf(KERN_INFO "nvidia-modeset: %s%s\n", gpu, msg);
 }
-int nvkms_copyin(void *k, NvU64 u, size_t n) { return copy_from_user(k, (void *)u, n) ? -EFAULT : 0; }
+struct nvk_given nvk_given;
+int nvkms_copyin(void *k, NvU64 u, size_t n)
+{
+	if (__atomic_load_n(&nvk_given.task, __ATOMIC_ACQUIRE) == task_current() && u == nvk_given.at) {
+		if (n != nvk_given.n) return -EFAULT;
+		memcpy(k, nvk_given.copy, n);
+		return 0;
+	}
+	return copy_from_user(k, (void *)u, n) ? -EFAULT : 0;
+}
 int nvkms_copyout(NvU64 u, const void *k, size_t n) { return copy_to_user((void *)u, k, n) ? -EFAULT : 0; }
 void nvkms_yield(void) { os_schedule(); }
 void nvkms_dump_stack(void) { os_dump_stack(); }

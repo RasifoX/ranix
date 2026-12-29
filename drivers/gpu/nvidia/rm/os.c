@@ -597,7 +597,34 @@ NvBool os_check_access(RsAccessRight right)
 	int cap = right == RS_ACCESS_PERFMON ? 38 /* CAP_PERFMON */ : right == RS_ACCESS_NICE ? 23 /* CAP_SYS_NICE */ : -1;
 	return cap >= 0 && capable_task(task_current(), cap) ? NV_TRUE : NV_FALSE;
 }
-NV_STATUS os_get_euid(NvU32 *uid) { *uid = task_current()->euid; return NV_OK; }
+static nvk_as_t *as_list;
+static spinlock_t as_lock;
+void nvk_as_begin(nvk_as_t *a, uint32_t euid)
+{
+	uint64_t f = spin_lock_irq(&as_lock);
+	a->task = task_current();
+	a->euid = euid;
+	a->next = as_list;
+	as_list = a;
+	spin_unlock_irq(&as_lock, f);
+}
+void nvk_as_end(nvk_as_t *a)
+{
+	uint64_t f = spin_lock_irq(&as_lock);
+	nvk_as_t **at = &as_list;
+	while (*at != a) at = &(*at)->next;
+	*at = a->next;
+	spin_unlock_irq(&as_lock, f);
+}
+NV_STATUS os_get_euid(NvU32 *uid)
+{
+	*uid = task_current()->euid;
+	uint64_t f = spin_lock_irq(&as_lock);
+	for (const nvk_as_t *a = as_list; a; a = a->next)
+		if (a->task == task_current()) { *uid = a->euid; break; }
+	spin_unlock_irq(&as_lock, f);
+	return NV_OK;
+}
 
 /* The process as others may know it later: its number in the first namespace. */
 void *os_get_pid_info(void) { return (void *)(uintptr_t)task_current()->tgid; }

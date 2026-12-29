@@ -138,8 +138,6 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
   allowed while the system runs, and of one with only MBR partitions just those can.
 - A Wayland desktop draws with an NVIDIA card that has no screen of its own only when it is
   told to (`docs/NVIDIA.md`). Screens wired to that card stay dark.
-  With such a desktop, parts of a Chromium window can flicker on Wayland; not with
-  `--ozone-platform=x11`.
 - Receiving from the network in a virtual machine is far behind Linux.
 - AVX-512 is not enabled. A program that picks its instructions by the CPU's
   model instead of asking what is enabled can stop with `SIGILL`.

@@ -78,6 +78,7 @@ typedef struct {
 	nvk_lock_t   va_lock;
 	nv_alloc_mapping_list_node_t *maps;   /* one at most, until the close */
 	nvk_mem_t   *held;              /* the system memory in it, which the core may let go of before the mmap */
+	uint32_t     euid;              /* who opened it: a close is in that name (os.c) */
 	uint8_t      seen;              /* the memory in maps has been looked at */
 	uint8_t      gone;              /* the card's memory in maps has been freed: live_lock */
 	struct nvk_live_file { struct nvk_live_file *next, **prev; } live;     /* mem.c */
@@ -126,6 +127,15 @@ int  nvk_may_open(void);            /* root, or anyone the files let in if the a
 int  nvk_windows_apart(uint64_t fb);   /* the windows of the card with its memory there go with what they show */
 void nvk_modeset_device(void);          /* modeset.c */
 void nvk_modeset_start(void);
+/* What a program's structure said when it was looked at: the core gets this copy when it asks
+ * for the same bytes in the same call (modeset.c). One at a time, under a lock of the giver's. */
+extern struct nvk_given { const void *task; uint64_t at; const void *copy; size_t n; } nvk_given;
+/* While a file closes, its thread is for the core who opened it. The core frees what a client left
+ * behind only for the user it belongs to, and the last reference is often given back by a thread of
+ * ours, as root: some 25 MB of a browser's mappings stayed each time. */
+typedef struct nvk_as { struct nvk_as *next; const void *task; uint32_t euid; } nvk_as_t;
+void nvk_as_begin(nvk_as_t *a, uint32_t euid);
+void nvk_as_end(nvk_as_t *a);
 void nvk_render_start(void);            /* render.c */
 extern NvU32 nvk_debug_level;           /* the core's messages from this level on */
 #define NVK_GPU(nvp) ((nvk_gpu_t *)(nvp))

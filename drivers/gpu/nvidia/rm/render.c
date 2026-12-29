@@ -11,6 +11,7 @@
  * offered here: KMS on it is /dev/nvidia-modeset's.
  */
 #include "glue.h"
+#include "fence.h"
 #include <gpu/drm/drm_priv.h>
 #include <kernel/export.h>
 #include <kernel/kprintf.h>
@@ -81,7 +82,7 @@ static long free_deep(long a, long b, long c)
 
 /* A buffer goes while drm_lock is held, which every card's screen waits for: the core
  * is told on a thread of this file's, in the order they went. */
-typedef struct { work_t w; struct NvKmsKapiDevice *dev; struct NvKmsKapiMemory *m; } buffer_t;
+typedef struct { work_t w; struct NvKmsKapiDevice *dev; struct NvKmsKapiMemory *m; nvk_sem_t *sem; } buffer_t;   /* sem: a semaphore's handle, no buffer */
 static workq_t frees = WORKQ_INIT(frees);
 
 static void buffer_free(work_t *w)
@@ -109,6 +110,13 @@ static struct NvKmsKapiMemory *mem_of(const drm_gem_t *o) { return ((buffer_t *)
 
 static void gem_free(drm_gem_t *o)
 {
+	if (!o->import && o->priv && ((buffer_t *)o->priv)->sem) {
+		nvk_sem_close(((buffer_t *)o->priv)->sem);
+		kfree(o->priv);
+		kfree(o->pages);
+		kfree(o);
+		return;
+	}
 	if (o->import || !o->priv) { drm_gem_free_pages(o); return; }
 	work_queue(&frees, &((buffer_t *)o->priv)->w);
 	kfree(o->pages);
@@ -157,6 +165,7 @@ static int gem_new(drm_filep_t *fp, struct NvKmsKapiMemory *m, uint64_t size, ui
 	work_init(&b->w, buffer_free);
 	b->dev = r->dev;
 	b->m = m;
+	b->sem = NULL;
 	o->priv = b;
 	mutex_lock(&drm_lock);
 	e = drm_gem_handle_new(fp, o, handle);
@@ -232,7 +241,7 @@ static int do_export(drm_filep_t *fp, void *d)
 	if (p->pad) return -EINVAL;
 	mutex_lock(&drm_lock);
 	drm_gem_t *o = drm_gem_lookup(fp, p->handle);
-	if (o && !o->priv) o = NULL;             /* another card's, or a dumb buffer: no memory of the core's */
+	if (o && (!o->priv || !mem_of(o))) o = NULL;             /* another card's, a dumb buffer, a semaphore: no memory of the core's */
 	drm_gem_get(o);
 	mutex_unlock(&drm_lock);
 	if (!o) return -EINVAL;
@@ -259,6 +268,7 @@ static int do_offset(drm_filep_t *fp, void *d)
 	int e = 0;
 	mutex_lock(&drm_lock);
 	drm_gem_t *o = drm_gem_lookup(fp, p->handle);
+	if (o && o->priv && !o->import && !mem_of(o)) o = NULL;
 	drm_gem_get(o);
 	mutex_unlock(&drm_lock);
 	if (!o) return -EINVAL;
@@ -285,6 +295,125 @@ static int do_offset(drm_filep_t *fp, void *d)
 	return e;
 }
 
+/* ---- fences: fence.c ---- */
+
+typedef struct { uint32_t sem, timeout_ms; uint64_t value; int32_t fd; uint32_t pad; } fence_new_t;
+typedef struct { uint32_t sem; int32_t fd; uint64_t from, to; } fence_wait_t;
+typedef struct { uint32_t handle, sem, timeout_ms, shared; uint64_t value; } fence_attach_t;
+typedef struct { uint32_t sem, syncobj; uint64_t value, point; } fence_point_t;
+typedef struct { uint32_t syncobj; int32_t fd; uint64_t point; } point_fd_t;
+
+static int do_sem(drm_filep_t *fp, void *d)
+{
+	render_t *r = (render_t *)fp->card;
+	nvk_sem_new_t *p = d;
+	int e = started(r);
+	if (e) return e;
+	uint64_t stride = r->info.caps.semsurf.stride;
+	if (!stride) return -EOPNOTSUPP;
+	nvk_sem_t *s = nvk_sem_new(&kms, r->dev, stride, r->info.caps.semsurf.maxSubmittedOffset, p);
+	if (!s) return -EINVAL;
+	drm_gem_t *o = kmalloc(sizeof(*o));
+	buffer_t *b = kmalloc(sizeof(*b));
+	if (!o || !b) { kfree(o); kfree(b); nvk_sem_close(s); return -ENOMEM; }
+	memset(o, 0, sizeof(*o));
+	memset(b, 0, sizeof(*b));
+	b->sem = s;
+	o->refcount = 1;
+	o->card = fp->card;
+	o->uses = o->use0;
+	o->cap_uses = sizeof(o->use0) / sizeof(o->use0[0]);
+	o->priv = b;
+	mutex_lock(&drm_lock);
+	e = drm_gem_handle_new(fp, o, &p->handle);
+	drm_gem_put(o);
+	mutex_unlock(&drm_lock);
+	return e;
+}
+/* the semaphore behind a handle, held; NULL: none. Under drm_lock */
+static nvk_sem_t *sem_of(drm_filep_t *fp, uint32_t handle)
+{
+	const drm_gem_t *o = drm_gem_lookup(fp, handle);
+	nvk_sem_t *s = o && !o->import && o->priv ? ((buffer_t *)o->priv)->sem : NULL;
+	if (s) nvk_sem_get(s);
+	return s;
+}
+static nvk_sem_t *sem_find(drm_filep_t *fp, uint32_t handle)
+{
+	mutex_lock(&drm_lock);
+	nvk_sem_t *s = sem_of(fp, handle);
+	mutex_unlock(&drm_lock);
+	return s;
+}
+static int do_fence(drm_filep_t *fp, void *d)
+{
+	fence_new_t *p = d;
+	nvk_sem_t *s = p->pad ? NULL : sem_find(fp, p->sem);
+	if (!s) return -EINVAL;
+	drm_fence_t *f = nvk_sem_point(s, p->value, p->timeout_ms);
+	nvk_sem_put(s);
+	if (!f) return -ENOMEM;
+	int fd = drm_fence_fd(f);
+	drm_fence_put(f);
+	if (fd < 0) return fd;
+	p->fd = fd;
+	return 0;
+}
+static int do_fence_wait(drm_filep_t *fp, void *d)
+{
+	const fence_wait_t *p = d;
+	if (p->from >= p->to) return -EINVAL;
+	nvk_sem_t *s = sem_find(fp, p->sem);
+	drm_fence_t *f = s ? drm_fence_from_fd(p->fd) : NULL;
+	int e = f ? nvk_sem_after(s, f, p->from, p->to) : -EINVAL;
+	if (f) drm_fence_put(f);
+	if (s) nvk_sem_put(s);
+	return e;
+}
+static int do_fence_attach(drm_filep_t *fp, void *d)
+{
+	const fence_attach_t *p = d;
+	mutex_lock(&drm_lock);
+	drm_gem_t *o = drm_gem_lookup(fp, p->handle);
+	nvk_sem_t *s = o ? sem_of(fp, p->sem) : NULL;
+	int e = s ? drm_gem_use_reserve(o) : -EINVAL;
+	drm_fence_t *f = e ? NULL : nvk_sem_point(s, p->value, p->timeout_ms);
+	if (f) drm_gem_use(o, f, !p->shared);
+	mutex_unlock(&drm_lock);
+	if (s) nvk_sem_put(s);
+	if (!f) return e ? e : -ENOMEM;
+	drm_fence_put(f);
+	return 0;
+}
+static int do_fence_point(drm_filep_t *fp, void *d)
+{
+	const fence_point_t *p = d;
+	nvk_sem_t *s = sem_find(fp, p->sem);
+	drm_fence_t *f = s ? nvk_sem_point(s, p->value, 0) : NULL;
+	if (s) nvk_sem_put(s);
+	if (!f) return s ? -ENOMEM : -EINVAL;
+	mutex_lock(&drm_lock);
+	drm_syncobj_t *y = drm_syncobj_find(fp, p->syncobj);
+	int e = y ? drm_syncobj_attach(y, p->point, f) : -ENOENT;
+	mutex_unlock(&drm_lock);
+	drm_fence_put(f);
+	return e;
+}
+static int do_point_fd(drm_filep_t *fp, void *d)
+{
+	point_fd_t *p = d;
+	mutex_lock(&drm_lock);
+	drm_syncobj_t *y = drm_syncobj_find(fp, p->syncobj);
+	drm_fence_t *f = y ? drm_syncobj_fence(y, p->point) : NULL;
+	mutex_unlock(&drm_lock);
+	if (!f) return y ? -EINVAL : -ENOENT;
+	int fd = drm_fence_fd(f);
+	drm_fence_put(f);
+	if (fd < 0) return fd;
+	p->fd = fd;
+	return 0;
+}
+
 /* ---- questions ---- */
 
 static int do_info(drm_filep_t *fp, void *d)
@@ -296,6 +425,7 @@ static int do_info(drm_filep_t *fp, void *d)
 		.gpu_id = r->gpu->nv.gpu_id, .mig_device = NO_MIG_DEVICE, .primary = (uint32_t)fp->card->minor,
 		.supports_alloc = 1, .page_kind = r->info.caps.genericPageKind,
 		.kind_generation = r->info.caps.genericPageKind == 6 ? 2 : 0, .sector_layout = 1,
+		.sync_fd = r->info.caps.semsurf.stride != 0, .semsurf = r->info.caps.semsurf.stride != 0,
 	};
 	return 0;
 }
@@ -303,7 +433,7 @@ static int do_identify(drm_filep_t *fp, void *d)
 {
 	identify_t *p = d;
 	const drm_gem_t *o = drm_gem_lookup(fp, p->handle);
-	p->type = !o ? TYPE_UNKNOWN : o->import ? TYPE_DMABUF : o->priv ? TYPE_NVKMS : TYPE_UNKNOWN;
+	p->type = !o ? TYPE_UNKNOWN : o->import ? TYPE_DMABUF : o->priv && mem_of(o) ? TYPE_NVKMS : TYPE_UNKNOWN;
 	return 0;
 }
 static int do_unique(drm_filep_t *fp, void *d)
@@ -352,7 +482,7 @@ static int heads(drm_card_t *card, uint32_t *crtcs, uint32_t *outputs, uint8_t *
 	return 0;
 }
 
-/* What is missing here answers EINVAL, as from an older nvidia-drm: fences, screens, a program's own memory. */
+/* What is missing here answers EINVAL, as from an older nvidia-drm: the fences before semaphore surfaces, screens, a program's own memory. */
 #define D(st, fl, f) { sizeof(st), F_RENDER | (fl), f }
 static const drm_ioctl_desc_t ioctls[] = {
 	[0x01] = D(import_t, F_NOLOCK, do_import),
@@ -362,7 +492,13 @@ static const drm_ioctl_desc_t ioctls[] = {
 	[0x0b] = D(alloc_t, F_NOLOCK, do_alloc),
 	[0x0e] = D(identify_t, 0, do_identify),
 	[0x0f] = { 0, F_RENDER | F_NOLOCK, do_dmabuf },
+	[0x14] = D(nvk_sem_new_t, F_NOLOCK, do_sem),
+	[0x15] = D(fence_new_t, F_NOLOCK, do_fence),
+	[0x16] = D(fence_wait_t, F_NOLOCK, do_fence_wait),
+	[0x17] = D(fence_attach_t, F_NOLOCK, do_fence_attach),
 	[0x18] = D(unique_t, 0, do_unique),
+	[0x1d] = D(fence_point_t, F_NOLOCK, do_fence_point),
+	[0x1e] = D(point_fd_t, F_NOLOCK, do_point_fd),
 };
 static const drm_driver_t driver = { .ioctls = ioctls, .nioctls = sizeof(ioctls) / sizeof(ioctls[0]), .heads = heads, .gem_free = gem_free };
 
@@ -371,6 +507,7 @@ void nvk_render_start(void)
 {
 	if (!nvKmsKapiGetFunctionsTableInternal(&kms)) { kprintf(KERN_ERR "nvidia-drm: not this version of the core\n"); return; }
 	workq_start(&frees, "nv_free", 1);
+	nvk_sem_start();
 	for (int i = 0; i < NVK_MAX_GPUS; i++) {
 		nvk_gpu_t *g = nvk_gpus[i];
 		render_t *r = g && g->minor >= 0 ? kmalloc(sizeof(*r)) : NULL;

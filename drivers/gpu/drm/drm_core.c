@@ -120,7 +120,7 @@ static void import_put(work_t *w)
 
 static int gem_import(drm_filep_t *fp, drm_gem_t *src, drm_gem_t **out)
 {
-	if (src->io) return -EINVAL_;            /* another card cannot be sure to reach it */
+	if (src->io || !src->npages) return -EINVAL_;            /* another card cannot be sure to reach it; no memory at all: a semaphore's handle */
 	drm_gem_t *o = kmalloc(sizeof(*o));
 	drm_import_t *i = kmalloc(sizeof(*i));
 	uint64_t *pages = kmalloc(src->npages * sizeof(*pages));
@@ -1300,3 +1300,7 @@ EXPORT(drm_gem_free_pages);
 EXPORT(drm_gem_handle_new);
 EXPORT(drm_gem_mmap_offset);
 EXPORT(drm_lock);
+
+/* for a card's module */
+EXPORT(drm_gem_use_reserve);
+EXPORT(drm_gem_use);

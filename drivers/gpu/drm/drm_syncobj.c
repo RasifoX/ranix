@@ -17,6 +17,7 @@
  * Everything here runs in task context under drm_lock; only fences are touched
  * from interrupts.
  */
+#include <kernel/export.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/vm.h>
@@ -364,3 +365,8 @@ int drm_ioctl_syncobj_timeline_wait(drm_filep_t *fp, void *d)
 	struct drm_syncobj_timeline_wait *w = d;
 	return wait_common(fp, w->handles, w->points, w->count_handles, w->timeout_nsec, w->flags, &w->first_signaled);
 }
+
+/* for a card's module */
+EXPORT(drm_syncobj_find);
+EXPORT(drm_syncobj_attach);
+EXPORT(drm_syncobj_fence);

@@ -169,7 +169,8 @@ card as `card1` and the one that has the screen as `card0`:
     KWIN_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0
 
 `ranix-nvidia` puts the two files in place that this needs beside Mesa's: the card's part of
-libgbm and its EGL platform. The picture is copied to the other card by the processor.
+libgbm and its EGL platform. The picture is copied to the other card by the processor. Programs tell the
+desktop when the card has finished a picture (explicit sync, by semaphore surfaces).
 
 In a sleep the card's power is cut. What is in its memory is kept in RAM meanwhile; if there
 is not room for it and 256 MB more, the sleep is refused and the kernel's log says why.

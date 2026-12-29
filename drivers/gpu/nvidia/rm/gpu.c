@@ -449,6 +449,7 @@ static long open_deep(long a, long b, long c)
 	wait_queue_init(&f->wait);
 	nvk_lock_init(&f->va_lock, NVK_RW_UNITS);
 	f->gpu = g;
+	f->euid = task_current()->euid;
 	if (g == &nvk_ctl) {
 		nvk_lock_take(&g->lock, 1);
 		g->users++;
@@ -481,7 +482,10 @@ static long close_deep(long a, long b, long c)
 	(void)b; (void)c;
 	if (!f) return 0;
 	nvk_gpu_t *g = f->gpu;
+	nvk_as_t as;
+	nvk_as_begin(&as, f->euid);
 	rm_cleanup_file_private(&nvk_sp, &g->nv, &f->nvfp);
+	nvk_as_end(&as);
 	for (size_t i = 0; i < f->nattached; i++) {
 		nvk_gpu_t *a = f->attached[i] ? nvk_gpu_by_id(f->attached[i]) : NULL;
 		if (!a) continue;
