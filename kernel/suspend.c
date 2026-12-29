@@ -13,7 +13,7 @@
  *   /sys/power/pm_test          "[none] core processors devices": Linux's test of a sleep, up to
  *                               a step and back by itself after 5 s; core is the whole sleep
  *   /sys/power/ranix_last       "kind=s2idle slept_ms=4012 wake=rtc"
- *   /sys/class/rtc/rtc0/wakealarm   "+N", an epoch, or 0 (what rtcwake writes)
+ *   /sys/class/rtc/rtc0/wakealarm   "+N", an epoch, or 0; rtcwake sets the same alarm by /dev/rtc0 (devfs.c)
  *
  * The order (before the CPUs are parked, everything that may sleep or lock):
  * sync the disks, the drivers' suspend in reverse order, the watchdog halted,
@@ -56,7 +56,7 @@ __attribute__((weak)) void arch_sleep_after(void) { }
 __attribute__((weak)) void arch_clock_rebase(uint64_t ns) { (void)ns; }
 __attribute__((weak)) uint64_t arch_clock_raw_ns(void) { return mono_ns(); }
 __attribute__((weak)) int rtc_wakealarm_set(int64_t at) { (void)at; return -EINVAL; }
-__attribute__((weak)) int64_t rtc_wakealarm_get(void) { return 0; }
+__attribute__((weak)) int64_t rtc_wakealarm_get(void) { return -1; }
 
 /* the platform can put the machine to sleep (S3/S0ix): its sleep code says so */
 __attribute__((weak)) int arch_has_sleep(void) { return 0; }
@@ -167,7 +167,7 @@ int sleep_enter(int kind)
 	}
 	/* an alarm whose time came while the machine was awake is none for this sleep */
 	int64_t alarm = rtc_wakealarm_get();
-	if (alarm && alarm < arch_rtc_read()) rtc_wakealarm_set(0);
+	if (alarm > 0 && alarm < arch_rtc_read()) rtc_wakealarm_set(0);
 	kprintf(KERN_INFO "PM: suspend entry (%s)\n", kind_name(kind));
 
 #if IS_ENABLED(CONFIG_FS_EXT2)
@@ -428,7 +428,7 @@ static int alarm_show(device_t *d, const dev_attr_t *at, char *t, int cap)
 	(void)d; (void)at; (void)cap;
 	int64_t a = rtc_wakealarm_get();
 	int n = 0;
-	if (a > 0) { n = put_u(t, 0, (uint64_t)a); t[n++] = '\n'; }
+	if (a > arch_rtc_read()) { n = put_u(t, 0, (uint64_t)a); t[n++] = '\n'; }
 	return n;
 }
 
@@ -442,8 +442,15 @@ static int alarm_store(device_t *d, const dev_attr_t *a, const char *k, int n)
 	int64_t at, s = arch_rtc_read(), ns;
 	if (s <= 0) ranix_walltime(&s, &ns);
 	if (wakealarm_parse(k, (size_t)n, s, &at)) return -EINVAL;
-	if (at && rtc_wakealarm_get() > 0) return -EBUSY;    /* as Linux: clear with 0 first */
+	if (at && rtc_wakealarm_get() > s) return -EBUSY;    /* as Linux: clear with 0 first */
 	return rtc_wakealarm_set(at);
+}
+
+/* rtcwake sleeps only by a clock whose device says that it can wake the machine */
+static int wakeup_show(device_t *d, const dev_attr_t *a, char *t, int cap)
+{
+	(void)d; (void)a; (void)cap;
+	return put(t, 0, "enabled\n");
 }
 
 static void stays(device_t *d) { (void)d; }
@@ -458,8 +465,10 @@ void rtc_class_init(void)
 		{ .name = NULL },
 	};
 	static const dev_attr_t *const groups[] = { attrs, NULL };
-	static device_t dev = { .name = "rtc0", .cls = "rtc", .groups = groups, .devname = "rtc0", .devt_valid = 1, .release = stays };
+	static device_t dev = { .name = "rtc0", .cls = "rtc", .base = "/devices/pnp0/00:00", .groups = groups, .devname = "rtc0", .devt_valid = 1, .release = stays };
 	dev.devt = device_mkdev(254, 0);
+	static const dev_attr_t wakeup = { .name = "wakeup", .mode = 0444, .show = wakeup_show };
 	device_init(&dev);
 	device_add(&dev);
+	sysnode_attr(sysnode_dir("/devices/pnp0/00:00/power"), &dev, &wakeup);
 }

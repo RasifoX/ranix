@@ -18,10 +18,31 @@
 #include <kernel/hal.h>
 #include <kernel/errno.h>
 #include <kernel/sleep.h>
+#include <kernel/sync.h>
 #include <kernel/lib/fwcheck.h>
 
 /* ── CMOS / RTC ("BIOS clock") → Unix epoch seconds ───────────── */
-static uint8_t cmos_read(uint8_t reg) { outb(0x70, reg); return inb(0x71); }
+/* The register is named at one port and moved at the other: nobody else in between
+ * (the time read by any program, the alarm and its interrupt in sleep.c). */
+static spinlock_t cmos_lock = SPINLOCK_INIT;
+
+uint8_t cmos_read(uint8_t reg)
+{
+	uint64_t f = spin_lock_irq(&cmos_lock);
+	outb(0x70, reg);
+	uint8_t v = inb(0x71);
+	spin_unlock_irq(&cmos_lock, f);
+	return v;
+}
+
+void cmos_write(uint8_t reg, uint8_t val)
+{
+	uint64_t f = spin_lock_irq(&cmos_lock);
+	outb(0x70, reg);
+	outb(0x71, val);
+	spin_unlock_irq(&cmos_lock, f);
+}
+
 static uint8_t bcd2bin(uint8_t v) { return (uint8_t)((v & 0x0F) + (v >> 4) * 10); }
 
 static int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
@@ -62,7 +83,7 @@ struct cmos_time { uint8_t s, mi, h, d, mo, y, cent; };
 
 static void cmos_time_read(struct cmos_time *t, uint8_t creg)
 {
-	for (int i = 0; i < 1000000; i++) { outb(0x70, 0x0A); if (!(inb(0x71) & 0x80)) break; }
+	for (int i = 0; i < 1000000; i++) if (!(cmos_read(0x0A) & 0x80)) break;
 	t->s = cmos_read(0x00); t->mi = cmos_read(0x02); t->h = cmos_read(0x04);
 	t->d = cmos_read(0x07); t->mo = cmos_read(0x08); t->y = cmos_read(0x09);
 	t->cent = creg ? cmos_read(creg) : 0;
@@ -96,7 +117,6 @@ int64_t arch_rtc_read(void)
 }
 
 static uint8_t bin2bcd(unsigned v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
-static void cmos_write(uint8_t reg, uint8_t val) { outb(0x70, reg); outb(0x71, val); }
 
 /* persist epoch seconds to the CMOS RTC (hwclock --systohc) */
 void arch_rtc_write(int64_t epoch)

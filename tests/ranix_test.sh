@@ -402,6 +402,7 @@ check "c-mtime"      "OK"            "$(timeout 8 /bin/test_mtime 2>/dev/null)"
 check "c-rtc"        "OK"            "$(timeout 8 /bin/test_rtc 2>/dev/null)"
 check "c-hwclock"     "OK"            "$(timeout 8 /bin/test_hwclock 2>&1 | last)"
 check "c-tzfirst"    "OK"            "$(timeout 8 /bin/test_tzfirst 2>&1 | last)"   # before anybody else sets a timezone
+check "c-rtcalarm"  "OK"            "$(timeout 12 /bin/test_rtcalarm 2>&1 | last | sed 's/^SKIP.*/OK/')"   # what rtcwake asks of /dev/rtc0
 check "c-tz"         "OK"            "$(timeout 8 /bin/test_tz 2>/dev/null)"
 check "c-coredump"   "OK"            "$(timeout 12 /bin/test_coredump 2>/dev/null)"
 check "c-coredontdump" "OK"            "$(timeout 20 /bin/test_coredontdump 2>&1 | last)"

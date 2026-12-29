@@ -112,21 +112,19 @@ static volatile int64_t alarm_at;
 static volatile int rtc_af;
 static int rtc_irq_on;
 
-static uint8_t cmos_rd(uint8_t r) { outb(0x70, r); return inb(0x71); }
-static void cmos_wr(uint8_t r, uint8_t v) { outb(0x70, r); outb(0x71, v); }
 static uint8_t to_bcd(unsigned v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 
 static void rtc_irq(void)
 {
-	if (cmos_rd(0x0C) & 0x20) rtc_af = 1;      /* reading C acks the line */
+	if (cmos_read(0x0C) & 0x20) rtc_af = 1;      /* reading C acks the line */
 }
 
 int rtc_wakealarm_set(int64_t at)
 {
 	uint64_t f = irq_save();
-	uint8_t b = cmos_rd(0x0B);
+	uint8_t b = cmos_read(0x0B) & 0x7F;     /* SET belongs to who writes the time just now: put back, it stops the clock */
 	if (!at) {
-		cmos_wr(0x0B, (uint8_t)(b & ~0x20));
+		cmos_write(0x0B, (uint8_t)(b & ~0x20));
 		alarm_at = 0;
 		irq_restore(f);
 		return 0;
@@ -140,13 +138,13 @@ int rtc_wakealarm_set(int64_t at)
 		unsigned h12 = hh % 12 ? hh % 12 : 12;
 		hv = (uint8_t)((bcd ? to_bcd(h12) : h12) | (hh >= 12 ? 0x80 : 0));
 	}
-	cmos_wr(0x01, bcd ? to_bcd(ss) : (uint8_t)ss);
-	cmos_wr(0x03, bcd ? to_bcd(mm) : (uint8_t)mm);
-	cmos_wr(0x05, hv);
-	(void)cmos_rd(0x0C);
+	cmos_write(0x01, bcd ? to_bcd(ss) : (uint8_t)ss);
+	cmos_write(0x03, bcd ? to_bcd(mm) : (uint8_t)mm);
+	cmos_write(0x05, hv);
+	(void)cmos_read(0x0C);
 	rtc_af = 0;
 	alarm_at = at;
-	cmos_wr(0x0B, (uint8_t)(b | 0x20));         /* AIE */
+	cmos_write(0x0B, (uint8_t)(b | 0x20));         /* AIE */
 	if (!rtc_irq_on) { irq_register(0x28, rtc_irq, "rtc0"); rtc_irq_on = 1; }
 	irq_restore(f);
 	return 0;

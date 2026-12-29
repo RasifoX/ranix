@@ -44,6 +44,9 @@
 
 #ifndef __ASSEMBLER__
 #include <uapi/types.h>
+
+uint8_t cmos_read(uint8_t reg);          /* acpi.c: one register of the clock chip */
+void cmos_write(uint8_t reg, uint8_t val);
 typedef struct { uint8_t b[SC_SIZE]; } __attribute__((aligned(64))) sleep_cpu_t;
 
 int  sleep_save_cpu(sleep_cpu_t *c);     /* 0 now; 1 when the wake page brings the CPU back */

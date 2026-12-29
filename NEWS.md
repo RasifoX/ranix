@@ -24,9 +24,10 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 - **Laptops.** I2C touchpads, tried with an ELAN07C8. HD Audio through `/dev/snd`
   and PipeWire, on by default. Wi-Fi with Intel's AX211, at up to 54 Mb/s for
   now. The brightness of screens on Intel graphics, and with `ranix.acpi_battery=1`
-  the battery and the charger; both tried on an HP Victus 16. Sleep and wake
-  work in virtual machines; that laptop did not wake up again, so do not let one
-  sleep (`AllowSuspend=no` in systemd's `sleep.conf`).
+  the battery and the charger; both tried on an HP Victus 16. Sleep works
+  there, and a key, the power button or an alarm wakes it; but asleep it
+  takes as much power as awake or more, so leave sleep off for now (`AllowSuspend=no`
+  in systemd's `sleep.conf`). Closing its lid is not noticed.
 - **The start-up files of Debian, Ubuntu and Arch** (initramfs) are read and reach
   the installed system. Plymouth's boot and shutdown screens work.
 - Batteries, the clock, terminals and display connectors stand in `/sys` as Linux has

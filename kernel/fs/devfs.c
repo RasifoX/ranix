@@ -22,6 +22,7 @@
 #include <kernel/errno.h>
 #include <kernel/cmdline.h>
 #include <kernel/time.h>
+#include <kernel/sleep.h>
 #include <kernel/board.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/poll.h>
@@ -422,6 +423,12 @@ static vfs_fops_t kmsg_fops = {
 
 #define RTC_RD_TIME  0x80247009u   /* _IOR('p', 0x09, struct rtc_time) */
 #define RTC_SET_TIME 0x4024700au   /* _IOW('p', 0x0a, struct rtc_time) */
+#define RTC_AIE_ON   0x7001u       /* _IO('p', 0x01) */
+#define RTC_AIE_OFF  0x7002u       /* _IO('p', 0x02) */
+#define RTC_ALM_SET  0x40247007u   /* _IOW('p', 0x07, struct rtc_time): the next such hour */
+#define RTC_ALM_READ 0x80247008u
+#define RTC_WKALM_SET 0x4028700fu  /* _IOW('p', 0x0f, struct rtc_wkalrm): what rtcwake sets */
+#define RTC_WKALM_RD 0x80287010u
 
 struct rtc_time {
 	int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year;
@@ -464,7 +471,8 @@ static int64_t rtc_to_epoch(const struct rtc_time *r)
 {
 	static const int mdays[] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
 	if (r->tm_mon < 0 || r->tm_mon > 11 || r->tm_mday < 1 || r->tm_mday > 31 || r->tm_hour < 0 ||
-	    r->tm_hour > 23 || r->tm_min < 0 || r->tm_min > 59 || r->tm_sec < 0 || r->tm_sec > 60 || r->tm_year < 70)
+	    r->tm_hour > 23 || r->tm_min < 0 || r->tm_min > 59 || r->tm_sec < 0 || r->tm_sec > 60 || r->tm_year < 70 ||
+	    r->tm_year > 9999 - 1900)          /* the loop below goes year by year */
 		return -1;
 	int64_t y = 1900 + (int64_t)r->tm_year, days = 0;
 	for (int64_t k = 1970; k < y; k++) days += (k % 4 == 0 && (k % 100 != 0 || k % 400 == 0)) ? 366 : 365;
@@ -474,10 +482,68 @@ static int64_t rtc_to_epoch(const struct rtc_time *r)
 	return days * 86400 + r->tm_hour * 3600 + r->tm_min * 60 + r->tm_sec;
 }
 
+struct rtc_wkalrm {
+	uint8_t enabled, pending;
+	struct rtc_time time;
+};
+
+/* without CONFIG_SUSPEND, or a board that has none */
+__attribute__((weak)) int rtc_wakealarm_set(int64_t at) { (void)at; return -EINVAL; }
+__attribute__((weak)) int64_t rtc_wakealarm_get(void) { return -1; }
+
+/* The alarm of /sys/class/rtc/rtc0/wakealarm by its older name. rtc_alarm keeps the
+ * time while it is off (AIE_OFF, then AIE_ON). */
+static int64_t rtc_alarm;
+
+static int rtc_alarm_ioctl(uint32_t cmd, uint64_t arg)
+{
+	struct rtc_wkalrm w;
+	void *u = (void *)(uintptr_t)arg;
+	int64_t now = arch_rtc_read(), on = rtc_wakealarm_get();
+	int enable = 0;
+
+	if (on < 0) return -EINVAL;             /* this clock has none */
+	if (on <= now) on = 0;                  /* it has rung */
+	int64_t t = on ? on : rtc_alarm;        /* reading changes nothing: anybody may */
+	memset(&w, 0, sizeof(w));
+	if (cmd == RTC_WKALM_RD || cmd == RTC_ALM_READ) {
+		w.enabled = on > 0;
+		epoch_to_rtc(t, &w.time);
+		if (cmd == RTC_ALM_READ) return copy_to_user(u, &w.time, sizeof(w.time)) ? -EFAULT : 0;
+		return copy_to_user(u, &w, sizeof(w)) ? -EFAULT : 0;
+	}
+	/* the node can be opened by everybody, for the time */
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	if (cmd == RTC_WKALM_SET) {
+		if (copy_from_user(&w, u, sizeof(w))) return -EFAULT;
+		t = rtc_to_epoch(&w.time);
+		if (t < 0) return -EINVAL;
+		enable = w.enabled != 0;
+	} else if (cmd == RTC_ALM_SET) {
+		if (copy_from_user(&w.time, u, sizeof(w.time))) return -EFAULT;
+		struct rtc_time d;
+		epoch_to_rtc(now, &d);          /* only its hour, minute and second count */
+		d.tm_hour = w.time.tm_hour; d.tm_min = w.time.tm_min; d.tm_sec = w.time.tm_sec;
+		t = rtc_to_epoch(&d);
+		if (t < 0) return -EINVAL;
+		if (t <= now) t += 86400;
+	} else {
+		enable = cmd == RTC_AIE_ON;
+	}
+	/* a time that has passed is an alarm that has rung */
+	rtc_alarm = t;
+	return rtc_wakealarm_set(enable && t > now ? t : 0);
+}
+
 static int rtc_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
 	(void)f;
 	struct rtc_time r;
+	switch (cmd) {
+	case RTC_AIE_ON: case RTC_AIE_OFF: case RTC_ALM_SET: case RTC_ALM_READ:
+	case RTC_WKALM_SET: case RTC_WKALM_RD:
+		return rtc_alarm_ioctl(cmd, arg);
+	}
 	if (cmd == RTC_SET_TIME) {
 		if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
 		if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -14;

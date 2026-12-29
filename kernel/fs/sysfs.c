@@ -2696,7 +2696,7 @@ static vfs_inode_t *sysfs_devices_lookup(vfs_inode_t *dir, const char *name)
 		for (int i = 0; i < pci_func_count(); i++)
 			if (pci_root_first(i) && pci_bdf_at(i) >> 8 == bus) return sysfs_dir(&sysfs_pciroot_iops, bus);
 	}
-	return NULL;
+	return sysfs_dev_lookup("/devices", name);
 }
 static int sysfs_devices_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -2712,7 +2712,7 @@ static int sysfs_devices_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 		out->name[n] = '\0'; out->next_off = idx + 1;
 		return 0;
 	}
-	return -1;
+	return after(sysfs_dev_readdir("/devices", idx - 3 - (uint32_t)pci_func_count(), out), idx, out);
 }
 static vfs_inode_t *sysfs_system_lookup(vfs_inode_t *dir, const char *name)
 {
