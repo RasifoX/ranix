@@ -113,8 +113,9 @@ Debian can leave `libEGL.so.1` out of the linker's path, and Vulkan finds no car
 
 - Cut off in the middle, by a lost connection or the power: run it again. It goes on
   from what is there.
-- **After a kernel update** run it again. The module fits only the kernel it was built
-  for; this time nothing is downloaded.
+- **After a kernel update** there is nothing to do. The module fits only the kernel it was
+  built for, so it is made again from what is there, when the package is installed or at the
+  next start. Nothing is downloaded. If that fails, a line says to run the command again.
 - `sudo ranix-nvidia --status` says what is there, `sudo ranix-nvidia --remove` takes
   it away.
 
@@ -154,3 +155,10 @@ Options, given to `insmod` as `NAME=VALUE`, or on the kernel command line as
 - `debug=0`: all messages of the core.
 - `users=1`: see above.
 - the options of NVIDIA's own module, by their names there.
+
+## Which card draws
+
+Where the card with the screen has no 3D (most Intel laptops, for now) `ranix-nvidia` lets
+X11 programs draw with the NVIDIA card: a file in `/usr/lib/systemd/user-environment-generators`
+sets `__NV_PRIME_RENDER_OFFLOAD` and `__GLX_VENDOR_LIBRARY_NAME` at login. Vulkan programs
+choose it themselves. Native Wayland programs with OpenGL still draw with the processor.

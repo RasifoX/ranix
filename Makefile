@@ -1670,6 +1670,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_pcisetup.c drivers/pci/setup.c -o $(BUILD_DIR)/host/pcisetup && $(BUILD_DIR)/host/pcisetup
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_virtqueue.c drivers/virtio/queue.c kernel/lib/fwcheck.c -o $(BUILD_DIR)/host/virtqueue && $(BUILD_DIR)/host/virtqueue
 	cc -std=gnu11 -Wall -Wextra -g -fsanitize=address,undefined -DHOST_TEST -I. -Iinclude tests/host_smbios.c -o $(BUILD_DIR)/host/smbios && $(BUILD_DIR)/host/smbios
+	cc -std=gnu11 -Wall -Wextra -g -fsanitize=address,undefined -I. tests/host_ec_query.c -o $(BUILD_DIR)/host/ec_query && $(BUILD_DIR)/host/ec_query
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_vnet.c -o $(BUILD_DIR)/host/vnet && $(BUILD_DIR)/host/vnet
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_nvmeq.c -o $(BUILD_DIR)/host/nvmeq && $(BUILD_DIR)/host/nvmeq
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal
@@ -1713,6 +1714,7 @@ hostpowertest:
 hostunpacktest:
 	@mkdir -p $(BUILD_DIR)/host
 	@TMPDIR=$(abspath $(BUILD_DIR))/host bash tests/host_unpack.sh
+	@TMPDIR=$(abspath $(BUILD_DIR))/host bash tests/host_firmware.sh
 
 # Host test of the NVIDIA probe (drivers/gpu/nvidia): PCI/MMIO model of the Casper's
 # GeForce 940MX and of an RTX 4050 Laptop; QEMU has no NVIDIA GPU.

@@ -20,6 +20,8 @@ if [ "$1" = configure ]; then
 		echo "until this one has been tried: sudo ranix-try, then sudo ranix-keep"
 	fi
 	if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+	# an NVIDIA card that was set up: its module for this kernel
+	if [ -x /usr/sbin/ranix-nvidia ]; then ranix-nvidia --refit || true; fi
 	if [ -z "$2" ]; then
 		echo "Ranix is installed beside Linux, and what starts by default has not changed."
 		echo "To start Ranix once: sudo ranix-try"

@@ -33,6 +33,7 @@ readonly UNIT=/etc/systemd/system/ranix-nvidia.service
 readonly ICD=/etc/vulkan/icd.d/ranix_nvidia.json
 readonly EGL=/etc/glvnd/egl_vendor.d/09_ranix_nvidia.json
 readonly SMI=/usr/local/bin/nvidia-smi
+readonly GEN=/usr/lib/systemd/user-environment-generators/60-ranix-gpu
 readonly PKG=/var/lib/ranix-nvidia/driver.run
 readonly PKG_URL=https://download.nvidia.com/XFree86/Linux-x86_64/620.85.02/NVIDIA-Linux-x86_64-620.85.02.run
 readonly PKG_SHA256=7e4d8a1e690ca3d4b9bd5650d19450b864ef970eb4d0a8b3a74dfcb84395e534
@@ -73,12 +74,28 @@ entry() { # LINK FILE LIBRARY DIR...
 	fi
 }
 
+# After an update of the kernel: the part between it and NVIDIA's core once more, from
+# what is here. Nothing is downloaded; about a minute.
+refit() {
+	[ -f $UNIT ] && [ -d $OPT/lib ] && [ -n "$KIT" ] || return 1
+	[ "$(cat $WORK/core/version 2>/dev/null)" = "$(sed -n 's/^VERSION=//p' "$KIT/nvidia-core.sh")" ] || return 1
+	[ -s $WORK/core/nv-kernel.o ] && [ -s $WORK/core/nv-modeset-kernel.o ] || return 1      # else it would be fetched
+	command -v clang >/dev/null && command -v ld.lld >/dev/null || return 1
+	sh "$KIT/nvidia-module.sh" $WORK/core >$WORK/module.log 2>&1 || return 1
+	# in whole or not at all, and the word that it fits last
+	rm -f $OPT/build-id
+	cp $WORK/core/nvidia.ko $OPT/nvidia.ko.new || { rm -f $OPT/nvidia.ko.new; return 1; }
+	mv -f $OPT/nvidia.ko.new $OPT/nvidia.ko || return 1
+	cp "$KIT/build-id" $OPT/build-id || return 1
+	rm -f $WORK/core/nvidia.ko
+}
+
 # At every start of Ranix: the libraries come into reach, then the module
 load() {
 	on_ranix || return 0
 	[ -d $OPT/lib ] || die "not set up: run sudo ranix-nvidia"
 	card >/dev/null || { say "No NVIDIA card in this computer."; return 0; }
-	fits || die "the kernel was updated, and the module does not fit it: run sudo ranix-nvidia again (short, nothing to download)."
+	fits || refit || die "the kernel was updated, and the module does not fit it: run sudo ranix-nvidia again (short, nothing to download)."
 	if [ ! -e /dev/nvidiactl ]; then
 		insmod $OPT/nvidia.ko users=1 || die "the kernel did not take the module; its reason: $(dmesg | grep -i 'module:\|nvidia:' | tail -1)"
 	fi
@@ -107,7 +124,7 @@ remove() {
 		while IFS= read -r f; do
 			case $f in
 			*/../*|*/..|*/) continue ;;
-			/opt/ranix/?*|/lib/firmware/nvidia/620.85.02/?*|$CONF|$UNIT|$ICD|$EGL|$SMI) ;;
+			/opt/ranix/?*|/lib/firmware/nvidia/620.85.02/?*|$CONF|$UNIT|$ICD|$EGL|$SMI|$GEN) ;;
 			*) continue ;;
 			esac
 			if [ -L "$f" ] || [ -f "$f" ]; then rm -f -- "$f"; fi
@@ -202,6 +219,27 @@ attach() {
 		note $SMI
 		ln -s $RUN/bin/nvidia-smi $SMI
 	fi
+	note $GEN
+	mkdir -p "${GEN%/*}"
+	cat >$GEN <<'E'
+#!/bin/sh
+# Written by ranix-nvidia. Where the card with the screen cannot draw (it has no render node)
+# and an NVIDIA card can, X11 programs draw with that one: what one sets by hand on Linux to
+# choose the second card of a laptop. Asked at each login; nothing is said on other machines.
+S=/sys/class/drm
+[ -e /run/ranix-nvidia ] || exit 0
+for c in $S/card*-*; do
+	c=${c##*/}
+	for r in "$S/${c%%-*}"/device/drm/renderD*; do [ ! -e "$r" ] || exit 0; done
+done
+for r in $S/renderD*; do
+	[ "$(cat "$r/device/vendor" 2>/dev/null)" = 0x10de ] || continue
+	echo __NV_PRIME_RENDER_OFFLOAD=1
+	echo __GLX_VENDOR_LIBRARY_NAME=nvidia
+	break
+done
+E
+	chmod 755 $GEN
 	note $UNIT
 	cat >$UNIT <<-EOF
 	[Unit]
@@ -316,6 +354,7 @@ case ${1:-} in
 ''|--yes) setup "$@" ;;
 --load) load ;;
 --remove) remove ;;
+--refit) [ ! -f $UNIT ] || fits || refit || { say "ranix-nvidia: the card needs sudo ranix-nvidia once more under this kernel (short, nothing to download)."; exit 1; } ;;
 --status)
 	if c=$(card); then say "card: ${c% *} (${c#* })"; else say "card: none"; fi
 	if [ -d $OPT/lib ]; then say "NVIDIA's driver: $VERSION in $OPT"; else say "NVIDIA's driver: not set up"; fi

@@ -12,8 +12,8 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 
 - **Windows programs.** 64-bit `.exe` files run beside Linux ones, on Windows
   libraries of Ranix's own: windows, Direct3D 11, OpenGL, sound, and console
-  programs of .NET 8. 32-bit console programs run too. `docs/WINDOWS.md` says
-  what does not: installers, among others.
+  programs of .NET 8. 32-bit programs run too, installers among them, still without
+  sound, 3D or network names. `docs/WINDOWS.md` says what does not work.
 - **NVIDIA cards, Turing (GTX 16, RTX 20) and later,** with the core of NVIDIA's
   open kernel modules. Nothing of NVIDIA's is included; `ranix-nvidia` fetches and
   builds it with one command. Tried with one card, an RTX 4060 Laptop GPU, on
@@ -33,6 +33,18 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
   them, so a desktop finds the battery; the light of Caps Lock follows the desktop.
 - A screen without 3D has no render node, as on Linux: KWin's overview and the gestures
   that open it work there.
+- On Intel graphics of the 11th to 13th generation copies to the screen follow the
+  display's own timing (`ranix.nobeam` turns it off), and the screen goes dark in sleep.
+- With `ranix.acpi_battery=1` the power button and the lid are heard where the laptop's
+  embedded controller tells them, and that button ends a sleep.
+- A program can be given 2 MB of arguments, a quarter of the stack's limit as on Linux.
+- Firmware packed as `.zst` or `.xz` is read, as Arch Linux has it.
+- What reads keyboards, mice and touchpads runs before programs.
+- A double click on a Windows program starts it, or says in a window why it did not.
+- After an update of the kernel the module for an NVIDIA card is made again by itself.
+- On a computer that also has Windows the clock is right from the start: the hardware
+  clock's local time is taken into account as on Linux.
+- `/sys/power/pm_test`, as on Linux: at which step a sleep fails.
 - 63 virtual terminals, and Ctrl+Alt+F1 to F6 between them and a desktop. On a
   virtio screen a panic is shown over the desktop too.
 - `/sys/class/dmi/id`: the computer's maker and model.
@@ -97,12 +109,11 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 
 ### Known gaps
 
+- On a laptop whose screen is on Intel graphics, OpenGL programs that use Wayland draw
+  with the processor, with an NVIDIA card too; X11 programs use that card.
 - Receiving from the network in a virtual machine is far behind Linux.
 - AVX-512 is not enabled. A program that picks its instructions by the CPU's
   model instead of asking what is enabled can stop with `SIGILL`.
-- The arguments of a program and its environment are at most 128 KB together
-  (Linux: 2 MB): a command given some thousand file names, as `rm *` in a full
-  directory, says "Argument list too long". `xargs` and `find -delete` work.
 - Loop devices stand at most 8 above one another.
 - `setfont` cannot change the console's font.
 - NTFS is read only. There is no Bluetooth, and Intel and AMD graphics draw

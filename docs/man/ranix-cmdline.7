@@ -278,7 +278,8 @@ Embedded controller features of supported laptops: battery reading (on unless
 .BR ranix.acpi_battery= 1
 Batteries and power adapters through the firmware's own ACPI methods, shown in
 /sys/class/power_supply. Off unless 1. The methods can read memory and use the
-embedded controller; other writes are refused. A battery whose full charge cannot be
+embedded controller; other writes are refused. With it the controller is also asked for
+its events: the power button and the lid of many laptops come that way only. A battery whose full charge cannot be
 read has no percentage.
 .TP
 .BR ranix.hda_automute= 0
@@ -299,6 +300,10 @@ and the register of its HID descriptor
 for example
 .IR ranix.i2c_touchpad=00:15.0,15,1 .
 Where no such device answers, nothing is used. Tried with an ELAN07C8.
+.TP
+.B ranix.nobeam
+Intel displays of Gen12 and later: do not read where the beam is; copies to the screen
+are then not timed, and a moving picture can tear.
 .TP
 .B ranix.drmcopy
 The display copies frames instead of flipping.
