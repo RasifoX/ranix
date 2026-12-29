@@ -1403,7 +1403,11 @@ static long sys_clock_settime(int clkid, const linux_timespec_t *tp)
 
 /* settimeofday(tv, tz), as Linux: either may be NULL. hwclock -s calls it with
  * only a timezone first, and Ranix said EFAULT ('settimeofday() failed: Bad
- * address'); now the timezone is kept. Values are checked before the privilege. */
+ * address'); now the timezone is kept. Values are checked before the privilege.
+ * The first call since the start that has a timezone, when it has no time, also moves
+ * the clock by it: the hardware clock was read as UTC, and who calls (systemd, hwclock)
+ * knows that it keeps local time, as beside a Windows. Only that once (Linux
+ * warp_clock); a first timezone of 0 says that there is nothing to move. */
 static long sys_settimeofday(const linux_timeval_t *tv, const void *tz)
 {
 	linux_timeval_t k;
@@ -1413,7 +1417,16 @@ static long sys_settimeofday(const linux_timeval_t *tv, const void *tz)
 	if (tz && copy_from_user(&z, tz, sizeof(z)) != 0) return -EFAULT;
 	if (tz && (z.minuteswest < -15 * 60 || z.minuteswest > 15 * 60)) return -EINVAL;
 	if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
-	if (tz) g_sys_tz = z;
+	static int seen;
+	if (tz) {
+		g_sys_tz = z;
+		if (!__atomic_exchange_n(&seen, 1, __ATOMIC_SEQ_CST) && !tv && z.minuteswest) {
+			int64_t s, ns;
+			clock_real_now(&s, &ns);
+			s += (int64_t)z.minuteswest * 60;
+			if (s >= 0) clock_set_real(s, ns);      /* no clock to speak of: 1970 */
+		}
+	}
 	if (!tv) return 0;
 	clock_set_real(k.tv_sec, (int64_t)k.tv_usec * 1000);
 	/* the hardware clock stays as it is, as on Linux: hwclock --systohc writes it
@@ -2312,6 +2325,9 @@ static long sys_execve(const char *path, char * const argv[], char * const envp[
 	return do_execve(kp, argv, envp, (exec_what_t){ .src_fd = -1 });
 }
 
+/* Granted under any stack limit, and more than the longest single string (Linux) */
+#define ARG_STR_MIN   (128 * 1024)
+
 /* One user string into the staging area at *koff. -EFAULT on a bad pointer,
  * -E2BIG if it overruns the budget. */
 static long exec_stage_ustr(char *kstrs, int *koff, int budget, const char *u)
@@ -2320,7 +2336,7 @@ static long exec_stage_ustr(char *kstrs, int *koff, int budget, const char *u)
 	if (room <= 0) return -E2BIG;
 	long n = strncpy_from_user(kstrs + *koff, u, (size_t)room);
 	if (n < 0) return -EFAULT;
-	if (n >= room) return -E2BIG;
+	if (n >= room || n >= ARG_STR_MIN) return -E2BIG;
 	*koff += (int)n + 1;
 	return 0;
 }
@@ -2348,10 +2364,11 @@ static long exec_count_uvec(char * const *uv, int max)
 /* Staged argv/envp: the strings live in a heap budget (ARG_STR_MAX); the
  * pointer arrays are heap-sized to the actual count. Over-budget strings or
  * counts return -E2BIG (Linux). The staged user stack (strings + pointer arrays
- * + auxv) is later published into the top ARG_WIN_PAGES pages of the new
- * stack, so the whole block must fit that window. */
-#define ARG_STR_MAX   (128 * 1024)
-#define ARG_WIN_PAGES 64                          /* 256 KB arg window */
+ * + auxv) is later published into the top pages of the new stack, as many as it
+ * takes of the ARG_WIN_PAGES that the window has. */
+#define ARG_STR_MAX   (6 * 1024 * 1024)           /* Linux: 3/4 of the usual stack, whatever its limit */
+#define ARG_WIN_PAGES 2048                        /* 8 MB */
+#define ARG_FEW_PAGES 32                          /* what most take: their list lies on the kernel stack */
 #define ARG_WIN_BYTES ((size_t)ARG_WIN_PAGES * PAGE_SIZE)
 #define ARG_BASE      (USER_STACK_TOP_ - ARG_WIN_BYTES)
 /* the kbuf byte that will land at user address va */
@@ -2364,11 +2381,43 @@ typedef struct {
 	int    argc, envc;
 	int    koff;        /* bytes used in kstrs */
 	int    argv_bytes;  /* the argv part: the /proc/<pid>/cmdline layout */
+	size_t str_size, argv_size, envp_size;   /* of the three allocations */
 } exec_args_t;
+
+/* What an exec keeps for itself on the way. Large lists (rm * in a full directory, a
+ * linker's command line) take megabytes that nobody is charged for, so all of them at
+ * once may have a sixteenth of the memory and no more. */
+static uint64_t exec_large;
+static void exec_free(void *b, size_t n)
+{
+	if (b && n > ARG_STR_MIN) __atomic_sub_fetch(&exec_large, n, __ATOMIC_RELAXED);
+	kfree(b);
+}
+static void *exec_alloc(size_t n)
+{
+	if (n <= ARG_STR_MIN) return kmalloc(n);
+	if (__atomic_add_fetch(&exec_large, n, __ATOMIC_RELAXED) > buddy_total_pages() * PAGE_SIZE / 16) {
+		__atomic_sub_fetch(&exec_large, n, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	void *b = kmalloc(n);
+	if (!b) __atomic_sub_fetch(&exec_large, n, __ATOMIC_RELAXED);
+	return b;
+}
+#define PTRS(n) (((size_t)(n) + 1) * sizeof(uint64_t))     /* n pointers and a NULL */
 
 static void exec_args_free(exec_args_t *a)
 {
-	kfree(a->kstrs); kfree(a->kargv); kfree(a->kenvp);
+	exec_free(a->kstrs, a->str_size);
+	exec_free(a->kargv, a->argv_size);
+	exec_free(a->kenvp, a->envp_size);
+}
+
+/* Strings and pointers together may take a quarter of the stack's limit (Linux) */
+static int exec_arg_max(const process_t *p)
+{
+	uint64_t lim = (p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT) / 4;
+	return lim > ARG_STR_MAX ? ARG_STR_MAX : lim < ARG_STR_MIN ? ARG_STR_MIN : (int)lim;
 }
 
 /* What leads to the program that execve starts in the end */
@@ -2522,14 +2571,15 @@ fail:
  * they do not fit. On failure nothing is left allocated in *a; l stays the
  * caller's. */
 static long exec_stage_try(exec_args_t *a, const exec_lead_t *l,
-                           char * const argv[], char * const envp[], int cap)
+                           char * const argv[], char * const envp[], int cap, int most)
 {
 	memset(a, 0, sizeof(*a));
-	a->kstrs = kmalloc((size_t)cap);
+	a->str_size = (size_t)cap;
+	a->kstrs = exec_alloc(a->str_size);
 	if (!a->kstrs) return -ENOMEM;
 
 	/* count args/env (bounded so an unterminated user array can't loop forever) */
-	int max_ptrs = (int)(ARG_WIN_BYTES / sizeof(uint64_t));
+	int max_ptrs = most / (int)sizeof(uint64_t) + 1;
 	const int shebang_n = l->n;
 	int user_skip = shebang_n && !l->argv0;
 	long user_argc = exec_count_uvec(argv, max_ptrs);
@@ -2543,9 +2593,14 @@ static long exec_stage_try(exec_args_t *a, const exec_lead_t *l,
 	if (empty_argv) argc = 1;
 	int envc = (int)ucount_env;
 
-	a->kargv = kmalloc((size_t)(argc + 1) * sizeof(char *));
-	a->kenvp = kmalloc((size_t)(envc + 1) * sizeof(char *));
+	if ((size_t)(argc + envc) * sizeof(uint64_t) >= (size_t)most) { exec_args_free(a); return -E2BIG; }
+	int room = most - (argc + envc) * (int)sizeof(uint64_t);   /* what the pointers leave to the strings */
+	a->argv_size = PTRS(argc);
+	a->envp_size = PTRS(envc);
+	a->kargv = exec_alloc(a->argv_size);
+	a->kenvp = exec_alloc(a->envp_size);
 	if (!a->kargv || !a->kenvp) { exec_args_free(a); return -ENOMEM; }
+	if (cap > room) cap = room;
 
 	char *kstrs = a->kstrs;
 	int koff = 0;
@@ -2590,17 +2645,18 @@ static long exec_stage_try(exec_args_t *a, const exec_lead_t *l,
 }
 
 /* Stage argv/envp into kernel memory before the VM switch, pre[] consumed. The
- * strings take what they need, from a page up to ARG_STR_MAX: one 128 KB block
+ * strings take what they need, from a page up to exec_arg_max: one 128 KB block
  * per exec failed on a modem whose 57 MB were in pieces, and then no program
  * started at all (busybox: Out of memory). */
 static long exec_stage_args(exec_args_t *a, exec_lead_t *l,
                             char * const argv[], char * const envp[])
 {
 	long r;
+	int most = exec_arg_max(task_current());
 	for (int cap = PAGE_SIZE; ; cap *= 2) {
-		if (cap > ARG_STR_MAX) cap = ARG_STR_MAX;
-		r = exec_stage_try(a, l, argv, envp, cap);
-		if (r != -E2BIG || cap == ARG_STR_MAX) break;
+		if (cap > most) cap = most;
+		r = exec_stage_try(a, l, argv, envp, cap, most);
+		if (r != -E2BIG || cap == most) break;
 	}
 	while (l->n) kfree(l->pre[--l->n]);
 	return r;
@@ -2732,21 +2788,21 @@ static int exec_stack_pages(size_t need)
 
 #define EXEC_STACK_ROOM (128UL << 10)   /* what a new stack has below its arguments before it grows (Linux: 128 KB) */
 
-/* Map the user stack; remember the phys of the top ARG_WIN_PAGES pages so the
+/* Map the user stack; remember the phys of its top pages (argpg[0] the lowest) so the
  * argv/envp/auxv block can be written through their kernel direct-map address
  * instead of raw user VAs. The caller destroys new_vm on failure. Only the top
  * `top` pages, the ones the argument block can reach, come now: the rest of
  * the stack faults in as it is touched. */
-static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_WIN_PAGES], int top)
+static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t *argpg, int top)
 {
 	if (cgroup_charge_mem(new_vm, p->cgroup, (uint64_t)top * PAGE_SIZE) != 0)
 		return -ENOMEM;
-	for (int j = 0; j < ARG_WIN_PAGES; j++) argpg[j] = 0;
-	for (int j = ARG_WIN_PAGES - top; j < ARG_WIN_PAGES; j++) {
-		void *pg = pmm_alloc_colour(PMM_KEY_VA(ARG_BASE + (uint64_t)j * PAGE_SIZE));
+	const uint64_t low = USER_STACK_TOP_ - (uint64_t)top * PAGE_SIZE;
+	for (int j = 0; j < top; j++) {
+		void *pg = pmm_alloc_colour(PMM_KEY_VA(low + (uint64_t)j * PAGE_SIZE));
 		if (!pg) return -ENOMEM;
 		memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
-		vm_map(new_vm, ARG_BASE + (uint64_t)j * PAGE_SIZE, (uint64_t)pg, VM_USER | VM_READ | VM_WRITE);
+		vm_map(new_vm, low + (uint64_t)j * PAGE_SIZE, (uint64_t)pg, VM_USER | VM_READ | VM_WRITE);
 		argpg[j] = (uint64_t)pg;
 	}
 	/* its region: those pages and room below them, within RLIMIT_STACK. It
@@ -3042,23 +3098,33 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 /* The staged stack into the new stack's pages, through the direct map. They
  * are mapped for the user already: where the D-cache can hold the two views
  * apart (MIPS), each page's kernel view is written back to memory. */
-static void exec_copy_stack(const uint64_t argpg[ARG_WIN_PAGES], const uint8_t *kbuf, int first_pg)
+static void exec_copy_stack(const uint64_t *argpg, int top, const uint8_t *kbuf, uint64_t sp)
 {
-	for (int i = first_pg; i < ARG_WIN_PAGES; i++) {
-		if (!argpg[i]) continue;   /* need bounds sp: a page below the mapped top is never written */
+	const uint64_t low = USER_STACK_TOP_ - (uint64_t)top * PAGE_SIZE;
+	for (int i = (int)((sp - low) / PAGE_SIZE); i < top; i++) {
 		memcpy((void *)PHYS_TO_VIRT(argpg[i]), kbuf + (uint64_t)i * PAGE_SIZE, PAGE_SIZE);
 		arch_clean_dcache((uintptr_t)PHYS_TO_VIRT(argpg[i]), PAGE_SIZE);
 	}
 }
 
+/* The list of those pages: few, the caller's own, or as many as it takes */
+static uint64_t *exec_page_list(uint64_t few[ARG_FEW_PAGES], int top)
+{
+	return top <= ARG_FEW_PAGES ? few : kmalloc((size_t)top * sizeof(uint64_t));
+}
+static void exec_page_list_free(uint64_t few[ARG_FEW_PAGES], uint64_t *list)
+{
+	if (list != few) kfree(list);
+}
+
 /* The stack image: only the top pages of the arg window the stack reaches,
- * zeroed, not all 256 KB of it in one block (a fragmented 57 MB modem had none).
+ * zeroed, not all of it in one block (a fragmented 57 MB modem had none).
  * *kwin is where the window would start, so KB() and exec_copy_stack address
  * the pages it holds. NULL with no memory. */
 static uint8_t *exec_stack_buf(int top, uint8_t **kwin)
 {
 	size_t len = (size_t)top * PAGE_SIZE;
-	uint8_t *b = kmalloc(len);
+	uint8_t *b = exec_alloc(len);
 	if (!b) return NULL;
 	memset(b, 0, len);
 	*kwin = b - (ARG_WIN_BYTES - len);
@@ -3182,17 +3248,18 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	if (need >= ARG_WIN_BYTES) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return -E2BIG; }
 	int top = exec_stack_pages(need);
 
-	uint64_t argpg[ARG_WIN_PAGES];
-	if ((ei.interp[0] && (r = exec_load_interp(p, new_vm, &ei, &en)) != 0) ||
+	uint64_t few[ARG_FEW_PAGES], *argpg = exec_page_list(few, top);
+	if ((r = argpg ? 0 : -ENOMEM) != 0 || (ei.interp[0] && (r = exec_load_interp(p, new_vm, &ei, &en)) != 0) ||
 	    (r = exec_map_stack(p, new_vm, argpg, top)) != 0 ||
 	    (r = vdso_map(new_vm)) != 0) {   /* the clocks without a system call (AT_SYSINFO_EHDR below) */
+		exec_page_list_free(few, argpg);
 		vm_destroy(new_vm); EXEC_STAGE_FREE(); return r;
 	}
 
 	/* all the memory the rest takes: once the task's descriptors, signals and ids
 	 * change below, nothing may fail any more */
-	uint64_t *uargv = kmalloc((size_t)(a.argc + 1) * sizeof(uint64_t));
-	uint64_t *uenvp = kmalloc((size_t)(a.envc + 1) * sizeof(uint64_t));
+	const size_t an = PTRS(a.argc), en_ = PTRS(a.envc), kn = (size_t)top * PAGE_SIZE;
+	uint64_t *uargv = exec_alloc(an), *uenvp = exec_alloc(en_);
 	uint8_t  *kwin  = NULL, *kbuf = exec_stack_buf(top, &kwin);
 	r = uargv && uenvp && kbuf ? 0 : -ENOMEM;
 	if (!r) r = exec_end_threads(p);   /* their fd refs go with them */
@@ -3208,7 +3275,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 		if (en.execfd < 0) r = en.execfd;
 	}
 	if (r) {
-		kfree(uargv); kfree(uenvp); kfree(kbuf);
+		exec_free(uargv, an); exec_free(uenvp, en_); exec_free(kbuf, kn); exec_page_list_free(few, argpg);
 		vm_destroy(new_vm);
 		EXEC_STAGE_FREE();
 		return r;
@@ -3228,12 +3295,11 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	/* publish the staged stack into the new address space via the pages' kernel
 	 * direct-map address — no user-VA stores, so a nested trap can't land them in
 	 * the wrong page. Only the pages actually written ([sp, top)) need copying. */
-	int first_pg = (int)((sp - ARG_BASE) / PAGE_SIZE);
-	if (first_pg < 0) first_pg = 0;
-	exec_copy_stack(argpg, kwin, first_pg);
-	kfree(kbuf);
-	kfree(uargv);
-	kfree(uenvp);
+	exec_copy_stack(argpg, top, kbuf, sp);
+	exec_page_list_free(few, argpg);
+	exec_free(kbuf, kn);
+	exec_free(uargv, an);
+	exec_free(uenvp, en_);
 	kfree(kpath);
 	exec_lead_free(&lead);   /* prog's descriptor has its own hold */
 #undef EXEC_STAGE_FREE
@@ -3280,10 +3346,13 @@ static long exec_stage_kernel(exec_args_t *a, const char *const *argv, int argc)
 	size_t len = CMDLINE_MAX + 2 * FIRST_WORDS, n;
 	for (int i = 0; i < argc; i++) len += strlen(argv[i]) + 1;
 	for (int i = 0; i < FIRST_ENVC; i++) len += strlen(first_envp[i]) + 1;
-	if (len > ARG_STR_MAX) return -E2BIG;
-	a->kstrs = kmalloc(len);
-	a->kargv = kmalloc((size_t)(argc + FIRST_WORDS + 1) * sizeof(char *));
-	a->kenvp = kmalloc((size_t)(FIRST_ENVC + FIRST_WORDS + 1) * sizeof(char *));
+	if (len > ARG_STR_MIN) return -E2BIG;
+	a->str_size = len;
+	a->argv_size = PTRS(argc + FIRST_WORDS);
+	a->envp_size = PTRS(FIRST_ENVC + FIRST_WORDS);
+	a->kstrs = exec_alloc(a->str_size);
+	a->kargv = exec_alloc(a->argv_size);
+	a->kenvp = exec_alloc(a->envp_size);
 	if (!a->kstrs || !a->kargv || !a->kenvp) { exec_args_free(a); return -ENOMEM; }
 	const char *at = NULL, *w;
 	int env;
@@ -3313,22 +3382,23 @@ long exec_first_stack(process_t *p, const char *execfn, const char *const *argv,
 	size_t need = exec_stack_need(&a);
 	if (need >= ARG_WIN_BYTES) { exec_args_free(&a); return -E2BIG; }
 	int top = exec_stack_pages(need);
-	uint64_t argpg[ARG_WIN_PAGES];
-	uint64_t *uargv = kmalloc((size_t)(a.argc + 1) * sizeof(uint64_t));
-	uint64_t *uenvp = kmalloc((size_t)(a.envc + 1) * sizeof(uint64_t));
+	uint64_t few[ARG_FEW_PAGES], *argpg = exec_page_list(few, top);
+	const size_t an = PTRS(a.argc), en_ = PTRS(a.envc), kn = (size_t)top * PAGE_SIZE;
+	uint64_t *uargv = exec_alloc(an), *uenvp = exec_alloc(en_);
 	uint8_t  *kwin = NULL, *kbuf = exec_stack_buf(top, &kwin);
-	r = uargv && uenvp && kbuf ? exec_map_stack(p, p->vm, argpg, top) : -ENOMEM;
+	r = argpg && uargv && uenvp && kbuf ? exec_map_stack(p, p->vm, argpg, top) : -ENOMEM;
 	if (r == 0) r = vdso_map(p->vm);
 	if (r == 0) {
 		exec_entry_t en = { .at_base = at_base };
 		*sp = exec_fill_stack(p, kwin, uargv, uenvp, &a, execfn, ei, &en, 0, 0);   /* frees a */
-		exec_copy_stack(argpg, kwin, (int)((*sp - ARG_BASE) / PAGE_SIZE));
+		exec_copy_stack(argpg, top, kbuf, *sp);
 	} else {
 		exec_args_free(&a);
 	}
-	kfree(kbuf);
-	kfree(uargv);
-	kfree(uenvp);
+	exec_page_list_free(few, argpg);
+	exec_free(kbuf, kn);
+	exec_free(uargv, an);
+	exec_free(uenvp, en_);
 	return r;
 }
 #undef KB
@@ -3336,6 +3406,9 @@ long exec_first_stack(process_t *p, const char *execfn, const char *const *argv,
 #undef ARG_WIN_PAGES
 #undef ARG_WIN_BYTES
 #undef ARG_STR_MAX
+#undef ARG_STR_MIN
+#undef ARG_FEW_PAGES
+#undef PTRS
 
 /* ── process lifecycle ───────────────────────────────────────────────────────
  * exit, fork (the child gets a copy of the memory) and vfork (it shares it),

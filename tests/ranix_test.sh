@@ -401,6 +401,7 @@ check "c-utimensnf"   "OK" "$(timeout 8 /bin/test_utimensnf 2>&1 | last)"
 check "c-mtime"      "OK"            "$(timeout 8 /bin/test_mtime 2>/dev/null)"
 check "c-rtc"        "OK"            "$(timeout 8 /bin/test_rtc 2>/dev/null)"
 check "c-hwclock"     "OK"            "$(timeout 8 /bin/test_hwclock 2>&1 | last)"
+check "c-tzfirst"    "OK"            "$(timeout 8 /bin/test_tzfirst 2>&1 | last)"   # before anybody else sets a timezone
 check "c-tz"         "OK"            "$(timeout 8 /bin/test_tz 2>/dev/null)"
 check "c-coredump"   "OK"            "$(timeout 12 /bin/test_coredump 2>/dev/null)"
 check "c-coredontdump" "OK"            "$(timeout 20 /bin/test_coredontdump 2>&1 | last)"
@@ -1357,6 +1358,7 @@ check "sys-class-tty"      "tty0 tty1 4:1"      "$(cat /sys/class/tty/console/ac
 check "vt-63"              "4:63 in front"      "$(cat /sys/class/tty/tty63/dev) $(timeout 10 /bin/test_vtmany 2>&1 | tail -1)"
 # the machine by name, from the firmware's tables: udev and desktops ask here
 check "c-kbdled"           "OK"                 "$(timeout 30 /bin/test_kbdled 2>&1 | last)"
+check "c-argmax"           "OK"                 "$(timeout 60 /bin/test_argmax 2>&1 | last)"
 check "c-sysclass"         "OK"                 "$(timeout 60 /bin/test_sysclass tty rtc 2>&1 | tail -4 | last)"
 check "sys-class-dmi"      "QEMU 444 dmi:bvn"   "$(cat /sys/class/dmi/id/sys_vendor) $(stat -c %a /sys/class/dmi/id/product_name) $(cut -c1-7 /sys/class/dmi/id/modalias)"
 # /proc/consoles, one line each, the preferred one marked C: Plymouth asks it which console is the kernel's
