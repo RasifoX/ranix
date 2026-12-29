@@ -670,6 +670,19 @@ typedef struct vfs_mount {
     const vfs_sb_ops_t *sb_ops;                /* may be NULL */
     vfs_inode_t       *orig_inode;
     unsigned long      flags;         /* per-mount MS_RDONLY/NOSUID/NODEV/NOEXEC */
+    /* What a less trusted user namespace may not undo (kernel/mnt_user.h): of the flags, those
+     * that came with it (MS_NOATIME here: the whole choice of atime); and it does not come off or move by
+     * itself, for it hides what is under it */
+    unsigned long      lock_flags;
+    int                locked;
+    unsigned long      sb_user;       /* the user namespace that made its filesystem: its inum; 0: the first */
+    unsigned long      clone_user;    /* and the one that made this record of it, on nothing yet (open_tree, fsmount) */
+    struct vfs_mount  *tie_to;        /* while a tree is taken: a locked one stays on its parent */
+    vfs_dentry_t      *tie_on;
+    vfs_dentry_t      *was_root;      /* what it showed until a name of that was being removed: pinned by it still, and where a
+                                       * way up from below ends as before. Its inode may be gone */
+    int                shows_nothing; /* it was removed */
+    int                tied;          /* it does, out of every table, and goes when that one does */
     int                ro_lock;       /* read-only for good: no remount may lift it. MNT_RO_FS: its
                                        * filesystem is only ever read, and one that asks is told */
     const char        *fs_opts;       /* the filesystem's own options, comma separated, while its
@@ -709,6 +722,9 @@ typedef struct vfs_mount {
     uint32_t           prop_event, prop_n;
     struct vfs_deferred defer;        /* a walk may look at it until its call ends */
 } vfs_mount_t;
+
+/* the directory m shows, or showed: where the way up in it ends */
+static inline vfs_dentry_t *mnt_top(const vfs_mount_t *m) { return m->was_root ? m->was_root : m->root; }
 
 /* Where a path leads: a directory (or file) of one mount. m NULL: on none */
 typedef struct { vfs_mount_t *m; vfs_dentry_t *d; } vfs_place_t;
@@ -815,6 +831,16 @@ typedef struct mnt_namespace {
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
+/* Who may change the caller's mount table, as Linux's may_mount: CAP_SYS_ADMIN over the user
+ * namespace the table was made in. vfs_mount_trusted: that of the machine; anyone else meets
+ * the locks, and mounts only the types vfs_fstype_user names. */
+int vfs_may_mount(void);
+int vfs_mount_trusted(void);
+int vfs_fstype_user(const char *fstype);
+int vfs_mount_sb_mine(const vfs_mount_t *m);     /* the filesystem was made in the caller's user namespace */
+/* What happens in a less trusted table is heard only in that one (inotify, dnotify): its number; 0: a trusted one */
+unsigned long vfs_watch_scope(void);
+unsigned long vfs_exec_flags(const struct vfs_file *f);   /* its mount's, to run it: nosuid when that is in another table (Linux mnt_may_suid) */
 int vfs_mount_paths_of(const char *fstype, char *out, int cap);
 mnt_namespace_t *current_mnt_ns(void);
 mnt_namespace_t *mnt_ns_get(mnt_namespace_t *ns);
@@ -927,6 +953,7 @@ const char *vfs_path_names(const char *path); /* the names from where path start
 /* a path to a directory, links followed, becomes one from that directory */
 int        vfs_path_settle(char *path);
 int        vfs_open_dir(const char *path, vfs_file_t **fp);   /* O_PATH, held in *fp */
+int        vfs_open_place(const char *path, int flags, vfs_file_t **fp);   /* what path names, held and not opened (O_PATH); its name is where the links led */
 /* another O_PATH file on the same place, in ns's mount table where it has that mount; NULL: no memory */
 vfs_file_t *vfs_dir_reopen(vfs_file_t *dir, const mnt_namespace_t *ns);
 vfs_dentry_t *vfs_dir_dentry(const vfs_file_t *dir);   /* NULL: a generated directory has none */

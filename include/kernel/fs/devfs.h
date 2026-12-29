@@ -46,5 +46,7 @@ void devfs_del(const char *path, dev_t rdev);
 void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out));
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out);
 int  devfs_mount(vfs_mount_t *mnt, void *data);
+/* kernel/fs/pty.c: the terminal rdev was opened through the devpts instance inst */
+int  pty_of_instance(dev_t rdev, const void *inst);
 
 #endif

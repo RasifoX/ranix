@@ -2838,7 +2838,7 @@ int sysfs_mount(vfs_mount_t *mnt, void *data)
 	vfs_dentry_t *rd = vfs_dentry_create(NULL, "/", root);
 	if (!rd) { kfree(root); return -1; }
 	mnt->root = rd;
-	return 0;
+	return vfs_simple_sb(mnt, NULL);
 }
 
 void sysfs_register(void)

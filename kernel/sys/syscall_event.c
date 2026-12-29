@@ -549,6 +549,8 @@ static long sys_memfd_secret(unsigned int flags)
 #define IN_ALL_EVENTS    0x00000ffffu
 
 #define IN_Q_OVERFLOW    0x00004000u
+#define IN_ONLYDIR       0x01000000u
+#define IN_DONT_FOLLOW   0x02000000u
 #define IN_MASK_CREATE   0x10000000u
 #define IN_MASK_ADD      0x20000000u
 
@@ -558,10 +560,13 @@ unsigned long inotify_max_user_watches   = 65536;
 unsigned long inotify_max_queued_events  = 16384;
 
 typedef struct inot_watch {
-    struct inot_watch *next;
+    struct inot_watch *next, **pprev;     /* its instance's */
+    struct inot_watch *hnext, **hpprev;   /* its path's slot in inot_hash */
+    struct inotify *inst;
     int      wd;
     uint32_t mask;
     uint32_t sdev;      /* the filesystem it is on */
+    unsigned long scope; /* vfs_watch_scope: a path means the same only within one */
     char    *path;      /* canonical; a PATH_MAX buffer, a move rewrites it */
 } inot_watch_t;
 
@@ -587,36 +592,53 @@ typedef struct inotify {
     int           overflowed;   /* an IN_Q_OVERFLOW waits in the queue */
 } inotify_t;
 
-/* Which paths some watch is on, as counts per hash slot: an event on a path
- * whose slot counts 0 has no watch to find, and goes without taking the pool
+/* The watches by path, in hash slots: an event on a path
+ * whose slot is empty has no watch to find, and goes without taking the pool
  * lock or walking every watch of every instance. Every open, read and exec
  * made that walk under one lock: four CPUs starting processes spent 37% of
- * their time in it on Casper's Debian (12-20). A watch counts in the slot of
+ * their time in it on Casper's Debian (12-20). A watch is in the slot of
  * its path from when it is added to when it is freed, and moves slot when a
  * rename rewrites its path. Collisions only cost the walk. */
-#define INOT_FILTER_N 4096
-static volatile int32_t inot_filter[INOT_FILTER_N];
+#define INOT_HASH_N 4096
+static inot_watch_t *inot_hash[INOT_HASH_N];
 
 static uint32_t inot_slot(const char *p)
 {
     uint32_t h = 2166136261u;   /* FNV-1a */
     for (; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
-    return h & (INOT_FILTER_N - 1);
+    return h & (INOT_HASH_N - 1);
 }
 
-static void inot_filter_count(const char *path, int32_t d)
+/* All links are made and cut under inot_pool_lock. An event looks only at the watches in
+ * its path's slot: walking all of an instance's made each read of a file indexer with a
+ * watch on every directory cost as much as there are directories (12-29). */
+static void inot_hash_in(inot_watch_t *w)
 {
-    __atomic_add_fetch(&inot_filter[inot_slot(path)], d, __ATOMIC_SEQ_CST);
+    inot_watch_t **slot = &inot_hash[inot_slot(w->path)];
+    w->hnext = *slot;
+    w->hpprev = slot;
+    if (*slot) (*slot)->hpprev = &w->hnext;
+    __atomic_store_n(slot, w, __ATOMIC_SEQ_CST);
+}
+
+static void inot_hash_out(inot_watch_t *w)
+{
+    if (w->hnext) w->hnext->hpprev = w->hpprev;
+    __atomic_store_n(w->hpprev, w->hnext, __ATOMIC_SEQ_CST);
 }
 
 static int inot_maybe_watched(const char *path)
 {
-    return __atomic_load_n(&inot_filter[inot_slot(path)], __ATOMIC_SEQ_CST) != 0;
+    return __atomic_load_n(&inot_hash[inot_slot(path)], __ATOMIC_SEQ_CST) != NULL;
 }
 
-static void inot_watch_free(inot_watch_t *w)
+/* caller holds inot_pool_lock and the instance's lock */
+static void inot_watch_end(inot_watch_t *w)
 {
-    inot_filter_count(w->path, -1);
+    inot_hash_out(w);
+    if (w->next) w->next->pprev = w->pprev;
+    *w->pprev = w->next;
+    w->inst->nwatches--;
     kfree(w->path);
     kfree(w);
 }
@@ -725,6 +747,7 @@ typedef struct {
     pid_t       tgid;      /* who hears it */
     uint32_t    mask;
     char       *path;      /* canonical, kmalloc'd */
+    unsigned long scope;   /* vfs_watch_scope */
 } dnotify_t;
 
 static dnotify_t dn_pool[DN_MAX];
@@ -758,6 +781,7 @@ static void dnotify_deliver(const char *dir, uint32_t mask)
     if (!dn_used) return;
     uint32_t bits = dn_bits_of(mask);
     if (!bits) return;
+    unsigned long scope = vfs_watch_scope();
     pid_t who[DN_MAX];
     int sig[DN_MAX], n = 0;
     char *drop[DN_MAX];
@@ -765,7 +789,7 @@ static void dnotify_deliver(const char *dir, uint32_t mask)
     uint64_t f = spin_lock_irq(&dn_lock);
     for (int i = 0; i < DN_MAX; i++) {
         dnotify_t *d = &dn_pool[i];
-        if (!d->file || !(d->mask & bits) || strcmp(d->path, dir) != 0) continue;
+        if (!d->file || !(d->mask & bits) || d->scope != scope || strcmp(d->path, dir) != 0) continue;
         who[n] = d->tgid;
         sig[n++] = d->file->owner_sig ? d->file->owner_sig : SIGIO;
         if (!(d->mask & DN_MULTISHOT)) dn_free_slot(d, &drop[nd++]);
@@ -831,6 +855,7 @@ static long dnotify_fcntl(vfs_file_t *f, unsigned long arg)
     slot->tgid = cur->tgid;
     slot->mask = mask;
     slot->path = path;
+    slot->scope = vfs_watch_scope();
     __atomic_add_fetch(&dn_used, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
     spin_unlock_irq(&dn_lock, fl);
@@ -840,41 +865,44 @@ static long dnotify_fcntl(vfs_file_t *f, unsigned long arg)
 static void inotify_deliver_canon(const char *path, uint32_t mask, const char *name)
 {
     uint32_t ev = mask & IN_ALL_EVENTS;
+    unsigned long scope = vfs_watch_scope();
     uint32_t cookie = (ev & (IN_MOVED_FROM | IN_MOVED_TO)) ? vfs_inotify_cookie : 0;
     size_t pl_len = strlen(path);
     if (ev != IN_MOVE_SELF && !inot_maybe_watched(path)) return;
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
-    for (inotify_t *inst = inot_list; inst; inst = inst->next) {
-        uint64_t f = spin_lock_irq(&inst->lock);
-        for (inot_watch_t **pp = &inst->watches; *pp; ) {
-            inot_watch_t *wt = *pp;
-            if (ev == IN_MOVE_SELF) {
-                int self = strcmp(wt->path, path) == 0;
-                int below = !self && strncmp(wt->path, path, pl_len) == 0 && wt->path[pl_len] == '/';
-                if (self && (wt->mask & IN_MOVE_SELF)) inot_queue(inst, wt->wd, IN_MOVE_SELF, 0, NULL);
-                if ((self || below) && name) {
-                    size_t nl = strlen(name), rest = strlen(wt->path + pl_len);
-                    if (nl + rest < PATH_MAX) {
-                        inot_filter_count(wt->path, -1);
-                        memmove(wt->path + nl, wt->path + pl_len, rest + 1);
-                        memcpy(wt->path, name, nl);
-                        inot_filter_count(wt->path, 1);
-                    }
-                }
-                pp = &wt->next;
-                continue;
-            }
-            if (strcmp(wt->path, path) != 0) { pp = &wt->next; continue; }
-            if (ev == IN_DELETE_SELF) {
+    if (ev != IN_MOVE_SELF) {
+        for (inot_watch_t *wt = inot_hash[inot_slot(path)], *next; wt; wt = next) {
+            next = wt->hnext;
+            if (wt->scope != scope || strcmp(wt->path, path) != 0) continue;
+            inotify_t *inst = wt->inst;
+            uint64_t f = spin_lock_irq(&inst->lock);
+            if (ev != IN_DELETE_SELF) {
+                if (wt->mask & ev) inot_queue(inst, wt->wd, mask, cookie, name);
+            } else {
                 if (wt->mask & IN_DELETE_SELF) inot_queue(inst, wt->wd, IN_DELETE_SELF, 0, NULL);
                 inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
-                *pp = wt->next;
-                inst->nwatches--;
-                inot_watch_free(wt);
-                continue;
+                inot_watch_end(wt);
             }
-            if (wt->mask & ev) inot_queue(inst, wt->wd, mask, cookie, name);
-            pp = &wt->next;
+            spin_unlock_irq(&inst->lock, f);
+        }
+        spin_unlock_irq(&inot_pool_lock, pl);
+        return;
+    }
+    /* what moved, and all below it: those can be in any slot */
+    for (inotify_t *inst = inot_list; inst; inst = inst->next) {
+        uint64_t f = spin_lock_irq(&inst->lock);
+        for (inot_watch_t *wt = inst->watches; wt; wt = wt->next) {
+            if (wt->scope != scope || strncmp(wt->path, path, pl_len) != 0) continue;
+            int self = !wt->path[pl_len];
+            if (!self && wt->path[pl_len] != '/') continue;
+            if (self && (wt->mask & IN_MOVE_SELF)) inot_queue(inst, wt->wd, IN_MOVE_SELF, 0, NULL);
+            if (!name) continue;
+            size_t nl = strlen(name), rest = strlen(wt->path + pl_len);
+            if (nl + rest >= PATH_MAX) continue;
+            inot_hash_out(wt);
+            memmove(wt->path + nl, wt->path + pl_len, rest + 1);
+            memcpy(wt->path, name, nl);
+            inot_hash_in(wt);
         }
         spin_unlock_irq(&inst->lock, f);
     }
@@ -950,7 +978,14 @@ static int inotify_close_vfs(vfs_file_t *file)
         if (*pp == inst) { *pp = inst->next; break; }
     __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
     spin_unlock_irq(&inot_pool_lock, f);
-    for (inot_watch_t *w = inst->watches, *nw; w; w = nw) { nw = w->next; inot_watch_free(w); }
+    for (int more = 1; more; ) {      /* an event may still find one by its path, and end it, until it is out */
+        f = spin_lock_irq(&inot_pool_lock);
+        uint64_t fi = spin_lock_irq(&inst->lock);
+        if (inst->watches) inot_watch_end(inst->watches);
+        more = inst->watches != NULL;
+        spin_unlock_irq(&inst->lock, fi);
+        spin_unlock_irq(&inot_pool_lock, f);
+    }
     for (inot_evt_t *e = inst->head, *ne; e; e = ne) { ne = e->next; kfree(e); }
     kfree(inst);
     return 0;
@@ -1052,20 +1087,27 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     if (!kpath) return -ENOMEM;
     int rp = resolve_path(kpath, AT_FDCWD, upath);
     if (rp) { kfree(kpath); return rp; }
-    long ar = access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
-    if (ar) { kfree(kpath); return ar; }
+    /* what it names is watched, wherever links and /proc/self/fd lead: udevadm settle
+     * watches by a descriptor, and waited for ever */
+    vfs_file_t *at;
+    rp = vfs_open_place(kpath, (mask & IN_ONLYDIR ? O_DIRECTORY : 0) | (mask & IN_DONT_FOLLOW ? O_NOFOLLOW : 0), &at);
+    if (rp) { kfree(kpath); return rp; }
+    long ar = S_ISLNK(at->inode->mode) ? 0 : access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
+    if (ar) { fput(at); kfree(kpath); return ar; }
     vfs_stat_t st;
     uint32_t sdev = vfs_stat(kpath, &st) == 0 ? st.sdev : 0;
-    const char *text = vfs_path_text(kpath);
+    const char *text = vfs_path_text(at->lpath || at->path[0] == '/' ? vfs_file_name(at) : kpath);
     memmove(kpath, text, strlen(text) + 1);
+    fput(at);
     path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
     inot_watch_t *nw = kmalloc(sizeof(*nw));
     if (!nw) { kfree(kpath); return -ENOMEM; }
 
+    nw->scope = vfs_watch_scope();
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
     uint64_t f = spin_lock_irq(&inst->lock);
-    for (inot_watch_t *w = inst->watches; w; w = w->next) {
-        if (strcmp(w->path, kpath) != 0) continue;
+    for (inot_watch_t *w = inot_hash[inot_slot(kpath)]; w; w = w->hnext) {
+        if (w->inst != inst || w->scope != nw->scope || strcmp(w->path, kpath) != 0) continue;
         int wd = w->wd;
         if (mask & IN_MASK_CREATE) wd = -EEXIST;
         else w->mask = (mask & IN_MASK_ADD) ? (w->mask | mask) : mask;
@@ -1086,8 +1128,11 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     nw->mask = mask;
     nw->sdev = sdev;
     nw->path = kpath;
-    inot_filter_count(kpath, 1);
+    nw->inst = inst;
+    inot_hash_in(nw);
     nw->next = inst->watches;
+    nw->pprev = &inst->watches;
+    if (nw->next) nw->next->pprev = &nw->next;
     inst->watches = nw;
     inst->nwatches++;
     int wd = nw->wd;
@@ -1106,14 +1151,12 @@ static void inotify_sb_gone(uint32_t sdev)
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
     for (inotify_t *inst = inot_list; inst; inst = inst->next) {
         uint64_t f = spin_lock_irq(&inst->lock);
-        for (inot_watch_t **pp = &inst->watches; *pp; ) {
-            inot_watch_t *wt = *pp;
-            if (wt->sdev != sdev) { pp = &wt->next; continue; }
+        for (inot_watch_t *wt = inst->watches, *next; wt; wt = next) {
+            next = wt->next;
+            if (wt->sdev != sdev) continue;
             inot_queue(inst, wt->wd, IN_UNMOUNT, 0, NULL);
             inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
-            *pp = wt->next;
-            inst->nwatches--;
-            inot_watch_free(wt);
+            inot_watch_end(wt);
         }
         spin_unlock_irq(&inst->lock, f);
     }
@@ -1129,19 +1172,19 @@ static long sys_inotify_rm_watch(int ifd, int wd)
     inotify_t *inst = (inotify_t *)ff->inode->priv;
     if (!inst) return -EBADF;
 
+    long r = -EINVAL;
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
     uint64_t f = spin_lock_irq(&inst->lock);
-    for (inot_watch_t **pp = &inst->watches; *pp; pp = &(*pp)->next) {
-        inot_watch_t *w = *pp;
+    for (inot_watch_t *w = inst->watches; w; w = w->next) {
         if (w->wd != wd) continue;
-        *pp = w->next;
-        inst->nwatches--;
         inot_queue(inst, wd, IN_IGNORED, 0, NULL);
-        spin_unlock_irq(&inst->lock, f);
-        inot_watch_free(w);
-        return 0;
+        inot_watch_end(w);
+        r = 0;
+        break;
     }
     spin_unlock_irq(&inst->lock, f);
-    return -EINVAL;
+    spin_unlock_irq(&inot_pool_lock, pl);
+    return r;
 }
 
 /* ── signalfd ─────────────────────────────────────────────── */

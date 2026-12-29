@@ -754,6 +754,7 @@ check "c-msgcopy"     "OK"            "$(timeout 20 /bin/test_msgcopy 2>&1 | las
 check "c-pidfdpoll"   "OK"            "$(timeout 30 /bin/test_pidfdpoll 2>&1 | last)"
 check "c-errnos"      "OK"            "$(timeout 20 /bin/test_errnos 2>&1 | last)"
 check "c-inotifymerge" "OK"           "$(timeout 20 /bin/test_inotifymerge 2>&1 | last)"
+check "c-inotifymany" "OK"            "$(timeout 60 /bin/test_inotifymany 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | last)"
 bl_out=$(timeout 20 /bin/test_backlight 2>&1 | last)      # a virtual machine has no panel
 if [ "${bl_out#SKIP}" != "$bl_out" ]; then echo "SKIP: c-backlight (no panel)"
@@ -858,6 +859,8 @@ check "c-devmem"          "OK"                 "$(timeout 20 /bin/test_devmem 2>
 check "c-ipforward" "OK"               "$(timeout 20 /bin/test_ipforward 2>&1 | last)"
 check "c-martian" "OK"                 "$(timeout 20 /bin/test_martian 2>&1 | last)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | last)"
+check "c-usernsmount"  "OK"            "$(timeout 30 /bin/test_usernsmount 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-usernslimit"  "OK"            "$(timeout 30 /bin/test_usernslimit 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-mountprop"    "OK"            "$(timeout 20 /bin/test_mountprop 2>&1 | last)"
 check "c-mntrootparent" "OK"         "$(timeout 30 /bin/test_mntrootparent 2>&1 | last)"
 check "c-mountwhich" "OK"         "$(timeout 30 /bin/test_mountwhich 2>&1 | last)"

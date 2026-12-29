@@ -14,7 +14,8 @@
 
 
 /* init ns: identity map (n_uid/n_gid == 0 means 1:1) */
-user_namespace_t init_user_ns = { .refcount = 1, .inum = 0xEFFFFFFDUL /* PROC_USER_INIT_INO */, .level = 0 };
+user_namespace_t init_user_ns = { .refcount = 1, .inum = 0xEFFFFFFDUL /* PROC_USER_INIT_INO */, .level = 0,
+	.max_made = 16384 /* half of kernel.threads-max, as Linux */ };
 static spinlock_t userns_lock = SPINLOCK_INIT;
 
 user_namespace_t *current_user_ns(void)
@@ -34,13 +35,59 @@ user_namespace_t *user_ns_get(user_namespace_t *ns)
 	return ns;
 }
 
+/* ── how many: as Linux's ucounts ──
+ * A namespace counts for its maker in the parent, and there for the parent's own maker
+ * one level up, and so on to the first: whoever sets a limit bounds all that is made
+ * below, whatever is written further down. userns_lock held for all three. */
+static struct userns_count *made_by(user_namespace_t *ns, uint32_t uid)
+{
+	struct userns_count *c = ns->made;
+	while (c && c->uid != uid) c = c->next;
+	return c;
+}
+/* is there room for one more in ns, made by uid? */
+static int count_has_room(user_namespace_t *ns, uint32_t uid)
+{
+	struct userns_count *c = made_by(ns, uid);
+	if ((c ? c->n : 0) >= ns->max_made) return 0;
+	for (; ns->parent; ns = ns->parent)
+		if (ns->counted->n >= ns->parent->max_made) return 0;
+	return 1;
+}
+/* ns is going: the counts that fall to 0, to be freed without the lock */
+static struct userns_count *count_drop(user_namespace_t *ns)
+{
+	struct userns_count *gone = NULL;
+	for (; ns->parent; ns = ns->parent) {
+		struct userns_count *c = ns->counted, **at = &ns->parent->made;
+		if (--c->n) continue;
+		while (*at != c) at = &(*at)->next;
+		*at = c->next;
+		c->next = gone;
+		gone = c;
+	}
+	return gone;
+}
+
+int user_ns_max(void) { return __atomic_load_n(&current_user_ns()->max_made, __ATOMIC_RELAXED); }
+int user_ns_set_max(int max)
+{
+	user_namespace_t *ns = current_user_ns();
+	if (!ns_capable_task(task_current(), ns, CAP_SYS_RESOURCE)) return -EPERM;
+	if (max < 0) return -EINVAL;
+	__atomic_store_n(&ns->max_made, max, __ATOMIC_RELAXED);
+	return 0;
+}
+
 void user_ns_put(user_namespace_t *ns)
 {
 	while (ns && ns != &init_user_ns) {
 		uint64_t f = spin_lock_irq(&userns_lock);
 		int last = (--ns->refcount == 0);
+		struct userns_count *gone = last ? count_drop(ns) : NULL;
 		spin_unlock_irq(&userns_lock, f);
 		if (!last) return;
+		while (gone) { struct userns_count *c = gone; gone = c->next; kfree(c); }
 		user_namespace_t *parent = ns->parent;
 		kfree(ns->uid_map.many);
 		kfree(ns->gid_map.many);
@@ -55,6 +102,10 @@ int user_ns_may_create(struct process *p)
 {
 	user_namespace_t *ns = p->user_ns ? p->user_ns : &init_user_ns;
 	if (ns->level > USERNS_MAX_LEVEL) return -ENOSPC;
+	uint64_t f = spin_lock_irq(&userns_lock);
+	int room = count_has_room(ns, p->euid);
+	spin_unlock_irq(&userns_lock, f);
+	if (!room) return -ENOSPC;
 	return kuid_has_mapping(ns, p->euid) && kgid_has_mapping(ns, p->egid) ? 0 : -EPERM;
 }
 
@@ -62,7 +113,25 @@ user_namespace_t *user_ns_create_child(struct process *p)
 {
 	user_namespace_t *parent = p->user_ns ? p->user_ns : &init_user_ns;
 	user_namespace_t *ns = kmalloc(sizeof(*ns));
-	if (!ns) return NULL;
+	struct userns_count *fresh = kmalloc(sizeof(*fresh)), *c;
+	if (!ns || !fresh) { kfree(ns); kfree(fresh); return NULL; }
+	uint64_t f = spin_lock_irq(&userns_lock);
+	int room = count_has_room(parent, p->euid);   /* another thread may have taken it since user_ns_may_create */
+	if (room) {
+		if (!(c = made_by(parent, p->euid))) {
+			*fresh = (struct userns_count){ .next = parent->made, .uid = p->euid };
+			parent->made = c = fresh;
+			fresh = NULL;
+		}
+		ns->counted = c;
+		c->n++;
+		for (user_namespace_t *up = parent; up->parent; up = up->parent) up->counted->n++;
+	}
+	spin_unlock_irq(&userns_lock, f);
+	kfree(fresh);
+	if (!room) { kfree(ns); return NULL; }
+	ns->made      = NULL;
+	ns->max_made  = 0x7fffffff;                   /* those above bound it */
 	ns->refcount  = 1;
 	ns->inum      = ns_inum_alloc();
 	ns->parent    = user_ns_get(parent);

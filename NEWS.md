@@ -24,10 +24,27 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 - **Laptops.** I2C touchpads, tried with an ELAN07C8. HD Audio through `/dev/snd`
   and PipeWire, on by default. Wi-Fi with Intel's AX211, at up to 54 Mb/s for
   now. The brightness of screens on Intel graphics, and with `ranix.acpi_battery=1`
-  the battery and the charger; both tried on an HP Victus 16. Sleep works
-  there, and a key, the power button or an alarm wakes it; but asleep it
-  takes as much power as awake or more, so leave sleep off for now (`AllowSuspend=no`
-  in systemd's `sleep.conf`). Closing its lid is not noticed.
+  the battery and the charger; both tried on an HP Victus 16. Closing its lid is
+  not noticed.
+- **Sleep** (`s2idle`), tried on that laptop: a key, the power button or an alarm wakes
+  it. The firmware is told, so the lights of the keyboard and the fans go off; an NVIDIA
+  card loses its power, and what is in its memory waits in RAM, or the sleep is refused
+  when there is no room. The laptop takes 11 to 12 watts asleep, 25 awake: the processor
+  does not reach its deepest state yet, so do not leave it asleep on battery for long.
+- **Sandboxes of ordinary users.** In a user namespace of its own a program may mount
+  tmpfs, proc, sysfs, devpts and mqueue and bind what it sees; what came from outside can
+  be neither uncovered nor made writable. `bwrap --unshare-all` works, and
+  `/proc/sys/user/max_user_namespaces` bounds what is made below, as `--disable-userns` needs. Flatpak was tried with one
+  program, GNOME's calculator. No overlay, FUSE or
+  cgroup2 there yet.
+- **USB devices as files:** `/dev/bus/usb` and `/sys/bus/usb/devices`, for libusb and what
+  is built on it (`lsusb`, programmers, debug probes). Serial adapters can be taken from
+  their driver and given back; disks, keyboards and network adapters cannot, and there are
+  no isochronous transfers (cameras, sound).
+  Serial adapters are `/dev/ttyUSB0`..., of group 20 (`dialout` on Debian): a system without
+  that group has to make one, or a rule for them. They are not in `/sys/class/tty` yet.
+- Watching very many directories (`inotify`, as desktop file indexers do) no longer slows
+  every other use of files.
 - **The start-up files of Debian, Ubuntu and Arch** (initramfs) are read and reach
   the installed system. Plymouth's boot and shutdown screens work.
 - Batteries, the clock, terminals and display connectors stand in `/sys` as Linux has
@@ -42,6 +59,12 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 - Firmware packed as `.zst` or `.xz` is read, as Arch Linux has it.
 - What reads keyboards, mice and touchpads runs before programs.
 - A double click on a Windows program starts it, or says in a window why it did not.
+- Windows programs: HTTP and HTTPS by `winhttp.dll` with the system's certificates, fonts
+  by DirectWrite (64-bit), services of the local network by `DnsServiceBrowse`, and the
+  question for an administrator when a program starts another as one.
+- `loglevel=3` keeps errors off the console, as on Linux.
+- USB keyboards are read by their report descriptors where these say more than a plain
+  keyboard's: gaming keyboards, and the receivers of gaming mice.
 - After an update of the kernel the module for an NVIDIA card is made again by itself.
 - On a computer that also has Windows the clock is right from the start: the hardware
   clock's local time is taken into account as on Linux.
@@ -110,8 +133,13 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 
 ### Known gaps
 
-- On a laptop whose screen is on Intel graphics, OpenGL programs that use Wayland draw
-  with the processor, with an NVIDIA card too; X11 programs use that card.
+- Every disk but the system's is read-only until it is allowed, USB sticks too
+  (`docs/DISTRO.md`). One without a serial number, a GPT or an MBR partition cannot be
+  allowed while the system runs, and of one with only MBR partitions just those can.
+- A Wayland desktop draws with an NVIDIA card that has no screen of its own only when it is
+  told to (`docs/NVIDIA.md`). Screens wired to that card stay dark.
+  With such a desktop, parts of a Chromium window can flicker on Wayland; not with
+  `--ozone-platform=x11`.
 - Receiving from the network in a virtual machine is far behind Linux.
 - AVX-512 is not enabled. A program that picks its instructions by the CPU's
   model instead of asking what is enabled can stop with `SIGILL`.

@@ -48,6 +48,14 @@ void         mnt_table_renew(vfs_mount_t *top);   /* moved: the newest again */
  * made, then how many were. All or none: NULL when memory runs out, or with *n 0 when
  * there are more. */
 vfs_mount_t *mnt_copy_tree(vfs_mount_t *src, vfs_dentry_t *dir, int rec, uint32_t *n, vfs_mount_t **gone);
+/* All of top's tree came from a more trusted table: none of its flags may be cleared, and none
+ * but top comes off by itself */
+void         mnt_lock_tree(vfs_mount_t *top);
+/* its hold on the directory it shows is given back */
+void         mnt_root_unpin(vfs_mount_t *m);
+void         mnt_tie_to(vfs_mount_t *m, vfs_mount_t *on);
+/* Those tied to m, which is about to be freed: chained in *gone, their hold on being there given back */
+void         mnt_untie(vfs_mount_t *m, vfs_mount_t **gone);
 /* m, which nothing is on, leaves its table and tree, for the caller to free once
  * vfs_lock is dropped: it is put first in the chain *gone (by next). Its groups it leaves
  * with the rest of what goes (mnt_take_tree). */

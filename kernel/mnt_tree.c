@@ -20,6 +20,11 @@ static vfs_mount_t **mnt_bucket(const vfs_mount_t *m, const vfs_dentry_t *d)
 	return &mnt_hash[(h ^ (h >> 10)) % MNT_HASH_N];
 }
 
+void mnt_root_unpin(vfs_mount_t *m)
+{
+	if (m->pin_root) vfs_dentry_unpin_locked(mnt_top(m));
+}
+
 vfs_mount_t *mnt_on(const vfs_mount_t *m, const vfs_dentry_t *d)
 {
 	if (!m || !m->kids || !d->pins) return NULL;   /* a mount pins what it lies on */
@@ -151,11 +156,62 @@ vfs_mount_t *mnt_copy_tree(vfs_mount_t *src, vfs_dentry_t *dir, int rec, uint32_
 	return top;
 }
 
+void mnt_lock_tree(vfs_mount_t *top)
+{
+	for (vfs_mount_t *m = top; m; m = mnt_next(m, top)) {
+		m->lock_flags |= (m->flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC)) | MS_NOATIME;
+		m->locked = m != top;
+	}
+}
+
+/* m is about to be taken from the tree with its parent on, which goes too: they stay together */
+void mnt_tie_to(vfs_mount_t *m, vfs_mount_t *on)
+{
+	if (!m->locked || !on) return;
+	m->tie_to = on;
+	m->tie_on = m->mountpoint;
+	m->tie_on->pins++;
+	if (m->pin_root) mnt_top(m)->pins++;
+}
+
+/* A locked mount hides what is under it from whoever still stands in its parent (umount -l
+ * with a directory open there): the two part only when the parent is freed, as Linux's
+ * disconnect_mount leaves them. It is held meanwhile, and its root stays pinned. */
+static void mnt_tie(vfs_mount_t *m)
+{
+	if (!m->tie_to->left) {                   /* its parent stayed after all */
+		vfs_dentry_unpin_locked(m->tie_on);
+		mnt_root_unpin(m);
+		m->tie_to = NULL;
+		m->tie_on = NULL;
+		return;
+	}
+	mnt_link(m, m->tie_to, m->tie_on);
+	vfs_dentry_unpin_locked(m->tie_on);       /* the link has its own */
+	m->tie_to = NULL;
+	m->tie_on = NULL;
+	m->tied = 1;
+	m->files++;
+}
+
+void mnt_untie(vfs_mount_t *m, vfs_mount_t **gone)
+{
+	for (vfs_mount_t *k; (k = m->kids); ) {
+		mnt_unhang(k);
+		mnt_root_unpin(k);
+		k->tied = 0;
+		k->next = NULL;
+		if (--k->files) continue;         /* a file is open through it: its close frees it */
+		k->next = *gone;
+		*gone = k;
+	}
+}
+
 void mnt_take(vfs_mount_t *m, vfs_mount_t **gone)
 {
 	mnt_unhang(m);
 	if (m->ns) mnt_table_del(m);
-	if (m->pin_root) vfs_dentry_unpin_locked(m->root);
+	mnt_root_unpin(m);
 	m->leaving = MNT_LEAVES;
 	m->detached = 0;
 	m->left = 1;
@@ -171,8 +227,11 @@ void mnt_take_tree(vfs_mount_t *top, int prop, int lazy, vfs_mount_t **gone)
 	for (vfs_mount_t *m = top, *on; m; m = on) {
 		while (m->kids) m = m->kids;
 		on = m == top ? NULL : m->parent;
+		mnt_tie_to(m, on);
 		mnt_take(m, gone);
 	}
+	for (vfs_mount_t *m = *gone; m != was; m = m->next)
+		if (m->tie_to) mnt_tie(m);
 	for (vfs_mount_t *m = *gone; m != was; m = m->next)
 		if (m->leaving) mnt_prop_change_marked(m, MS_PRIVATE);
 }

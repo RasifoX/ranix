@@ -38,6 +38,13 @@ typedef struct {
 
 struct process;
 
+/* how many namespaces one user has made in a namespace, those made below them included */
+struct userns_count {
+	struct userns_count *next;
+	uint32_t uid;                      /* kuid */
+	int      n;
+};
+
 typedef struct user_namespace {
 	int                    refcount;
 	unsigned long          inum;
@@ -47,6 +54,9 @@ typedef struct user_namespace {
 	id_map_t               uid_map, gid_map;
 	int                    setgroups_denied;   /* /proc/<pid>/setgroups "deny": setgroups(2) is EPERM; children inherit it */
 	int                    maker_setfcap;      /* its maker held CAP_SETFCAP in the parent */
+	int                    max_made;           /* user.max_user_namespaces: what each count of made may reach */
+	struct userns_count   *made;               /* one for every user with namespaces below */
+	struct userns_count   *counted;            /* of the parent's, where this one counts */
 } user_namespace_t;
 
 extern user_namespace_t init_user_ns;
@@ -56,7 +66,10 @@ user_namespace_t *user_ns_get(user_namespace_t *ns);
 void              user_ns_put(user_namespace_t *ns);
 /* a namespace below p's own, made by p; NULL: out of memory */
 user_namespace_t *user_ns_create_child(struct process *p);
-/* may p make one? 0, -ENOSPC: too deep, -EPERM: p's own ids have no name in its namespace */
+/* /proc/sys/user/max_user_namespaces of the caller's namespace */
+int user_ns_max(void);
+int user_ns_set_max(int max);
+/* may p make one? 0, -ENOSPC: too deep or too many, -EPERM: p's own ids have no name in its namespace */
 int user_ns_may_create(struct process *p);
 
 /* kuid <-> namespace-local id translation */

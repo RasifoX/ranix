@@ -768,8 +768,11 @@ int tmpfs_mount(vfs_mount_t *mnt, void *data)
 	vfs_inode_t *root_inode = tmpfs_inode_alloc(sb, NULL, S_IFDIR | parse_mode_opt((const char *)data));
 	if (!root_inode) { kfree(sb); return -1; }
 	long ou = parse_id_opt((const char *)data, "uid="), og = parse_id_opt((const char *)data, "gid=");
-	if (ou >= 0) root_inode->uid = (uid_t)ou;
-	if (og >= 0) root_inode->gid = (gid_t)og;
+	/* the mounter's ids, as its user namespace has them */
+	uint32_t ku = ou >= 0 ? make_kuid(current_user_ns(), (uint32_t)ou) : 0, kg = og >= 0 ? make_kgid(current_user_ns(), (uint32_t)og) : 0;
+	if (ku == (uint32_t)-1 || kg == (uint32_t)-1) { kfree(root_inode); kfree(sb); return -EINVAL; }
+	if (ou >= 0) root_inode->uid = (uid_t)ku;
+	if (og >= 0) root_inode->gid = (gid_t)kg;
 	tmpfs_dir_t *rd = kmalloc(sizeof(*rd));
 	if (!rd) { kfree(root_inode); kfree(sb); return -1; }
 	memset(rd, 0, sizeof(*rd));

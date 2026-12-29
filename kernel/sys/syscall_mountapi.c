@@ -131,7 +131,7 @@ static fs_ctx_t *fsctx_get(int fd, vfs_file_t **fp)
 static int mount_api_allowed(void)
 {
 	process_t *p = task_current();
-	if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
+	if (!vfs_may_mount()) return -EPERM;
 	if (p->landlock) return -EPERM;   /* Landlock: as mount(2) */
 	return 0;
 }
@@ -146,6 +146,7 @@ static long sys_fsopen(const char *ufsname, unsigned int flags)
 	if (n < 0) return -EFAULT;
 	if (n >= (long)sizeof name) return -ENODEV;
 	if (vfs_fstype_props(name) < 0) return -ENODEV;
+	if (!vfs_mount_trusted() && !vfs_fstype_user(name)) return -EPERM;
 	fs_ctx_t *c = kmalloc(sizeof(*c));
 	if (!c) return -ENOMEM;
 	memset(c, 0, sizeof(*c));
@@ -193,6 +194,7 @@ static int fsctx_create(fs_ctx_t *c)
 {
 	if (c->phase != CTX_PARAMS) return -EBUSY;
 	int err = mount_api_allowed();
+	if (!err && !vfs_mount_trusted() && !vfs_fstype_user(c->fstype)) err = -EPERM;    /* the context may come from another */
 	if (err) return err;
 	c->phase = CTX_FAILED;
 	unsigned long fl = c->ro > 0 ? MS_RDONLY : 0;
@@ -227,6 +229,7 @@ static int fsctx_reconfigure(fs_ctx_t *c)
 {
 	if (c->phase != CTX_RECONF) return -EBUSY;
 	int r = mount_api_allowed();
+	if (!r && !vfs_mount_sb_mine(c->m)) r = -EPERM;
 	if (!r && c->optlen) r = vfs_mount_remount_opts(c->m, c->opts);
 	if (!r && c->ro > 0) {
 		r = vfs_mount_set_flags(c->m, MS_RDONLY, 0);
@@ -359,6 +362,7 @@ static long sys_fsmount(int fsfd, unsigned int flags, unsigned int attr_flags)
 	else if (c->phase != CTX_MADE) r = -EBUSY;
 	else {
 		if (c->m->flags & MS_RDONLY) ms |= MS_RDONLY;   /* a read-only filesystem stays so */
+		ms |= c->m->lock_flags & MS_NODEV;
 		r = vfs_mount_set_flags(c->m, ms, ~0UL);
 		if (!r) r = vfs_mount_fd(c->m, flags & FSMOUNT_CLOEXEC);
 		if (r >= 0) fsctx_clean(c);

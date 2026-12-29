@@ -346,15 +346,38 @@ static vfs_mount_t *groups_top(const taking_t *t, vfs_mount_t *m)
 	return top;
 }
 
+/* A locked mount goes only with the one it lies on, or when it is itself the copy of what is
+ * unmounted (Linux propagate_umount): else what it hides would come to light. So all of the tree it
+ * is in, from the highest that goes, has to go, and that one to be free, or such a copy. */
+static int locked_may_go(const vfs_mount_t *e, const vfs_mount_t *top, int lazy)
+{
+	const vfs_mount_t *a = e;
+	for (int deep = 0; a->parent && a->parent->leaving; a = a->parent) if (++deep > 256) return 0;
+	if (a->locked && !(top->mountpoint && a->mountpoint == top->mountpoint)) return 0;
+	/* asked once for each tree of an event: they are gone through one after the other. Under vfs_lock */
+	static const vfs_mount_t *asked;
+	static uint32_t asked_event;
+	static int answer;
+	if (asked == a && asked_event == event_next) return answer;
+	asked = a;
+	asked_event = event_next;
+	answer = 1;
+	for (const vfs_mount_t *m = a; m && answer; m = mnt_next(m, a))
+		if (!m->leaving || (!lazy && m->files)) answer = 0;
+	return answer;
+}
+
 /* e goes, unless something is on it but for what covers it whole, which then comes down
  * in its place, or it is busy */
-static int copy_take(vfs_mount_t *e, int lazy, vfs_mount_t **gone)
+static int copy_take(vfs_mount_t *e, const vfs_mount_t *top, int lazy, vfs_mount_t **gone)
 {
 	vfs_mount_t *over = mnt_on(e, e->root);
 	mnt_namespace_t *ns = e->ns;
 	vfs_place_t place = { e->parent, e->mountpoint };
+	if (e->locked && !locked_may_go(e, top, lazy)) return 0;
 	if ((!lazy && e->files) || e->kids != over || (over && over->kid_next)) return 0;
 	if (over) mnt_unhang(over);
+	if (e->parent && e->parent->leaving) mnt_tie_to(e, e->parent);
 	mnt_take(e, gone);
 	if (over) mnt_hang(over, place);
 	vfs_mounts_changed_in(ns);
@@ -374,7 +397,7 @@ void mnt_prop_take(vfs_mount_t *top, int lazy, vfs_mount_t **gone)
 	for (vfs_mount_t *c = t.copies; c; c = c->prop_list)
 		for (vfs_mount_t *e = c, *on; e->leaving == MNT_LEAVES_WITH; e = on) {
 			on = e->parent;
-			if (!copy_take(e, lazy, gone)) break;
+			if (!copy_take(e, top, lazy, gone)) break;
 		}
 	for (vfs_mount_t *c = t.copies; c; c = c->prop_list)
 		if (c->leaving == MNT_LEAVES_WITH) c->leaving = 0;

@@ -1423,6 +1423,8 @@ typedef struct name_turn {
 	/* a change's, not a lookup's */
 	vfs_dentry_t     *dir;       /* the directory in the cache, if it is there */
 	vfs_dentry_t     *out;       /* the name's dentries, out of the cache meanwhile */
+	uint32_t          sdev;      /* mounts of less trusted tables are on one of them: its filesystem; else 0 */
+	vfs_mount_t      *mounts;    /* and those that came off with it, for who drops vfs_lock */
 } name_turn_t;
 
 #define NAME_BITS  (DHASH_BITS < 10 ? DHASH_BITS : 10)
@@ -1664,6 +1666,11 @@ static int name_pinned(vfs_dentry_t *dir, const char *name)
 	return c && (c->pins || (dir->inode && dir->inode->no_cache && dentry_tree_pinned(c)));
 }
 
+static int strangers_hide(vfs_dentry_t *c, uint32_t sdev);
+static void strangers_settle(vfs_dentry_t *c, uint32_t sdev, int is_gone, vfs_mount_t **gone);
+static vfs_mount_t *dentry_mount(vfs_dentry_t *d);
+static void mounts_free(vfs_mount_t *gone);
+
 /* Take the turn on name in directory in and its dentries out of the cache, before the
  * filesystem is asked to take the name away. parent is the dentry a walk found
  * in by, NULL if that is no longer known. -EBUSY: a mount is on the name; -EINTR:
@@ -1672,8 +1679,13 @@ static int names_detach(name_turn_t *t, vfs_inode_t *in, vfs_dentry_t *parent, c
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	int r = name_turn_take(t, in, name, &f);
-	vfs_dentry_t *dir = r || !parent ? NULL : names_real(parent);
-	if (dir && name_pinned(dir, name)) {
+	vfs_dentry_t *dir = r || !parent ? NULL : names_real(parent), *c = dir ? dentry_child_find(dir, name) : NULL;
+	vfs_mount_t *on = c && c->pins ? dentry_mount(dir) : NULL;
+	if (c && name_pinned(dir, name)) {
+		t->sdev = on ? on->sdev : 0;
+		r = !strangers_hide(c, t->sdev);
+	}
+	if (r > 0) {
 		name_turn_end(t, 0);
 		r = -EBUSY;
 	}
@@ -1690,6 +1702,7 @@ static void names_settle_locked(name_turn_t *t, int gone)
 	for (vfs_dentry_t *d; (d = t->out); ) {
 		t->out = d->next;
 		d->next = NULL;
+		strangers_settle(d, t->sdev, gone, &t->mounts);
 		/* a removed name's inode copy goes with it: it was kept for ever (an
 		 * ext2 vnode and its in-core inode per unlink or rmdir, whose dead list
 		 * every later inode allocation walked: 16000 mkdir+rmdir took 0.4 s,
@@ -1709,6 +1722,7 @@ static void names_settle(name_turn_t *t, int gone)
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	names_settle_locked(t, gone);
 	spin_unlock_irq(&vfs_lock, f);
+	mounts_free(t->mounts);
 }
 
 /* Cache a name just made (ended: name_ended's before the create); in is let go
@@ -1898,7 +1912,7 @@ static vfs_mount_t *dentry_mount(vfs_dentry_t *d)
 	process_t *p = task_current();
 	for (int i = 0, n = p ? p->nwalk_from : 0; p && i < n + p->nwalk_files; i++) {
 		m = i < n ? p->walk_from[i].dir->mnt : p->walk_files[i - n]->mnt;
-		if (m && mnt_dir_below(d, m->root)) return m;
+		if (m && mnt_dir_below(d, mnt_top(m))) return m;
 	}
 	return NULL;
 }
@@ -2477,7 +2491,7 @@ static vfs_place_t task_root(int *over)
 	const mnt_namespace_t *ns = current_mnt_ns();
 	if (ns->top && mnt_dir_below(d, ns->top->root)) return (vfs_place_t){ ns->top, d };
 	m = ns->oldest;
-	while (m && !mnt_dir_below(d, m->root)) m = m->prev;
+	while (m && !mnt_dir_below(d, mnt_top(m))) m = m->prev;
 	return (vfs_place_t){ m, d };
 }
 
@@ -2506,14 +2520,14 @@ static int climb(climb_t *c, vfs_place_t root)
 	for (;;) {
 		if (place_same(c->p, root)) return -1;
 		const vfs_mount_t *m = c->p.m;
-		if (!m || c->p.d != m->root) break;
+		if (!m || (c->p.d != m->root && c->p.d != mnt_top(m))) break;
 		if (!m->parent) return 0;
 		c->p = (vfs_place_t){ m->parent, m->mountpoint };
 	}
 	vfs_dentry_t *up = c->p.d->parent;
 	if (!up || up->retired) return 0;
 	/* below a filesystem's own root all of it is */
-	if (c->p.m && c->in != c->p.m && c->p.m->root->parent && !mnt_dir_below(up, c->p.m->root)) return 0;
+	if (c->p.m && c->in != c->p.m && mnt_top(c->p.m)->parent && !mnt_dir_below(up, mnt_top(c->p.m))) return 0;
 	c->in   = c->p.m;
 	c->from = c->p.d;
 	c->p.d  = up;
@@ -2526,8 +2540,8 @@ static int climb(climb_t *c, vfs_place_t root)
  * further up. */
 static int root_is_jail(vfs_place_t r)
 {
-	while (r.m && r.d == r.m->root && r.m->parent) r = (vfs_place_t){ r.m->parent, r.m->mountpoint };
-	return !r.m || r.d != r.m->root;
+	while (r.m && (r.d == r.m->root || r.d == mnt_top(r.m)) && r.m->parent) r = (vfs_place_t){ r.m->parent, r.m->mountpoint };
+	return !r.m || (r.d != r.m->root && r.d != mnt_top(r.m));
 }
 
 /* Step w to "..". 0: it stays where it is, or is where "/" leads. Caller holds
@@ -3535,6 +3549,214 @@ static void mnt_ns_unlink(mnt_namespace_t *ns)
 }
 static spinlock_t mntns_lock = SPINLOCK_INIT;
 
+/* ---- a less trusted user namespace (Linux fs/namespace.c: may_mount, lock_mnt_tree) ---- */
+
+int vfs_may_mount(void) { return ns_capable_task(task_current(), current_mnt_ns()->owner, CAP_SYS_ADMIN); }
+int vfs_mount_trusted(void) { return !task_current() || capable_task(task_current(), CAP_SYS_ADMIN); }   /* no task: the boot */
+static unsigned long mount_user_id(void)
+{
+	const user_namespace_t *u = task_current()->user_ns;
+	return u && u != &init_user_ns ? u->inum : 0;
+}
+unsigned long vfs_watch_scope(void)
+{
+	const mnt_namespace_t *ns = current_mnt_ns();
+	return ns->owner && ns->owner != &init_user_ns ? ns->inum : 0;
+}
+int vfs_mount_sb_mine(const vfs_mount_t *m) { return vfs_mount_trusted() || (m->sb_user && m->sb_user == mount_user_id()); }
+unsigned long vfs_exec_flags(const vfs_file_t *f) { return f->mnt_flags | (f->mnt && f->mnt->ns != current_mnt_ns() ? MS_NOSUID : 0); }
+
+/* Nothing here names a disk, runs with the machine's rights or takes another's files as its layers */
+int vfs_fstype_user(const char *t)
+{
+	static const char *const ok[] = { "tmpfs", "ramfs", "proc", "sysfs", "devpts", "mqueue" };
+	for (unsigned i = 0; i < sizeof ok / sizeof ok[0]; i++) if (!strcmp(t, ok[i])) return 1;
+	return 0;
+}
+
+/* May the caller change m: it is in its table, or it is one it made and has not put anywhere */
+static int mount_is_ours(const vfs_mount_t *m)
+{
+	return vfs_mount_trusted() || m->ns == current_mnt_ns() || (m->detached && m->clone_user && m->clone_user == mount_user_id());
+}
+
+/* Mounts of a less trusted table do not keep a file or directory from being removed (Linux
+ * detach_mounts). While the filesystem is asked, those that show it (a bind) show an empty
+ * nothing nobody may open; when it is gone they go on so, covering what they covered, and those
+ * that lay on it come off; when it stays, all is as it was. */
+static vfs_dentry_t *nothing[2];                /* a file, a directory */
+static vfs_inode_t *nothing_lookup(vfs_inode_t *dir, const char *name) { (void)dir; (void)name; return NULL; }
+static int nothing_readdir(vfs_inode_t *dir, uint32_t i, vfs_dirent_t *out) { (void)dir; (void)i; (void)out; return -1; }
+static int nothing_setattr(vfs_inode_t *in, const vfs_iattr_t *a) { (void)in; (void)a; return -EPERM; }
+static vfs_iops_t nothing_iops = { .lookup = nothing_lookup, .readdir = nothing_readdir, .setattr = nothing_setattr };
+static vfs_fops_t nothing_fops;
+
+/* before the first less trusted table */
+static int nothing_make(void)
+{
+	static mutex_t one = MUTEX_INIT;
+	mutex_lock(&one);
+	for (int k = 0; k < 2; k++) {
+		vfs_inode_t *in = nothing[k] ? NULL : kmalloc(sizeof(*in));
+		if (nothing[k] || !in) continue;
+		memset(in, 0, sizeof(*in));
+		*in = (vfs_inode_t){ .ino = 1, .mode = k ? S_IFDIR : S_IFREG, .nlink = 1, .refcount = 1, .cached = 1, .iops = &nothing_iops, .fops = &nothing_fops };
+		nothing[k] = vfs_dentry_create(NULL, "/", in);
+		if (!nothing[k]) kfree(in);
+	}
+	mutex_unlock(&one);
+	return nothing[0] && nothing[1];
+}
+
+/* Is m of a table less trusted than the caller's, or of none at all (tied, or made by such a one)? */
+static int mount_stranger(const vfs_mount_t *m)
+{
+	const user_namespace_t *mine = current_mnt_ns()->owner ? current_mnt_ns()->owner : &init_user_ns;
+	if (m->tied) return 1;
+	while (!m->ns && m->parent) m = m->parent;
+	if (!m->ns) return m->clone_user && m->clone_user != mount_user_id();
+	return m->ns->owner && m->ns->owner != &init_user_ns && m->ns->owner != mine;
+}
+
+/* The next mount after o that shows d (*shows 1) or whose parent has one lying on d (0). sb_mounts_lock */
+static vfs_mount_t *mount_of(vfs_mount_t *o, uint32_t sdev, const vfs_dentry_t *d, int *shows)
+{
+	for (; o; o = o->sb_next) {
+		if (o->sdev != sdev) continue;
+		if (mnt_top(o) == d && !o->shows_nothing && o->pin_root && (!o->left || o->tied)) { *shows = 1; return o; }
+		vfs_mount_t *k = mnt_on(o, d);
+		if (k) { *shows = 0; return k; }
+	}
+	return NULL;
+}
+
+/* May c go, pinned as it is? Then who shows it shows nothing. Caller holds vfs_lock. */
+static int strangers_hide(vfs_dentry_t *c, uint32_t sdev)
+{
+	uint32_t n = 0;
+	int shows, ok = sdev && c->inode && nothing[0] && nothing[1];
+	uint64_t f = spin_lock_irq(&sb_mounts_lock);
+	for (int pass = 0; pass < 2 && ok; pass++) {
+		for (vfs_mount_t *o = sb_mounts[sdev % SB_MOUNTS_N]; o && ok; o = o->sb_next) {
+			if (o->sdev != sdev) continue;
+			shows = o->root == c && o->pin_root && (!o->left || o->tied);
+			vfs_mount_t *k = mnt_on(o, c);
+			if (pass) {
+				if (shows) { o->was_root = c; o->root = nothing[S_ISDIR(c->inode->mode) != 0]; }
+				continue;
+			}
+			if ((shows && (!mount_stranger(o) || (!o->parent && o->ns))) || (k && !mount_stranger(k))) ok = 0;
+			n += (uint32_t)shows + (k != NULL);
+		}
+		if (n != (uint32_t)c->pins) ok = 0;       /* something else holds it, a mount under way */
+	}
+	spin_unlock_irq(&sb_mounts_lock, f);
+	return ok;
+}
+/* It is gone, or it stays. Caller holds vfs_lock and frees *gone after it. */
+static void strangers_settle(vfs_dentry_t *c, uint32_t sdev, int is_gone, vfs_mount_t **gone)
+{
+	if (!sdev || !c->pins) return;
+	if (!is_gone) {
+		uint64_t f = spin_lock_irq(&sb_mounts_lock);
+		for (vfs_mount_t *o = sb_mounts[sdev % SB_MOUNTS_N]; o; o = o->sb_next)
+			if (o->sdev == sdev && o->was_root == c) { o->root = c; o->was_root = NULL; }
+		spin_unlock_irq(&sb_mounts_lock, f);
+		return;
+	}
+	for (;;) {
+		int shows = 0;
+		uint64_t f = spin_lock_irq(&sb_mounts_lock);
+		vfs_mount_t *m = mount_of(sb_mounts[sdev % SB_MOUNTS_N], sdev, c, &shows);
+		spin_unlock_irq(&sb_mounts_lock, f);
+		if (!m) return;
+		if (shows) { m->shows_nothing = 1; continue; }
+		mnt_namespace_t *ns = m->ns;
+		if (m->tied) {
+			mnt_unhang(m);
+			mnt_root_unpin(m);
+			m->tied = 0;
+			/* the chain it is in frees it, unless that has been gone through */
+			if (--m->files == 0 && m->gone) { m->next = *gone; *gone = m; }
+		} else {
+			mnt_take_tree(m, 0, 1, gone);
+		}
+		if (ns) vfs_mounts_changed_in(ns);
+	}
+}
+
+static unsigned long atime_kind(unsigned long fl) { return fl & (MS_NOATIME | MS_STRICTATIME | MS_NODIRATIME); }
+/* do the flags want keep all that is locked on m? (Linux can_change_locked_flags) */
+static int flags_allowed(const vfs_mount_t *m, unsigned long want)
+{
+	if (m->lock_flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC) & ~want) return 0;
+	return !(m->lock_flags & MS_NOATIME) || atime_kind(want) == atime_kind(m->flags);
+}
+
+/* Would a copy of the tree at dir show what a locked mount hides, or is dir not the caller's to
+ * show? 0 or -errno. Caller holds vfs_lock. */
+static int copy_refused(const vfs_mount_t *m, const vfs_dentry_t *dir, int rec)
+{
+	if (dir->parent && !dir->pprev) return -ENOENT;           /* its name is gone, or about to: nothing would keep the inode */
+	if (!mount_is_ours(m)) return -EINVAL;
+	for (const vfs_mount_t *k = m->kids; k; ) {
+		int in = k->parent != m || mnt_dir_below(k->mountpoint, dir);
+		if (in && k->locked && !rec) return -EINVAL;
+		if (in && k->locked && k->unbindable) return -EPERM;
+		k = !rec || !in ? k->kid_next : mnt_next(k, m);
+		if (!rec) continue;
+	}
+	return 0;
+}
+
+/* A new proc or sysfs shows the whole of it: only to who sees the whole of one already, not one
+ * with parts covered or read-only, whose locks the new one gets (Linux mount_too_revealing).
+ * What lies on an empty directory covers nothing. 0 or -EPERM */
+static int mount_reveals(vfs_mount_t *new)
+{
+	enum { KIDS = 64 };
+	if (vfs_mount_trusted() || (strcmp(new->fstype, "proc") && strcmp(new->fstype, "sysfs"))) return 0;
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_dentry_t **on = kmalloc(KIDS * sizeof(*on));
+	if (!on) return -ENOMEM;
+	int r = -EPERM;
+	uint32_t after = 0;                      /* the mounts are gone through by ID: the lock is dropped between two */
+	for (;;) {
+		vfs_mount_t *m = NULL;
+		int n = 0;
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		for (vfs_mount_t *o = ns->mounts; o; o = o->next) {
+			if (o->mnt_id <= after || (m && o->mnt_id > m->mnt_id)) continue;
+			if (strcmp(o->fstype, new->fstype) || o->root->parent || !o->root->inode || o->root->inode->iops != new->root->inode->iops) continue;
+			if ((o->lock_flags & MS_RDONLY && !(new->flags & MS_RDONLY)) || atime_kind(o->flags) != atime_kind(new->flags)) continue;
+			m = o;
+		}
+		if (!m) { spin_unlock_irq(&vfs_lock, f); break; }
+		after = m->mnt_id;
+		unsigned long lock = m->lock_flags & (MS_RDONLY | MS_NOATIME);
+		int covered = 0;
+		for (vfs_mount_t *k = m->kids; k; k = k->kid_next) {
+			if (!k->locked) continue;
+			if (n == KIDS || !k->mountpoint->inode || !S_ISDIR(k->mountpoint->inode->mode)) { covered = 1; break; }
+			on[n] = k->mountpoint;
+			on[n++]->pins++;
+		}
+		spin_unlock_irq(&vfs_lock, f);
+		for (int i = 0; i < n; i++) {
+			vfs_inode_t *in = on[i]->inode;
+			vfs_dirent_t de;
+			covered |= !in->iops || !in->iops->readdir || in->iops->readdir(in, 0, &de) >= 0;
+			vfs_dentry_unpin(on[i]);
+		}
+		if (covered) continue;
+		new->lock_flags |= lock;
+		r = 0;
+		break;
+	}
+	kfree(on);
+	return r;
+}
+
 mnt_namespace_t *current_mnt_ns(void)
 {
 	process_t *p = task_current();
@@ -3568,7 +3790,9 @@ vfs_mount_t *vfs_mount_dup_locked(vfs_mount_t *m, vfs_dentry_t *root, uint32_t i
 	nm->mnt_id = id ? id : __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
 	if (nm->get_sb) nm->get_sb(nm->priv);
 	if (nm->bdev) block_fs_get(nm->bdev);
-	if (nm->pin_root) root->pins++;
+	if (root != m->root) nm->was_root = NULL;            /* else the copy is one more that shows, or showed, the same */
+	nm->shows_nothing = nm->was_root && m->shows_nothing;
+	if (nm->pin_root) mnt_top(nm)->pins++;
 	nm->next = nm->prev = nm->parent = nm->hash_next = NULL;
 	nm->kids = nm->kid_last = nm->kid_next = nm->kid_prev = NULL;
 	nm->ns = NULL;
@@ -3576,6 +3800,8 @@ vfs_mount_t *vfs_mount_dup_locked(vfs_mount_t *m, vfs_dentry_t *root, uint32_t i
 	nm->files = nm->writers = nm->ctx_holds = nm->prop_event = 0;
 	nm->gone = nm->left = nm->leaving = nm->detached = nm->expire_mark = nm->sb_keep = nm->unbindable = 0;
 	nm->prop_group = nm->prop_master = 0;
+	nm->tied = 0;
+	nm->clone_user = 0;
 	mnt_prop_join(nm, m);
 	mount_sb_link(nm, m);
 	return nm;
@@ -3588,6 +3814,7 @@ static void mounts_free(vfs_mount_t *gone);
 mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner)
 {
 	if (!old) old = &init_mnt_ns;
+	if (owner && owner != &init_user_ns && !nothing_make()) return NULL;
 	mnt_namespace_t *ns = kmalloc(sizeof(*ns));
 	if (!ns) return NULL;
 	memset(ns, 0, sizeof(*ns));
@@ -3607,6 +3834,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 		if (!m->twin) break;
 		m->twin->unbindable = m->unbindable;
 		if (to_slave && m->prop_group) mnt_prop_change(m->twin, MS_SLAVE);
+		if (to_slave) mnt_lock_tree(m->twin);   /* alone yet: its flags; that it stays comes below */
 		m->twin->next = all;
 		all = m->twin;
 	}
@@ -3619,6 +3847,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 	for (vfs_mount_t *m = whole ? old->oldest : NULL; m; m = m->prev)
 		if (m->parent) mnt_hang(m->twin, (vfs_place_t){ m->parent->twin, m->mountpoint });
 	ns->top = whole && old->top ? old->top->twin : NULL;
+	if (to_slave && ns->top) mnt_lock_tree(ns->top);
 	if (whole) mnt_ns_link(ns);
 	spin_unlock_irq(&vfs_lock, f);
 	if (whole) return ns;
@@ -3636,7 +3865,7 @@ static void mount_freed(struct vfs_deferred *d)
 /* The entry is in no table, and no file is open through it: its hold on the filesystem
  * goes. One that does not count its mounts goes with the last of them. A walk that was in
  * the mount may look at the entry until its call ends. */
-static void mount_release(vfs_mount_t *m)
+static void mount_release_one(vfs_mount_t *m)
 {
 	if (m->sb_keep) return;
 	int sdev_gone, last = mount_sb_unlink(m, &sdev_gone);
@@ -3645,6 +3874,22 @@ static void mount_release(vfs_mount_t *m)
 	if (m->bdev) block_fs_put(m->bdev);
 	m->defer.fn = mount_freed;
 	vfs_defer(&m->defer);
+}
+
+/* m, and what was tied to it and has no file open through it either */
+static void mount_release(vfs_mount_t *m)
+{
+	m->next = NULL;
+	while (m) {
+		vfs_mount_t *rest = m->next;
+		if (m->kids) {
+			uint64_t f = spin_lock_irq(&vfs_lock);
+			mnt_untie(m, &rest);
+			spin_unlock_irq(&vfs_lock, f);
+		}
+		mount_release_one(m);
+		m = rest;
+	}
 }
 
 /* The entries, out of their table, and their holds on what they show. A file opened
@@ -3696,10 +3941,12 @@ void mnt_ns_put(mnt_namespace_t *ns)
  * namespace's is that one's), with its copies at the peers and slaves of the mount there:
  * all of it, or none: -EINVAL, -ENOMEM, or -ENOSPC. moved: it is in the table
  * already. Caller holds vfs_lock, and frees *gone after it. */
+static const user_namespace_t *owner_of(const mnt_namespace_t *ns) { return ns->owner ? ns->owner : &init_user_ns; }
 static int mount_graft(mnt_namespace_t *ns, vfs_mount_t *tree, vfs_place_t at, int moved, vfs_mount_t **gone)
 {
 	at = mnt_top_at(at);
 	if (!at.m || at.m->ns != ns) return -EINVAL;
+	if (at.d->parent && !at.d->pprev) return -ENOENT;         /* removed meanwhile */
 	uint32_t n = 0;
 	for (vfs_mount_t *m = moved ? NULL : tree; m; m = mnt_next(m, tree)) n++;
 	if (n > MNT_NS_MAX - mnt_ns_filled(ns)) return -ENOSPC;
@@ -3716,6 +3963,7 @@ static int mount_graft(mnt_namespace_t *ns, vfs_mount_t *tree, vfs_place_t at, i
 		mnt_namespace_t *to = c->prop_to->ns;
 		mnt_table_add(to, c);   /* before what it slides under is on it, which is there already */
 		mnt_hang(c, (vfs_place_t){ c->prop_to, at.d });
+		if (owner_of(to) != owner_of(ns)) mnt_lock_tree(c);
 		vfs_mounts_changed_in(to);
 	}
 	return 0;
@@ -3798,6 +4046,11 @@ static vfs_mount_t *mount_alloc(const char *fstype, void *data, unsigned long fl
 	}
 	mnt->bdev = bd;
 	mount_sb_link(mnt, NULL);
+	/* made by one who is nobody outside: its device files are none, for good. A devpts has only its own */
+	if (!vfs_mount_trusted() && (mnt->sb_user = mount_user_id()) && strcmp(mnt->fstype, "devpts")) {
+		mnt->flags |= MS_NODEV;
+		mnt->lock_flags = MS_NODEV;
+	}
 	return mnt;
 }
 
@@ -3846,8 +4099,9 @@ int vfs_mount_opts(const char *path, const char *fstype, void *data, unsigned lo
 	if (!mnt) return err;
 
 	mnt_namespace_t *mns = current_mnt_ns();
+	int r = root_dentry ? mount_reveals(mnt) : 0;
+	if (r) { mount_free(mnt); return r; }
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	int r = 0;
 	if (!root_dentry) {
 		mnt->sb_keep = 1;
 		root_dentry = mnt->root;   /* the boot's first; a later one on "/" lies on what is there, as anywhere */
@@ -3912,8 +4166,11 @@ int vfs_bind(mnt_namespace_t *ns, vfs_place_t on, vfs_place_t of, unsigned long 
 	uint32_t n = MNT_NS_MAX - mnt_ns_filled(ns);
 	int r = -EINVAL;
 	/* a mount that was taken away meanwhile is about to go, and shows nothing below it */
-	vfs_mount_t *m = !of.m || of.m->left ? NULL : mnt_copy_tree(of.m, of.d, rec, &n, &gone);
-	if (m) {
+	int no = of.m && !of.m->left ? copy_refused(of.m, of.d, rec) : 0;
+	vfs_mount_t *m = no || !of.m || of.m->left ? NULL : mnt_copy_tree(of.m, of.d, rec, &n, &gone);
+	if (no) r = no;
+	else if (m) {
+		m->locked = 0;
 		if (flags != VFS_BIND_AS_SOURCE) m->flags = flags | (m->ro_lock ? MS_RDONLY : 0);
 		r = mount_graft(ns, m, on, 0, &gone);
 		if (r) mnt_take_tree(m, 0, 0, &gone);
@@ -3935,7 +4192,7 @@ static vfs_mount_t *mount_at(vfs_place_t at)
  * parent stays: its peers' copies could not follow (Linux do_move_mount). */
 static int move_refused(const mnt_namespace_t *ns, const vfs_mount_t *m, vfs_place_t to)
 {
-	if (!m || m->ns != ns || !m->parent) return -EINVAL;   /* what all others lie on does not move */
+	if (!m || m->ns != ns || !m->parent || m->locked) return -EINVAL;   /* what all others lie on does not move */
 	for (const vfs_mount_t *t = to.m; t; t = t->parent)
 		if (t == m) return -ELOOP;
 	return m->parent->prop_group ? -EINVAL : 0;
@@ -4005,7 +4262,9 @@ vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned lon
 	vfs_mount_t *m = mount_alloc(fstype, data, flags, source, opts, err);
 	if (!m) return NULL;
 	if (!m->root) { mount_release(m); *err = -EINVAL; return NULL; }
+	if ((*err = mount_reveals(m))) { mount_free(m); return NULL; }
 	m->detached = 1;
+	m->clone_user = mount_user_id();
 	return m;
 }
 
@@ -4017,11 +4276,11 @@ static vfs_mount_t *clone_detached(vfs_place_t of, int rec, int *err)
 	uint32_t n = MNT_NS_MAX;
 	*err = -EINVAL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	if (of.m && !of.m->left) {
+	if (of.m && !of.m->left && !(*err = copy_refused(of.m, of.d, rec))) {
 		m = mnt_copy_tree(of.m, of.d, rec, &n, &gone);
 		*err = m ? 0 : n ? -ENOMEM : -ENOSPC;
 	}
-	if (m) m->detached = 1;
+	if (m) { m->detached = 1; m->locked = 0; m->clone_user = mount_user_id(); }
 	spin_unlock_irq(&vfs_lock, f);
 	mounts_free(gone);
 	return m;
@@ -4120,7 +4379,7 @@ int vfs_mount_attach(vfs_mount_t *m, const char *target)
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	int r = !to.d->inode ? -ENOENT : m->left ? -EINVAL   /* attached and unmounted meanwhile */
 	      : S_ISDIR(m->root->inode->mode) != S_ISDIR(to.d->inode->mode) ? -EINVAL
-	      : !m->detached ? -EINVAL
+	      : !m->detached || !mount_is_ours(m) ? -EINVAL
 	      : mount_graft(ns, m, to, 0, &gone);
 	if (!r) m->detached = 0;
 	vfs_dentry_unpin_locked(to.d);
@@ -4147,7 +4406,7 @@ vfs_mount_t *vfs_mount_rooted(const char *path)
 int vfs_mount_remount_opts(vfs_mount_t *m, const char *opts)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	int r = m->remount_sb && !m->left ? m->remount_sb(m->priv, opts) : 0;   /* unmounted: nothing shows it */
+	int r = !vfs_mount_sb_mine(m) ? -EPERM : m->remount_sb && !m->left ? m->remount_sb(m->priv, opts) : 0;   /* unmounted: nothing shows it */
 	spin_unlock_irq(&vfs_lock, f);
 	return r;
 }
@@ -4155,9 +4414,11 @@ int vfs_mount_remount_opts(vfs_mount_t *m, const char *opts)
 int vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	if ((set & MS_RDONLY) && !(m->flags & MS_RDONLY) && __atomic_load_n(&m->writers, __ATOMIC_ACQUIRE)) {
+	int no = !mount_is_ours(m) ? -EINVAL : !flags_allowed(m, (m->flags & ~clr) | set) ? -EPERM
+	       : (set & MS_RDONLY) && !(m->flags & MS_RDONLY) && __atomic_load_n(&m->writers, __ATOMIC_ACQUIRE) ? -EBUSY : 0;
+	if (no) {
 		spin_unlock_irq(&vfs_lock, f);
-		return -EBUSY;
+		return no;
 	}
 	m->flags = (m->flags & ~clr) | set | (m->ro_lock ? MS_RDONLY : 0);
 	spin_unlock_irq(&vfs_lock, f);
@@ -4170,6 +4431,9 @@ int vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long c
 {
 	int busy = 0;
 	uint64_t f = spin_lock_irq(&vfs_lock);
+	int no = mount_is_ours(m) ? 0 : -EINVAL;
+	for (vfs_mount_t *o = no ? NULL : m; o; o = mnt_next(o, m)) if (!flags_allowed(o, (o->flags & ~clr) | set)) no = -EPERM;
+	if (no) { spin_unlock_irq(&vfs_lock, f); return no; }
 	for (vfs_mount_t *o = m; o && (set & MS_RDONLY); o = mnt_next(o, m))
 		busy |= !(o->flags & MS_RDONLY) && __atomic_load_n(&o->writers, __ATOMIC_ACQUIRE);
 	for (vfs_mount_t *o = busy ? NULL : m; o; o = mnt_next(o, m))
@@ -4197,6 +4461,7 @@ static int pivot_check(vfs_file_t *fnew, vfs_file_t *fold, vfs_mount_t **rootp)
 	if (!root.m || !new || !old || root.m->ns != ns || new->ns != ns || old->ns != ns) ;
 	else if (new->prop_group || (new->parent && new->parent->prop_group) ||
 	         (root.m->parent && root.m->parent->prop_group) || (old_is && old->prop_group)) ;
+	else if (new->locked) ;
 	else if (new == root.m || old == root.m) r = -EBUSY;
 	else if (new_is && root.d == root.m->root) r = 0;
 	spin_unlock_irq(&vfs_lock, f);
@@ -4225,6 +4490,10 @@ static int pivot_move(vfs_mount_t *new, vfs_mount_t *root, vfs_place_t put_old)
 		spin_unlock_irq(&vfs_lock, f);
 		return removed ? -ENOENT : -EINVAL;
 	}
+	if (new->locked) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }
+	/* what kept the root where it was keeps the new one there (Linux pivot_root) */
+	new->locked = root->locked;
+	root->locked = 0;
 	const vfs_place_t was = { root->parent, root->mountpoint };
 	if (was.m) was.d->pins++;
 	mnt_unhang(new);
@@ -4726,6 +4995,10 @@ int vfs_remount(const char *path, unsigned long flags, const char *opts)
 	/* Linux do_remount: the path must be a mount's root, not a directory
 	 * inside one (LTP mount02 remounted a plain folder) */
 	vfs_mount_t *m = mount_at(at);
+	unsigned long want = !m ? 0 : flags & MS_ATIME_MASK ? mnt_flags_of(flags) : (flags & MS_KEPT & ~MS_ATIME_MASK) | (m->flags & MS_ATIME_MASK);
+	if (m && !(flags & MS_BIND) && !vfs_mount_sb_mine(m)) { spin_unlock_irq(&vfs_lock, f); return -EPERM; }
+	if (m && !mount_is_ours(m)) m = NULL;
+	if (m && !flags_allowed(m, want)) { spin_unlock_irq(&vfs_lock, f); return -EPERM; }
 	if (m && m->ro_lock == MNT_RO_FS && !(flags & (MS_RDONLY | MS_BIND))) {
 		spin_unlock_irq(&vfs_lock, f);
 		return -EROFS;
@@ -4749,8 +5022,7 @@ int vfs_remount(const char *path, unsigned long flags, const char *opts)
 	}
 	/* as Linux do_remount: what the mount keeps of the flags, the atime ones
 	 * left as they were when none is given */
-	if (m) m->flags = (flags & MS_ATIME_MASK ? mnt_flags_of(flags) : (flags & MS_KEPT & ~MS_ATIME_MASK) | (m->flags & MS_ATIME_MASK))
-	                | (m->ro_lock ? MS_RDONLY : 0);
+	if (m) m->flags = want | (m->ro_lock ? MS_RDONLY : 0);
 	int rest = m && (flags & MS_RDONLY) && !(flags & MS_BIND);
 	if (rest) m->files++;   /* held: a umount is EBUSY meanwhile */
 	spin_unlock_irq(&vfs_lock, f);
@@ -4841,7 +5113,7 @@ static int umount_one(const char *path, int detach, int expire)
 	vfs_mount_t *gone = NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_mount_t *m = mount_at(at);
-	int r = !m || m->ns != ns ? -EINVAL : !m->parent ? -EBUSY : 0;
+	int r = !m || m->ns != ns || m->locked ? -EINVAL : !m->parent ? -EBUSY : 0;
 	if (!r && !detach && (m->kids || m->files > m->ctx_holds)) r = -EBUSY;
 	/* what busy() counts is the whole filesystem's, mapped pages too, open through any
 	 * entry: asked when this is the last */
@@ -4868,6 +5140,7 @@ int vfs_mount_set_propagation(const char *path, unsigned long type, int rec)
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_mount_t *m = mount_at(at);
+	if (m && !mount_is_ours(m)) m = NULL;
 	if (m && rec) mnt_prop_change_tree(m, type);
 	else if (m) mnt_prop_change(m, type);
 	spin_unlock_irq(&vfs_lock, f);
@@ -4882,7 +5155,8 @@ void vfs_mount_set_propagation_of(vfs_mount_t *m, unsigned long type, int rec)
 {
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	if (rec) mnt_prop_change_tree(m, type);
+	if (!mount_is_ours(m)) ;
+	else if (rec) mnt_prop_change_tree(m, type);
 	else mnt_prop_change(m, type);
 	spin_unlock_irq(&vfs_lock, f);
 	vfs_mounts_changed_in(ns);
@@ -5643,11 +5917,12 @@ static int open_path(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
 	return r;
 }
 
-int vfs_open_dir(const char *path, vfs_file_t **fp)
+int vfs_open_place(const char *path, int flags, vfs_file_t **fp)
 {
 	process_t *p = task_current();
-	return open_path(fp, task_fsuid(p), task_fsgid(p), 0, path, O_PATH | O_DIRECTORY, 0);
+	return open_path(fp, task_fsuid(p), task_fsgid(p), 0, path, O_PATH | flags, 0);
 }
+int vfs_open_dir(const char *path, vfs_file_t **fp) { return vfs_open_place(path, O_DIRECTORY, fp); }
 
 /* ── openat2(2) with RESOLVE_ limits ─────────────────────────
  * The path is taken a name at a time, each opened in the directory held before it and
@@ -7645,12 +7920,16 @@ static void names_move(vfs_dentry_t *list, vfs_dentry_t *dir, const char *name)
 static void rename_settle(name_turn_t *from, const char *on, name_turn_t *to, const char *nn, int xchg)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *gone = NULL;
+	for (vfs_dentry_t *d = to->out; d; d = d->next) strangers_settle(d, to->sdev, !xchg, &gone);
+	for (vfs_dentry_t *d = from->out; d; d = d->next) strangers_settle(d, from->sdev, 0, &gone);
 	names_move(to->out, xchg ? from->dir : NULL, on);
 	names_move(from->out, to->dir, nn);
 	to->out = from->out = NULL;
 	names_settle_locked(to, 0);
 	names_settle_locked(from, 0);
 	spin_unlock_irq(&vfs_lock, f);
+	mounts_free(gone);
 }
 
 /* What a path is called, canonical, to kfree; NULL: no memory */

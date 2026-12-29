@@ -1060,7 +1060,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	int on_dir = S_ISDIR(mpd->inode->mode);   /* now: the next walk may take mpd's place */
 	/* the names first, then the flags, then the right: Linux's order */
 	if (flags & MS_NOUSER) return -EINVAL;
-	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	if (!vfs_may_mount()) return -EPERM;
 	/* Landlock: a confined task changes no mount (one over an allowed path
 	 * would bring any tree there), as Linux's hook_sb_mount */
 	if (task_current()->landlock) return -EPERM;
@@ -1121,6 +1121,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	 * mount it was told was made, failed with a protocol error. */
 	int props = vfs_fstype_props(kfstype);
 	if (props < 0) return props;
+	if (!vfs_mount_trusted() && !vfs_fstype_user(kfstype)) return -EPERM;
 	if (props & FS_ON_DISK) return mount_block_fs(source, ktarget, kfstype, mflags, opts, on_dir);
 
 	/* the source as given, Linux's mnt_devname: "tmpfs", "overlay"; none given is "none" */
@@ -1182,7 +1183,7 @@ static long sys_umount2(const char *target, int flags)
 static long umount2_path(process_t *me, const char *kpath, int flags)
 {
 	if (!vfs_dentry_resolve(kpath)) return me->walk_denied ? -EACCES : -ENOENT;
-	if (!capable_task(me, CAP_SYS_ADMIN)) return -EPERM;
+	if (!vfs_may_mount()) return -EPERM;
 	/* UMOUNT_NOFOLLOW: a symlink names itself, never a mountpoint (LTP umount2_02) */
 	vfs_stat_t st;
 	if ((flags & UMOUNT_NOFOLLOW) && vfs_lstat(kpath, &st) == 0 && S_ISLNK(st.mode)) return -EINVAL;

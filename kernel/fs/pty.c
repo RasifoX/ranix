@@ -142,6 +142,7 @@ typedef struct {
 	int          pkt;        /* TIOCPKT: master reads start with a control byte */
 	uint8_t      pkt_ctrl;   /* TIOCPKT_* status not yet read by the master */
 	tty_line_t   sline, mline;   /* the slave's and the master's line discipline */
+	const void *instance;    /* the devpts its master was opened in (devfs.c), NULL: the machine's */
 } pty_t;
 
 static pty_t     *ptys[PTY_LIMIT];     /* made on first use, kept (see PTY_LIMIT) */
@@ -747,9 +748,18 @@ static void pty_release_locked(pty_t *p)
 /* The lowest free number, as Linux's devpts gives it; a number never used before
  * gets its pair and its /dev/pts node here, outside the spinlock. ENOSPC past
  * kernel.pty.max, as Linux. */
+int pty_of_instance(dev_t rdev, const void *inst)
+{
+	int yes = 0;
+	uint64_t f = spin_lock_irq(&pool_lock);
+	for (int i = 0; i < PTY_LIMIT && !yes; i++) yes = ptys[i] && ptys[i]->in_use && pts_rdev(i) == rdev && ptys[i]->instance == inst;
+	spin_unlock_irq(&pool_lock, f);
+	return yes;
+}
+
 static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
-	(void)inode; (void)flags;
+	(void)flags;
 	mutex_lock(&ptmx_mutex);
 	uint64_t f = spin_lock_irq(&pool_lock);
 	int i, lim = pty_max;
@@ -801,6 +811,7 @@ static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 	}
 	void *drop[2];
 	pty_reset(p, i, drop);
+	p->instance = inode ? inode->i_sb : NULL;
 	pty_nr++;
 	devfs_node_set_hidden(pts_nodes[i], 0);
 	spin_unlock_irq(&pool_lock, f);

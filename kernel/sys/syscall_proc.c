@@ -133,7 +133,10 @@ static long sys_unshare(unsigned long flags)
 	}
 	user_namespace_t *user = NULL;
 	mnt_namespace_t *mnt = NULL;
-	if ((flags & CLONE_NEWUSER) && !(user = user_ns_create_child(p))) return -ENOMEM;
+	if ((flags & CLONE_NEWUSER) && !(user = user_ns_create_child(p))) {
+		int e = user_ns_may_create(p);
+		return e ? e : -ENOMEM;
+	}
 	/* the root and cwd go over with the table: made and entered before anything else changes */
 	if (flags & CLONE_NEWNS) {
 		mnt = mnt_ns_clone(p->mnt_ns, user ? user : p->user_ns);
@@ -3200,7 +3203,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 
 	char exe_real[PROC_NAME_MAX];
 	exec_real_path(img, exe_real);
-	const unsigned long mnt_flags = lead.creds ? lead.prog->mnt_flags : img->mnt_flags;
+	const unsigned long mnt_flags = vfs_exec_flags(lead.creds ? lead.prog : img);
 
 	/* build new address space; an empty file is no program (ENOEXEC) */
 	vfs_stat_t st = {0};

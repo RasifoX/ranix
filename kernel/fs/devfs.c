@@ -472,12 +472,13 @@ static int64_t rtc_to_epoch(const struct rtc_time *r)
 {
 	static const int mdays[] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
 	if (r->tm_mon < 0 || r->tm_mon > 11 || r->tm_mday < 1 || r->tm_mday > 31 || r->tm_hour < 0 ||
-	    r->tm_hour > 23 || r->tm_min < 0 || r->tm_min > 59 || r->tm_sec < 0 || r->tm_sec > 60 || r->tm_year < 70 ||
+	    r->tm_hour > 23 || r->tm_min < 0 || r->tm_min > 59 || r->tm_sec < 0 || r->tm_sec > 59 || r->tm_year < 70 ||
 	    r->tm_year > 9999 - 1900)          /* the loop below goes year by year */
 		return -1;
 	int64_t y = 1900 + (int64_t)r->tm_year, days = 0;
 	for (int64_t k = 1970; k < y; k++) days += (k % 4 == 0 && (k % 100 != 0 || k % 400 == 0)) ? 366 : 365;
 	int leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+	if (r->tm_mday > mdays[r->tm_mon] + (r->tm_mon == 1 && leap)) return -1;
 	for (int m = 0; m < r->tm_mon; m++) days += mdays[m] + (m == 1 && leap ? 1 : 0);
 	days += r->tm_mday - 1;
 	return days * 86400 + r->tm_hour * 3600 + r->tm_min * 60 + r->tm_sec;
@@ -870,13 +871,26 @@ static vfs_inode_t *devfs_subdir_make(const char *subdir_name)
 	return in;
 }
 
+/* A devpts mounted by a less trusted user namespace is one of its own: it has a ptmx, and only the
+ * terminals opened through that. i_sb is the number it goes by, never an address. */
+static const void *pts_instance(const vfs_inode_t *dir) { return dir->i_sb == &devfs_sb ? NULL : dir->i_sb; }
+static vfs_inode_t *pts_ptmx(void *inst)
+{
+	devfs_entry_t *e = devfs_list;
+	while (e && strcmp(e->name, "ptmx")) e = e->next;
+	vfs_inode_t *in = e ? devfs_inode_for(e) : NULL;
+	if (in) in->i_sb = inst;                 /* its open makes the terminal one of them */
+	return in;
+}
+
 static vfs_inode_t *devfs_subdir_lookup(vfs_inode_t *dir, const char *name)
 {
+	if (pts_instance(dir) && !strcmp(name, "ptmx")) return pts_ptmx(dir->i_sb);
 	const char *ref = (const char *)dir->priv;
 	size_t plen = subdir_len(dir), n = strlen(name);
 	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
 		if (strncmp(e->name, ref, plen) || e->name[plen] != '/' || strncmp(e->name + plen + 1, name, n)) continue;
-		if (!e->name[plen + 1 + n]) return e->hidden ? NULL : devfs_inode_for(e);
+		if (!e->name[plen + 1 + n]) return e->hidden || (pts_instance(dir) && !pty_of_instance(e->rdev, pts_instance(dir))) ? NULL : devfs_inode_for(e);
 		if (e->name[plen + 1 + n] != '/') continue;
 		vfs_inode_t *in = devfs_subdir_make(e->name);
 		uint64_t deep = dir->ino >= DEVFS_SUBDIR_INO && dir->ino < DEVFS_SUBDIR_INO + DEVFS_DEPTH_MAX ? dir->ino + 1 : DEVFS_SUBDIR_INO + 1;
@@ -899,10 +913,18 @@ static int devfs_subdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	const char *ref = (const char *)dir->priv;
 	size_t plen = subdir_len(dir);
 	uint32_t count = 0;
+	if (pts_instance(dir) && count++ == idx) {
+		out->ino = 2;
+		out->mode = S_IFCHR | 0666;
+		out->next_off = idx + 1;
+		memcpy(out->name, "ptmx", 5);
+		return 0;
+	}
 	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
 		if (strncmp(e->name, ref, plen) == 0 && e->name[plen] == '/') {
 			const char *shortname = e->name + plen + 1, *slash = strchr(shortname, '/');
 			if (slash ? !subdir_first(e, (size_t)(slash - e->name)) : e->hidden) continue;
+			if (pts_instance(dir) && !pty_of_instance(e->rdev, pts_instance(dir))) continue;
 			if (count == idx && slash) {
 				out->ino      = DEVFS_SUBDIR_INO + 1;
 				out->mode     = S_IFDIR | 0755;
@@ -1404,14 +1426,16 @@ int devfs_mount(vfs_mount_t *mnt, void *data)
 }
 
 /* devpts: the device list's pts/ directory as a filesystem of its own, for
- * `mount -t devpts devpts /dev/pts` (chroots, containers, init scripts). The
- * PTYs are one pool, as with Linux's single devpts instance; its options
- * (gid=, mode=, ptmxmode=) are taken and not applied. */
+ * `mount -t devpts devpts /dev/pts` (chroots, containers, init scripts). The machine's
+ * own mounts share one pool of PTYs, as with Linux's single devpts instance; a less trusted
+ * user namespace gets an instance. Options (gid=, mode=, ptmxmode=) are taken and not applied. */
 static int devpts_mount(vfs_mount_t *mnt, void *data)
 {
+	static uint32_t instances;
 	(void)data;
 	vfs_inode_t *root = devfs_subdir_make("pts/");
 	if (!root) return -1;
+	if (!vfs_mount_trusted()) root->i_sb = (void *)(uintptr_t)(__atomic_add_fetch(&instances, 1, __ATOMIC_RELAXED) * 2u + 1);
 	vfs_dentry_t *d = vfs_dentry_create(NULL, "/", root);
 	if (!d) { kfree(root); return -1; }
 	mnt->root = d;
