@@ -54,10 +54,12 @@
 static struct {
 	volatile uint8_t *mmio;    /* BAR0: registers, GGTT at +8 MiB */
 	int      pipe;
+	int      watched;          /* Gen12 and later: only the beam is read, D.mmio is nobody else's */
 	int      hwcount;          /* the pipe frame counter moves */
 	uint32_t vtotal, vblank_start, vdisplay;
 	uint64_t line_ns;
 	uint32_t hw_last;
+	uint32_t waits, late, began;   /* copies that waited for the blank, those that gave up, the line the last began at */
 	uint32_t fw_surf, fw_stride, fw_ctl;
 	uint32_t want;             /* surface the plane was last pointed at */
 	uint64_t ggtt_base;        /* our window */
@@ -82,7 +84,7 @@ static void ggtt_flush(uint64_t first)
 
 /* ── for the render engine and the PPGTT ── */
 
-volatile uint8_t *intel_mmio(void) { return D.mmio; }
+volatile uint8_t *intel_mmio(void) { return D.watched ? NULL : D.mmio; }
 
 uint64_t intel_scratch_page(void)
 {
@@ -194,13 +196,15 @@ static int vblank(uint32_t *count, uint64_t *since_ns)
 static void wait_vblank_start(void)
 {
 	uint64_t give_up = drm_now_ns() + 50000000ULL;
+	D.waits++;
 	while (drm_now_ns() < give_up) {
 		uint32_t line = rd(PIPEDSL(D.pipe)) & 0x1FFF;
-		if (line >= D.vdisplay && line < D.vtotal) return;
+		if (line >= D.vdisplay && line < D.vtotal) { D.began = line; return; }
 		uint64_t left = (uint64_t)(D.vdisplay > line ? D.vdisplay - line : 0) * D.line_ns;
 		if (left > 2000000) drm_sleep_ms(1);
 		else cpu_relax();
 	}
+	D.late++;
 }
 
 /* point the plane at surf; the hardware latches it at the next vblank */
@@ -312,10 +316,11 @@ static const drm_display_t intel_display = {
 
 /* ── probe ── */
 
-/* The firmware's mode, from the transcoder of the pipe whose plane is on. */
-static int read_mode(struct drm_mode_modeinfo *m)
+/* The firmware's mode, from the transcoder of the pipe whose plane is on. edp: there is a
+ * transcoder of its own for the panel (up to Gen11). */
+static int read_mode(struct drm_mode_modeinfo *m, int edp)
 {
-	uint32_t t = (rd(TRANS_DDI_FUNC_CTL_EDP) & (1u << 31)) ? TRANS_EDP : 0x60000 + (uint32_t)D.pipe * 0x1000;
+	uint32_t t = edp && (rd(TRANS_DDI_FUNC_CTL_EDP) & (1u << 31)) ? TRANS_EDP : 0x60000 + (uint32_t)D.pipe * 0x1000;
 	uint32_t ht = rd(TRANS_HTOTAL(t)), hs = rd(TRANS_HSYNC(t)), vt = rd(TRANS_VTOTAL(t)),
 	         vb = rd(TRANS_VBLANK(t)), vs = rd(TRANS_VSYNC(t));
 	if (!vt) return -1;
@@ -348,6 +353,72 @@ static uint64_t measure_frame(void)
 	return 0;
 }
 
+/* ── Gen12 and later (Tiger, Rocket, Alder, Raptor Lake): only watched ──
+ * The firmware's picture stays as it is and nothing is written, the registers are mapped
+ * read-only: where the beam is and which frame it is in, so that a copy starts in the
+ * vertical blank. Without it the copy ran against a made-up 60 Hz clock and a moving
+ * picture tore. Registers as in Intel's "Alchemist" PRM, volume 2c part 2 (display 13:
+ * PIPE_SCANLINE, PIPE_FRMCNT, TRANS_CONF, TRANS_VTOTAL, TRANS_DDI_FUNC_CTL, PLANE_CTL):
+ * where Gen9 has them, but no transcoder is the panel's own. */
+#define TRANS_CONF_STATE     (1u << 30)
+#define TRANS_DDI_FUNC(p)    (0x60400 + (p) * 0x1000)
+#define DDI_A                1u               /* of bits 30:27: the panel's port */
+#define WATCH_REGS           0x80000
+
+static int watch_debug(char *o, int max)
+{
+	kout_t k;
+	kout_init(&k, o, (size_t)max);
+	kout_s(&k, "watch pipe="); kout_u(&k, (uint64_t)D.pipe);
+	kout_s(&k, " line="); kout_u(&k, rd(PIPEDSL(D.pipe)) & 0x1FFF);
+	kout_s(&k, "/"); kout_u(&k, D.vtotal);
+	kout_s(&k, " frame="); kout_u(&k, rd(PIPE_FRMCOUNT(D.pipe)));
+	kout_s(&k, " timed="); kout_u(&k, D.waits);
+	kout_s(&k, " late="); kout_u(&k, D.late);
+	kout_s(&k, " began="); kout_u(&k, D.began);
+	return (int)k.len;
+}
+
+static drm_display_t watched = {
+	.name = "simpledrm", .desc = "Ranix firmware framebuffer", .sysfs_driver = "platform/drivers/simple-framebuffer",
+	.version_major = 1,
+	.conn_type = DRM_MODE_CONNECTOR_VIRTUAL, .enc_type = DRM_MODE_ENCODER_TMDS,
+	.vblank = vblank, .wait_vblank_start = wait_vblank_start, .debug = watch_debug,
+};
+
+static const drm_display_t *watch_probe(uint64_t bar, uint16_t id, const drm_fw_fb_t *fb,
+                                        struct drm_mode_modeinfo *mode, uint64_t *frame_ns)
+{
+	struct drm_mode_modeinfo m = *mode;
+	D.watched = 1;
+	D.mmio = ioremap(bar, WATCH_REGS, VM_READ | VM_NOCACHE | VM_DEVICE);
+	if (!D.mmio) return NULL;
+	D.pipe = -1;
+	for (int p = 0; p < 4 && D.pipe < 0; p++) {   /* a pipe without power reads as all ones or zeros */
+		uint32_t conf = rd(PIPECONF(p)), plane = rd(PLANE_CTL(p));
+		if (conf != ~0u && (conf & TRANS_CONF_STATE) && plane != ~0u && (plane & PLANE_CTL_ENABLE)) D.pipe = p;
+	}
+	if (D.pipe < 0) goto no;
+	uint32_t trans = 0x60000 + (uint32_t)D.pipe * 0x1000;
+	uint32_t wide = (rd(TRANS_HTOTAL(trans)) & 0x1FFF) + 1;
+	D.vdisplay = (rd(TRANS_VTOTAL(trans)) & 0x1FFF) + 1;
+	if (wide != fb->w || D.vdisplay != fb->h || read_mode(&m, 0) || D.vtotal <= D.vdisplay) goto no;   /* scaled, or not this picture */
+	uint64_t f = measure_frame();
+	if (f < 2000000 || f > 60000000) goto no;     /* the counter does not move */
+	*mode = m;
+	*frame_ns = f;
+	D.hwcount = 1;
+	D.line_ns = f / D.vtotal;
+	if ((rd(TRANS_DDI_FUNC(D.pipe)) >> 27 & 0xF) == DDI_A) watched.conn_type = DRM_MODE_CONNECTOR_eDP;
+	kprintf("drm: intel %04x pipe %c watched, %ux%u, vtotal %u, %u.%03u ms/frame\n", id, 'A' + D.pipe, wide, D.vdisplay,
+	        D.vtotal, (unsigned)(f / 1000000), (unsigned)(f / 1000 % 1000));
+	return &watched;
+no:
+	kprintf("drm: intel %04x: the display's timing is not known, copies are not timed\n", id);
+	D.mmio = NULL;
+	return NULL;
+}
+
 /* GGTT size from GMCH_CTRL.GGMS; our window at its top, every entry on scratch */
 static void ggtt_init(uint8_t b, uint8_t dv, uint8_t fn)
 {
@@ -370,9 +441,11 @@ const drm_display_t *intel_display_probe(const drm_fw_fb_t *fb, struct drm_mode_
 	if (pci_read16(b, dv, fn, PCI_VENDOR_ID) != 0x8086) return NULL;
 	uint16_t id = pci_read16(b, dv, fn, PCI_DEVICE_ID);
 	uint8_t hi = (uint8_t)(id >> 8);
-	if (hi != 0x19 && hi != 0x59 && hi != 0x3E && hi != 0x9B) return NULL;   /* Gen9 display */
+	int gen12 = hi == 0x9A || hi == 0x4C || hi == 0x46 || hi == 0xA7;
+	if (!gen12 && hi != 0x19 && hi != 0x59 && hi != 0x3E && hi != 0x9B) return NULL;   /* Gen9 display */
 	uint64_t bar = (pci_read32(b, dv, fn, PCI_BAR0) & ~0xFULL) | (uint64_t)pci_read32(b, dv, fn, PCI_BAR1) << 32;
 	if (!bar) return NULL;
+	if (gen12) return cmdline_has("ranix.nobeam") ? NULL : watch_probe(bar, id, fb, mode, frame_ns);
 	D.mmio = ioremap(bar, 0x1000000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	if (!D.mmio) return NULL;
 	D.fb = *fb;
@@ -385,7 +458,7 @@ const drm_display_t *intel_display_probe(const drm_fw_fb_t *fb, struct drm_mode_
 	D.fw_surf = rd(PLANE_SURF(D.pipe));
 	D.fw_stride = rd(PLANE_STRIDE(D.pipe));
 	D.want = D.fw_surf & ~0xFFFu;
-	if (read_mode(mode)) return NULL;
+	if (read_mode(mode, 1)) return NULL;
 	uint64_t f = measure_frame();
 	if (f) { D.hwcount = 1; *frame_ns = f; }
 	D.line_ns = *frame_ns / D.vtotal;

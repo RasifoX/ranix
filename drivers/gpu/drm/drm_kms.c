@@ -103,6 +103,7 @@ static struct {
 
 	/* vblank and flips, under drm_ev_lock */
 	uint64_t vbl_seq, vbl_ns, frame_ns;
+	uint64_t copy_ns, copy_max_ns;     /* the last whole copy, and the longest since they were read */
 	drm_pending_t *pending;    /* waiting for a sequence */
 	int       flip_pending;    /* the back end has it, it is not on the screen yet */
 	int       flip_async;      /* it need not wait for a vblank */
@@ -188,6 +189,10 @@ int drm_kms_debug(char *o)
 	kout_s(&k, " pend="); kout_u(&k, (uint64_t)K.flip_pending);
 	kout_s(&k, " wait="); kout_u(&k, (uint64_t)(K.next != NULL));
 	kout_s(&k, " seq="); kout_u(&k, K.vbl_seq);
+	kout_s(&k, " frame_us="); kout_u(&k, K.frame_ns / 1000);
+	kout_s(&k, " copy_us="); kout_u(&k, K.copy_ns / 1000);
+	kout_c(&k, '/'); kout_u(&k, K.copy_max_ns / 1000);
+	K.copy_max_ns = 0;
 	if (K.hw && K.hw->debug) { kout_c(&k, ' '); k.len += (size_t)K.hw->debug(o + k.len, (int)(k.cap - k.len)); }
 	kout_c(&k, '\n');
 	return (int)k.len;
@@ -437,7 +442,13 @@ static void present(int x1, int y1, int x2, int y2)
 	if (K.hw && K.hw->damage) K.hw->damage(NULL, x1, y1, x2, y2);
 }
 
-static void present_all(void) { present(0, 0, (int)K.w, (int)K.h); }
+static void present_all(void)
+{
+	uint64_t t = drm_now_ns();
+	present(0, 0, (int)K.w, (int)K.h);
+	K.copy_ns = drm_now_ns() - t;             /* longer than a frame: the beam overtakes it and the picture tears */
+	if (K.copy_ns > K.copy_max_ns) K.copy_max_ns = K.copy_ns;
+}
 
 /* Wait for the beam to enter vertical blank; a copy started there outruns it. */
 static void wait_vblank_start(void)
