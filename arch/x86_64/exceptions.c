@@ -261,10 +261,11 @@ static int on_this_stack(uint64_t a, uint64_t n)
 /* Soft lockup: a task that has held a CPU in the kernel for seconds without once
  * switching starves everything queued behind it (the kernel is not preemptible).
  * Say where it is, from the interrupted frame, every 5 s while it lasts. */
+struct on { process_t *p; uint64_t sw, since, told; };
+static DEFINE_PER_CPU(struct on, on);
+void softlockup_fresh(void) { this_cpu_ptr(&on)->p = NULL; }      /* a wait that was meant ends: cpu_watch */
 static void softlockup_check(arch_context_t *ctx)
 {
-	struct on { process_t *p; uint64_t sw, since, told; };
-	static DEFINE_PER_CPU(struct on, on);
 	struct on *st = this_cpu_ptr(&on);
 	process_t *p = task_current();
 	if (!p || !p->pid || (ctx->cs & 3)) { st->p = NULL; return; }

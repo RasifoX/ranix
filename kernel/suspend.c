@@ -10,6 +10,8 @@
  *                               returns after the resume
  *   /sys/power/mem_sleep        "[s2idle]", or "[s2idle] deep" with S3 allowed
  *   /sys/power/suspend_stats/   success, fail, last_failed_step (Linux's names)
+ *   /sys/power/pm_test          "[none] core processors devices": Linux's test of a sleep, up to
+ *                               a step and back by itself after 5 s; core is the whole sleep
  *   /sys/power/ranix_last       "kind=s2idle slept_ms=4012 wake=rtc"
  *   /sys/class/rtc/rtc0/wakealarm   "+N", an epoch, or 0 (what rtcwake writes)
  *
@@ -30,6 +32,7 @@
 #include <kernel/device.h>
 #include <kernel/errno.h>
 #include <kernel/hal.h>
+#include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
@@ -40,6 +43,7 @@
 #include <kernel/vfs.h>
 #include <kernel/config.h>
 #include <kernel/watchdog.h>
+#include <kernel/work.h>
 
 /* The arch half; a machine without one (aarch64 for now) offers nothing. */
 __attribute__((weak)) int arch_sleep_deep_ok(void) { return 0; }
@@ -80,6 +84,21 @@ static const char *pm_blocker(void)
 /* ---- the sleep ---- */
 
 static volatile int busy;
+enum { TEST_NONE, TEST_CORE, TEST_PROCESSORS, TEST_DEVICES, TESTS };
+static const char *const tests[TESTS] = { "none", "core", "processors", "devices" };
+static int pm_test;
+#define TEST_NS 5000000000ULL
+uint64_t sleep_limit_ns;            /* the sleep ends by itself after this long (pm_test), 0: never */
+
+/* the CPUs are parked: only this one waits, on purpose */
+static void test_spin(void)
+{
+	uint64_t f = irq_save();
+	cpu_unwatch();
+	for (uint64_t t0 = mono_ns(); mono_ns() - t0 < TEST_NS; ) __asm__ volatile("" ::: "memory");
+	cpu_watch();
+	irq_restore(f);
+}
 static volatile int in_progress;
 static int mem_default = SLEEP_S2IDLE;
 static uint32_t n_success, n_fail;
@@ -146,6 +165,9 @@ int sleep_enter(int kind)
 		err = fail("suspend_devices", -EBUSY);
 		goto out;
 	}
+	/* an alarm whose time came while the machine was awake is none for this sleep */
+	int64_t alarm = rtc_wakealarm_get();
+	if (alarm && alarm < arch_rtc_read()) rtc_wakealarm_set(0);
 	kprintf(KERN_INFO "PM: suspend entry (%s)\n", kind_name(kind));
 
 #if IS_ENABLED(CONFIG_FS_EXT2)
@@ -155,6 +177,7 @@ int sleep_enter(int kind)
 
 	for (i = pm_n - 1; i >= 0; i--) {
 		if (!pm_list[i]->suspend) continue;
+		kprintf(KERN_INFO "PM: suspending %s\n", pm_list[i]->name);
 		int e = pm_list[i]->suspend(kind);
 		if (e) {
 			kprintf(KERN_WARN "PM: %s refused to suspend (%d)\n", pm_list[i]->name, e);
@@ -165,8 +188,18 @@ int sleep_enter(int kind)
 		}
 	}
 
+	if (pm_test == TEST_DEVICES) {
+		kprintf(KERN_INFO "PM: test: devices are suspended, back in 5 s\n");
+		ksleep_ms(5000);
+		for (i = 0; i < pm_n; i++)
+			if (pm_list[i]->resume) pm_list[i]->resume(kind);
+		n_success++;
+		goto out;
+	}
+
 	task_cpus_t old;
 	pin_cpu0(&old);
+	kprintf(KERN_INFO "PM: parking the other CPUs\n");
 	watchdog_sleep();
 	vdso_sleep(1);
 	in_progress = 1;
@@ -178,7 +211,13 @@ int sleep_enter(int kind)
 		err = fail("pin_cpu0", -EBUSY);
 	} else if ((err = arch_sleep_park_cpus(kind)) != 0) {
 		fail("park_cpus", err);
+	} else if (pm_test == TEST_PROCESSORS || (pm_test == TEST_CORE && kind == SLEEP_DEEP)) {   /* S3 ends by no clock of ours */
+		kprintf(KERN_INFO "PM: test: the other CPUs are parked, back in 5 s\n");
+		test_spin();
+		arch_sleep_release_cpus(kind);
 	} else {
+		sleep_limit_ns = pm_test == TEST_CORE ? TEST_NS : 0;
+		kprintf(KERN_INFO "PM: asleep%s\n", sleep_limit_ns ? ", for 5 s as a test" : "");
 		w = arch_sleep_enter(kind, &rb, &ra, &tb, &ta);
 		if (w >= 0) {
 			uint64_t slept = sleep_length_ns(kind, rb, ra, tb, ta);
@@ -207,6 +246,8 @@ int sleep_enter(int kind)
 		kprintf(KERN_INFO "PM: resume from %s, slept %lu ms, wake %s\n", kind_name(kind),
 		        (unsigned long)last_slept_ms, wake_name(w));
 		err = 0;
+	} else if (pm_test && !err) {
+		n_success++;
 	}
 out:
 	__sync_lock_release(&busy);
@@ -215,12 +256,13 @@ out:
 
 /* ---- the files ---- */
 
-enum { N_ROOT = 1, N_STATE, N_MEMSLEEP, N_LAST, N_STATS, N_SUCCESS, N_FAIL, N_STEP,
+enum { N_ROOT = 1, N_STATE, N_MEMSLEEP, N_TEST, N_LAST, N_STATS, N_SUCCESS, N_FAIL, N_STEP,
        N_MAX };
 
 static const struct { int parent; const char *name; uint32_t mode; } nodes[N_MAX] = {
 	[N_STATE]     = { N_ROOT, "state", S_IFREG | 0644 },
 	[N_MEMSLEEP]  = { N_ROOT, "mem_sleep", S_IFREG | 0644 },
+	[N_TEST]      = { N_ROOT, "pm_test", S_IFREG | 0644 },
 	[N_LAST]      = { N_ROOT, "ranix_last", S_IFREG | 0444 },
 	[N_STATS]     = { N_ROOT, "suspend_stats", S_IFDIR | 0555 },
 	[N_SUCCESS]   = { N_STATS, "success", S_IFREG | 0444 },
@@ -295,6 +337,15 @@ static int fill(int id, char *t)
 	switch (id) {
 	case N_STATE:     n = arch_has_sleep() ? put(t, 0, "freeze mem\n") : put(t, 0, "\n"); break;
 	case N_MEMSLEEP:  n = sleep_format_mem_sleep(t, 64, mem_default, arch_sleep_deep_ok()); break;
+	case N_TEST:
+		for (int i = 0; i < TESTS; i++) {
+			if (i) t[n++] = ' ';
+			if (i == pm_test) t[n++] = '[';
+			n = put(t, n, tests[i]);
+			if (i == pm_test) t[n++] = ']';
+		}
+		t[n++] = '\n';
+		break;
 	case N_LAST:
 		if (last_wake < 0) { n = put(t, 0, "none\n"); break; }
 		n = put(t, 0, "kind="); n = put(t, n, kind_name(last_kind));
@@ -324,7 +375,7 @@ static ssize_t pfile_read(vfs_file_t *f, void *buf, size_t len)
 static ssize_t pfile_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	int id = dir_id(f->inode);
-	if (id != N_STATE && id != N_MEMSLEEP) return -EINVAL;
+	if (id != N_STATE && id != N_MEMSLEEP && id != N_TEST) return -EINVAL;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char k[32];
 	size_t n = len < sizeof(k) ? len : sizeof(k);
@@ -334,6 +385,16 @@ static ssize_t pfile_write(vfs_file_t *f, const void *buf, size_t len)
 		if (m < 0 || (m == SLEEP_DEEP && !arch_sleep_deep_ok())) return -EINVAL;
 		mem_default = m;
 		return (ssize_t)len;
+	}
+	if (id == N_TEST) {
+		size_t l = n && k[n - 1] == '\n' ? n - 1 : n;
+		for (int i = 0; i < TESTS; i++)
+			if (strlen(tests[i]) == l && !strncmp(tests[i], k, l)) {
+				if (i && !arch_clock_raw_ns()) return -EOPNOTSUPP;   /* no clock that runs without the tick: it would not end */
+				pm_test = i;
+				return (ssize_t)len;
+			}
+		return -EINVAL;
 	}
 	int kind = sleep_parse_state(k, n, mem_default);
 	if (kind < 0) return kind;
@@ -353,6 +414,13 @@ static int rtc_name(device_t *d, const dev_attr_t *a, char *t, int cap)
 {
 	(void)d; (void)a; (void)cap;
 	return put(t, 0, "rtc_cmos\n");
+}
+
+/* the clock was set from it at the start: udev makes /dev/rtc of the one that says so */
+static int rtc_hctosys(device_t *d, const dev_attr_t *a, char *t, int cap)
+{
+	(void)d; (void)a; (void)cap;
+	return put(t, 0, "1\n");
 }
 
 static int alarm_show(device_t *d, const dev_attr_t *at, char *t, int cap)
@@ -385,6 +453,7 @@ void rtc_class_init(void)
 {
 	static const dev_attr_t attrs[] = {
 		{ .name = "name", .mode = 0444, .show = rtc_name },
+		{ .name = "hctosys", .mode = 0444, .show = rtc_hctosys },
 		{ .name = "wakealarm", .mode = 0644, .show = alarm_show, .store = alarm_store },
 		{ .name = NULL },
 	};

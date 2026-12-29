@@ -79,8 +79,15 @@ static int find_ec_gpe(const uint8_t *d, uint32_t len)
 	return v;
 }
 
-static void power_pressed(void)
+/* From PM1 here, or from the embedded controller (drivers/acpi/ec_events.c). A machine
+ * may tell one press both ways: it counts once. */
+static uint64_t press_again;
+
+void acpi_power_pressed(void)
 {
+	uint64_t now = kernel_ticks;
+	if ((int64_t)(press_again - now) > 0) return;
+	press_again = now + TIMER_HZ / 2;
 	presses++;
 	kprintf(KERN_INFO "acpi: power button\n");
 	input_power_button(1);
@@ -159,6 +166,21 @@ static void elcr_set_level(unsigned irq)
 	elcr_level = (inb(port) & bit) != 0;
 }
 
+/* From legacy mode, where the firmware's SMM handles the events itself, to ACPI mode, where
+ * they wait for the OS: what Linux does at each start. For who answers them all: the SCI
+ * with its flag, and ec_events.c, which runs the methods. 0: it is so now */
+int acpi_take_events(void)
+{
+	if (inw_p(A.pm1a_cnt) & PM1_SCI_EN) return 0;
+	if (!A.smi_cmd || !A.acpi_enable) return -1;
+	kprintf(KERN_INFO "acpi: the firmware's events are for the OS from now on (0x%x to port 0x%x)\n", A.acpi_enable, A.smi_cmd);
+	outb((uint16_t)A.smi_cmd, A.acpi_enable);
+	for (int i = 0; i < 300 && !(inw_p(A.pm1a_cnt) & PM1_SCI_EN); i++) task_sleep_until(kernel_ticks + 2);
+	handed_over = 1;
+	outw_p(pm1_en_port(), (uint16_t)(inw_p(pm1_en_port()) | PM1_PWRBTN));
+	return inw_p(A.pm1a_cnt) & PM1_SCI_EN ? 0 : -1;
+}
+
 static int sci_start(void)
 {
 	if (A.sci_int == 0 || A.sci_int >= 16 || A.sci_int == 2) return -1;
@@ -172,11 +194,7 @@ static int sci_start(void)
 			        "ranix.acpi_enable=1 hands the events to the OS\n");
 			return -1;
 		}
-		kprintf(KERN_WARN "acpi: handing the firmware's events to the OS (ACPI_ENABLE 0x%x to port 0x%x)\n",
-		        A.acpi_enable, A.smi_cmd);
-		outb((uint16_t)A.smi_cmd, A.acpi_enable);
-		for (int i = 0; i < 300 && !(inw_p(A.pm1a_cnt) & PM1_SCI_EN); i++) task_sleep_until(kernel_ticks + 2);
-		handed_over = 1;
+		acpi_take_events();
 	}
 	if (!(inw_p(A.pm1a_cnt) & PM1_SCI_EN)) { kprintf(KERN_WARN "acpi: SCI_EN stays off, no SCI\n"); return -1; }
 	irq_register(0x20 + A.sci_int, sci_handler, "acpi");
@@ -227,7 +245,7 @@ static void acpi_button_thread(void)
 				if (sci_on) backup_presses++;
 			}
 		}
-		if (pressed) power_pressed();
+		if (pressed) acpi_power_pressed();
 	}
 }
 
@@ -240,9 +258,20 @@ static void acpi_button_thread(void)
  * driver does). */
 static uint32_t scis_at_sleep;
 
+__attribute__((weak)) int acpi_ec_woken(void) { return 0; }
+
+/* the press that ended the sleep is no press for the desktop, the other way it may come too */
+static int woken_by_button(void)
+{
+	press_again = kernel_ticks + 3 * TIMER_HZ / 2;
+	return WAKE_POWER;
+}
+
 int acpi_sleep_wake_check(int arm)
 {
-	if (!A.pm1a_evt) return 0;
+	int by_ec = acpi_ec_woken();
+	for (int i = 0; arm && by_ec && i < 16; i++) by_ec = acpi_ec_woken();   /* what waits there is from before */
+	if (!A.pm1a_evt) return !arm && by_ec ? woken_by_button() : 0;
 	if (arm) {
 		outw_p(A.pm1a_evt, PM1_PWRBTN);
 		btn_pending = 0;
@@ -252,8 +281,9 @@ int acpi_sleep_wake_check(int arm)
 	if (btn_pending || (inw_p(A.pm1a_evt) & PM1_PWRBTN)) {
 		outw_p(A.pm1a_evt, PM1_PWRBTN);
 		btn_pending = 0;
-		return WAKE_POWER;
+		return woken_by_button();
 	}
+	if (by_ec) return woken_by_button();
 	if (sci_on && scis != scis_at_sleep) return WAKE_SCI;
 	return 0;
 }

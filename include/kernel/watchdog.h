@@ -70,5 +70,6 @@ int nmi_watchdog_counts(uint32_t *out, int max);
  * with interrupts off. Every such wait goes between the two; a panic's has no end. */
 void cpu_unwatch(void);
 void cpu_watch(void);
+void softlockup_fresh(void);     /* its part for the soft lockup report, this CPU */
 
 #endif

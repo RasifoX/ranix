@@ -21,6 +21,7 @@
 #include <kernel/hal.h>
 #include <asm/mmu.h>
 #include <kernel/fb.h>
+#include <kernel/sleep.h>
 
 #if defined(__x86_64__)
 #define PWM_CTL     0xC8250u
@@ -82,15 +83,19 @@ int backlight_get(void)
 /* Blanked: duty 0, what it was kept. Any key, touch or USB input lights it again
  * from the kernel, so a desktop that dies with the screen off cannot leave it dark. */
 
+static volatile int asleep;              /* a key let go of now does not light it */
+static volatile int light_after;         /* the sleep darkened it */
+
 void backlight_unblank(void)
 {
-	if (blank_duty < 0 || !mmio) return;
+	if (blank_duty < 0 || !mmio || asleep) return;
 	set_duty((uint32_t)blank_duty);
 	blank_duty = -1;
 }
 
 static int backlight_blank(void)
 {
+	light_after = 0;                        /* asked for: dark after the sleep too */
 	if (blank_duty >= 0) return 0;
 	blank_duty = duty_of();
 	set_duty(0);
@@ -155,6 +160,25 @@ static const dev_attr_t attrs[] = {
 static const dev_attr_t *const groups[] = { attrs, NULL };
 static void stays(device_t *d) { (void)d; }
 
+/* A sleeping laptop is dark: with the last picture still lit it looked like one that hangs. */
+static int sleeps(int kind)
+{
+	(void)kind;
+	asleep = 1;
+	if (blank_duty >= 0) return 0;
+	backlight_blank();
+	light_after = 1;
+	return 0;
+}
+static void wakes(int kind)
+{
+	(void)kind;
+	int lit = light_after;
+	asleep = light_after = 0;
+	if (lit) backlight_unblank();
+}
+static pm_ops_t pm = { .name = "backlight", .suspend = sleeps, .resume = wakes };
+
 void backlight_init(void)
 {
 	static device_t dev = { .name = "intel_backlight", .cls = "backlight", .groups = groups, .release = stays };
@@ -167,6 +191,7 @@ void backlight_init(void)
 		return;
 	}
 	if (sysfs_pci_devpath(where, base, sizeof(base)) < 0) return;
+	pm_register(&pm);
 	dev.base = base;
 	device_init(&dev);
 	if (device_add(&dev) == 0) kprintf(KERN_INFO "backlight: intel_backlight, %d%% of %u steps\n", pct, period_of());

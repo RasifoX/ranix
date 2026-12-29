@@ -138,6 +138,7 @@ ACPI_STATUS AcpiOsWritePciConfiguration(ACPI_PCI_ID *id, UINT32 reg, UINT64 v, U
 
 static uint16_t ec_data, ec_ctl;            /* 0: the firmware's ECDT names none */
 int  osl_ec(void) { return ec_ctl != 0; }
+int  osl_ec_get(uint16_t *data, uint16_t *ctl) { *data = ec_data; *ctl = ec_ctl; return ec_ctl != 0; }
 void osl_ec_ports(uint16_t data, uint16_t ctl) { ec_data = data; ec_ctl = ctl; }
 
 static int ec_wait(uint8_t bit, uint8_t want)
@@ -212,7 +213,7 @@ void AcpiOsDeleteLock(ACPI_SPINLOCK l) { kfree(l); }
 ACPI_CPU_FLAGS AcpiOsAcquireLock(ACPI_SPINLOCK l) { (void)l; return 0; }
 void AcpiOsReleaseLock(ACPI_SPINLOCK l, ACPI_CPU_FLAGS f) { (void)l; (void)f; }
 ACPI_THREAD_ID AcpiOsGetThreadId(void) { return 1; }
-ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE t, ACPI_OSD_EXEC_CALLBACK f, void *ctx) { (void)t; (void)f; (void)ctx; return AE_OK; }   /* a Notify: nobody listens */
+ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE t, ACPI_OSD_EXEC_CALLBACK f, void *ctx) { (void)t; f(ctx); return AE_OK; }   /* a Notify: told at once, there is one thread */
 void AcpiOsWaitEventsComplete(void) {}
 
 /* ---- the rest ---- */

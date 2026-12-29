@@ -16,7 +16,8 @@
  *
  * s2idle on the BSP: the 8259 passes only the lines that wake (keyboard, RTC,
  * the SCI); the local timer is masked, or fires once a second when there is no
- * SCI to tell of a button press; lapic_timer_irq does no tick work while
+ * SCI to tell of a button press or an alarm is set (the RTC's interrupt does not
+ * arrive on every machine); lapic_timer_irq does no tick work while
  * sleep_frozen. Each wakeup is looked at: a press, an SCI, a key, the alarm's
  * time. Anything else (a device's MSI) is served and the CPU sleeps again.
  *
@@ -293,6 +294,8 @@ static uint64_t irq_count(uint32_t vec)
 	return irq_stat(vec, 0, &h);
 }
 
+__attribute__((weak)) int acpi_ec_listens(void) { return 0; }
+
 static int s2idle(void)
 {
 	uint8_t m1 = inb(0x21), m2 = inb(0xA1);
@@ -304,20 +307,23 @@ static int s2idle(void)
 	outb(0xA1, w2);
 	acpi_sleep_wake_check(1);
 	uint64_t keys = irq_count(0x21);
-	int poll = sci < 0, w = WAKE_NONE;
+	int poll = sci < 0 || acpi_ec_listens() || alarm_at, w = WAKE_NONE;
 	static volatile int never;
+	uint64_t t0 = arch_clock_raw_ns();
 	sleep_frozen = 1;
 	while (w == WAKE_NONE) {
 		sleep_timer_fired = 0;
-		lapic_sleep_arm(poll ? 1000000000ULL : 0);
+		lapic_sleep_arm(poll || sleep_limit_ns ? 1000000000ULL : 0);
 		arch_idle_deep(&never, 1);              /* sti; mwait (or hlt): back after an interrupt */
 		__asm__ volatile("cli");
+		nmi_watchdog_touch();
 		if ((w = acpi_sleep_wake_check(0))) break;
 		if (irq_count(0x21) != keys) { w = WAKE_KEY; break; }
-		if (rtc_af) {
+		if (rtc_af || (alarm_at && sleep_timer_fired)) {
 			rtc_af = 0;
 			if (alarm_due()) { w = WAKE_RTC; break; }
 		}
+		if (sleep_limit_ns && arch_clock_raw_ns() - t0 >= sleep_limit_ns) { w = WAKE_OTHER; break; }
 		if (!sleep_timer_fired) n_spurious++;
 	}
 	sleep_frozen = 0;
@@ -396,7 +402,8 @@ int arch_sleep_enter(int kind, uint64_t *raw_before, uint64_t *raw_after, int64_
 	if (kind == SLEEP_DEEP && !deep_ok) return -EINVAL;
 	if ((int)arch_get_cpu_ctx()->cpu_id != 0) return -EBUSY;
 	uint64_t f = irq_save();
-	cpu_unwatch();
+	nmi_watchdog_touch();
+	if (kind == SLEEP_DEEP) cpu_unwatch();   /* in s2idle the hang detector stays: it counts only while the CPU runs */
 	lapic_timer_mask();
 	*rtc_before = arch_rtc_read();
 	*raw_before = arch_clock_raw_ns();

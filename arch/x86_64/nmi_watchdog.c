@@ -142,6 +142,7 @@ void cpu_unwatch(void)
 /* Everything is written again: a sleep may have reset the counters and the LVT. */
 void cpu_watch(void)
 {
+	softlockup_fresh();
 	if (!nmiwd_kind) return;
 	struct nmiwd *w = this_cpu_ptr(&nmiwd);
 	if (!w->paused) return;

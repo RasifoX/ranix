@@ -74,6 +74,8 @@ void pm_register(pm_ops_t *ops);
 int  sleep_enter(int kind);             /* 0 after the resume, or -errno */
 int  sleep_in_progress(void);           /* 1 between the parking of the CPUs and their release */
 
+extern uint64_t sleep_limit_ns;         /* the arch side ends the sleep after this long, 0: never (pm_test) */
+
 struct vfs_inode;
 struct vfs_inode *power_sysfs_root(void);     /* /sys/power */
 void rtc_class_init(void);                     /* /sys/class/rtc/rtc0 */

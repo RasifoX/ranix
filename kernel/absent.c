@@ -140,6 +140,7 @@ WEAK int  coredump(process_t *p, int sig, arch_context_t *ctx) { (void)p; (void)
 /* SUSPEND (its processor side: arch/x86_64/absent.c) */
 WEAK struct vfs_inode *power_sysfs_root(void) { return NULL; }
 WEAK void rtc_class_init(void) {}
+WEAK void pm_register(pm_ops_t *ops) { (void)ops; }
 
 /* BLK_DEV_LOOP */
 WEAK void loop_init(void) {}

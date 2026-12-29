@@ -489,6 +489,12 @@ void lapic_sleep_arm(uint64_t ns)
 	lt->set_for = 0;
 	lapic_write(LAPIC_LVT_TIMER, ns ? VEC_LAPIC_TIMER : LVT_MASKED);
 	lapic_write(LAPIC_TIMER_DIV, 0x3);
+	if (ns && tsc_deadline_ok()) {   /* what this CPU's idle has always been ended by */
+		lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER | LVT_TSC_DEADLINE);
+		__asm__ volatile("mfence; lfence" ::: "memory");
+		msr_put(MSR_TSC_DEADLINE, tsc_at_ns(mono_ns() + ns));
+		return;
+	}
 	uint64_t cnt = ns * lapic_cnt_per_ms / 1000000ULL;
 	if (cnt > 0xFFFFFFFFULL) cnt = 0xFFFFFFFFULL;
 	lapic_write(LAPIC_TIMER_INIT, ns ? (uint32_t)(cnt ? cnt : 1) : 0);

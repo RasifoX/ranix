@@ -22,6 +22,7 @@
 #include "osl.h"
 
 #define POLL_MS   15000
+#define EVENT_MS  100                     /* how late the power button may be */
 #define SUPPLIES  6
 #define TRIES     3                       /* then only every 20th time: a method may take a second to fail */
 #define UNKNOWN   0xFFFFFFFFu               /* ACPI's word for it */
@@ -133,6 +134,8 @@ static void ask(supply_t *s)
 }
 
 /* The controller's ports, where the firmware says them before any method runs */
+static const char *ec_path;                 /* the controller's device, by the ECDT */
+
 static void find_ec(void)
 {
 	ACPI_TABLE_HEADER *t;
@@ -140,7 +143,35 @@ static void find_ec(void)
 	const ACPI_TABLE_ECDT *e = (const ACPI_TABLE_ECDT *)t;
 	if (e->Data.SpaceId == ACPI_ADR_SPACE_SYSTEM_IO && e->Control.SpaceId == ACPI_ADR_SPACE_SYSTEM_IO &&
 	    e->Data.Address && e->Data.Address < 0x10000 && e->Control.Address && e->Control.Address < 0x10000)
+	{
 		osl_ec_ports((uint16_t)e->Data.Address, (uint16_t)e->Control.Address);
+		uint32_t n = t->Length - (uint32_t)ACPI_OFFSET(ACPI_TABLE_ECDT, Id);
+		for (uint32_t i = 0; i < n && !ec_path; i++) if (!e->Id[i]) ec_path = (const char *)e->Id;   /* it ends inside the table */
+	}
+}
+
+/* Without an ECDT, as on most laptops: the controller is the device PNP0C09, and the first
+ * two ports it lists are its data and its command port (ACPI specification, 12.11) */
+static ACPI_HANDLE ec_dev;
+
+static ACPI_STATUS port_of(ACPI_RESOURCE *r, void *ctx)
+{
+	uint16_t *p = ctx, at = 0;
+	if (r->Type == ACPI_RESOURCE_TYPE_IO) at = r->Data.Io.Minimum;
+	else if (r->Type == ACPI_RESOURCE_TYPE_FIXED_IO) at = r->Data.FixedIo.Address;
+	if (at && !p[0]) p[0] = at;
+	else if (at && !p[1]) p[1] = at;
+	return AE_OK;
+}
+
+static ACPI_STATUS ec_found(ACPI_HANDLE h, UINT32 level, void *ctx, void **ret)
+{
+	uint16_t p[2] = { 0, 0 };
+	(void)level; (void)ctx; (void)ret;
+	if (ACPI_FAILURE(AcpiWalkResources(h, (char *)METHOD_NAME__CRS, port_of, p)) || !p[1]) return AE_OK;
+	osl_ec_ports(p[0], p[1]);
+	ec_dev = h;
+	return AE_CTRL_TERMINATE;
 }
 
 static const char *start(void)
@@ -153,6 +184,7 @@ static const char *start(void)
 	if (ACPI_FAILURE(AcpiInstallAddressSpaceHandlerNo_Reg(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_SYSTEM_MEMORY, osl_memory, NULL, NULL)))
 		return "its memory could not be fenced in";
 	find_ec();
+	if (!osl_ec() && !casper_ec_board()) AcpiGetDevices((char *)"PNP0C09", ec_found, NULL, NULL);
 	if (osl_ec() && ACPI_FAILURE(AcpiInstallAddressSpaceHandlerNo_Reg(ACPI_ROOT_OBJECT, ACPI_ADR_SPACE_EC, osl_ec_space, NULL, NULL)))
 		return "no way to its controller";
 	AcpiGbl_GlobalLockPresent = TRUE;       /* fields with the Lock rule take it (acranix.h) */
@@ -166,9 +198,14 @@ static void battery_thread(void *arg)
 	const char *why = start();
 	if (why) { kprintf(KERN_WARN "acpi: %s: no battery\n", why); return; }
 	kprintf(KERN_INFO "acpi: %d batteries and adapters, controller %s\n", nsup, osl_ec() ? "named" : "not named");
-	while (nsup) {
+	int events = !acpi_ec_events_start(ec_path, ec_dev);
+	while (nsup || events) {
 		for (int i = 0; i < nsup; i++) ask(&sup[i]);
-		ksleep_ms(POLL_MS);
+		if (!events) { ksleep_ms(POLL_MS); continue; }
+		for (int ms = 0; ms < POLL_MS; ms += EVENT_MS) {
+			ksleep_ms(EVENT_MS);
+			if (acpi_ec_events_look()) break;
+		}
 	}
 }
 

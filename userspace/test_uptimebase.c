@@ -5,12 +5,14 @@
  * within a second of the uptime, plus 10 ppm of it (Linux's stamps come from a
  * clock NTP does not steer: 3 s apart after 7.5 days on the Pi). Ranix's
  * monotonic clock counted from when the firmware enabled the HPET, about 10 s
- * before the kernel. Needs root. OK. */
+ * before the kernel. A time asleep counts in the uptime and not in the stamps, on
+ * Linux too: CLOCK_BOOTTIME less CLOCK_MONOTONIC says how long. Needs root. OK. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); putchar('\n'); return 1; } while (0)
@@ -44,9 +46,12 @@ int main(void)
 	}
 	close(kf);
 	if (stamp < 0) FAIL("the marker is not in the kernel log");
-	double d = up - stamp;
+	struct timespec b, m;
+	if (clock_gettime(CLOCK_BOOTTIME, &b) || clock_gettime(CLOCK_MONOTONIC, &m)) FAIL("clock_gettime");
+	double slept = (double)(b.tv_sec - m.tv_sec) + (double)(b.tv_nsec - m.tv_nsec) / 1e9;
+	double d = up - slept - stamp;
 	double lim = 1.0 + up * 1e-5;
-	if (d < -lim || d > lim) FAIL("uptime %.2f s, the log stamps the same moment %.2f s: %.2f s apart (limit %.2f)", up, stamp, d, lim);
+	if (d < -lim || d > lim) FAIL("uptime %.2f s, the log stamps the same moment %.2f s: %.2f s apart without the %.2f s asleep (limit %.2f)", up, stamp, d, slept, lim);
 	puts("OK");
 	return 0;
 }

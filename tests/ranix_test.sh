@@ -1359,6 +1359,7 @@ check "vt-63"              "4:63 in front"      "$(cat /sys/class/tty/tty63/dev)
 # the machine by name, from the firmware's tables: udev and desktops ask here
 check "c-kbdled"           "OK"                 "$(timeout 30 /bin/test_kbdled 2>&1 | last)"
 check "c-argmax"           "OK"                 "$(timeout 60 /bin/test_argmax 2>&1 | last)"
+check "c-pmtest"           "OK"                 "$(timeout 60 /bin/test_pmtest 2>&1 | last)"
 check "c-sysclass"         "OK"                 "$(timeout 60 /bin/test_sysclass tty rtc 2>&1 | tail -4 | last)"
 check "sys-class-dmi"      "QEMU 444 dmi:bvn"   "$(cat /sys/class/dmi/id/sys_vendor) $(stat -c %a /sys/class/dmi/id/product_name) $(cut -c1-7 /sys/class/dmi/id/modalias)"
 # /proc/consoles, one line each, the preferred one marked C: Plymouth asks it which console is the kernel's
