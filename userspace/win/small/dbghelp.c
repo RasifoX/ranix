@@ -100,6 +100,7 @@ EXPORT DWORD WINAPI UnDecorateSymbolName(PCSTR s, PSTR out, DWORD max, DWORD f)
 	if (!undecorate(s, out, max)) lstrcpynA(out, s, max > 0x7fffffff ? 0x7fffffff : (int)max);
 	return (DWORD)strlen(out);
 }
+#ifdef _WIN64
 EXPORT PVOID WINAPI SymFunctionTableAccess64(HANDLE p, DWORD64 a) { DWORD64 b; (void)p; return RtlLookupFunctionEntry(a, &b, NULL); }
 /* the frames of a thread of this process, from the unwind tables; c changes with every step */
 EXPORT WINBOOL WINAPI StackWalk64(DWORD machine, HANDLE p, HANDLE t, LPSTACKFRAME64 f, PVOID ctx, PREAD_PROCESS_MEMORY_ROUTINE64 rd, PFUNCTION_TABLE_ACCESS_ROUTINE64 ft, PGET_MODULE_BASE_ROUTINE64 mb, PTRANSLATE_ADDRESS_ROUTINE64 tr)
@@ -128,6 +129,29 @@ EXPORT WINBOOL WINAPI StackWalk64(DWORD machine, HANDLE p, HANDLE t, LPSTACKFRAM
 	f->AddrReturn = (ADDRESS64){ 0, 0, AddrModeFlat };
 	return TRUE;
 }
+#else
+EXPORT PVOID WINAPI SymFunctionTableAccess64(HANDLE p, DWORD64 a) { (void)p; (void)a; return NULL; }
+/* 32-bit code has no unwind tables: the chain of frames from ebp, as long as it goes up */
+EXPORT WINBOOL WINAPI StackWalk64(DWORD machine, HANDLE p, HANDLE t, LPSTACKFRAME64 f, PVOID ctx, PREAD_PROCESS_MEMORY_ROUTINE64 rd, PFUNCTION_TABLE_ACCESS_ROUTINE64 ft, PGET_MODULE_BASE_ROUTINE64 mb, PTRANSLATE_ADDRESS_ROUTINE64 tr)
+{
+	DWORD pc = (DWORD)f->AddrPC.Offset, bp = (DWORD)f->AddrFrame.Offset;
+	MEMORY_BASIC_INFORMATION m;
+	(void)t; (void)rd; (void)ft; (void)mb; (void)tr; (void)ctx;
+	if (machine != IMAGE_FILE_MACHINE_I386 || GetProcessId(p) != GetCurrentProcessId()) return no(ERROR_NOT_SUPPORTED);
+	if (f->Virtual) {               /* not the first call */
+		if (bp & 3 || !VirtualQuery((void *)bp, &m, sizeof m) || m.State != MEM_COMMIT || m.Protect & (PAGE_NOACCESS | PAGE_GUARD) || bp + 8 > (DWORD)m.BaseAddress + m.RegionSize) return FALSE;
+		DWORD up = ((DWORD *)bp)[0];
+		pc = ((DWORD *)bp)[1];
+		if (!pc || (up && up <= bp)) return FALSE;
+		bp = up;
+	}
+	f->Virtual = TRUE;
+	f->AddrPC = (ADDRESS64){ pc, 0, AddrModeFlat };
+	f->AddrFrame = (ADDRESS64){ bp, 0, AddrModeFlat };
+	f->AddrReturn = (ADDRESS64){ 0, 0, AddrModeFlat };
+	return TRUE;
+}
+#endif
 EXPORT WINBOOL WINAPI MiniDumpWriteDump(HANDLE p, DWORD pid, HANDLE f, MINIDUMP_TYPE t, CONST PMINIDUMP_EXCEPTION_INFORMATION e, CONST PMINIDUMP_USER_STREAM_INFORMATION u, CONST PMINIDUMP_CALLBACK_INFORMATION c) { (void)p; (void)pid; (void)f; (void)t; (void)e; (void)u; (void)c; return no(ERROR_CALL_NOT_IMPLEMENTED); }
 EXPORT IMAGE_NT_HEADERS *WINAPI ImageNtHeader(void *base)
 {

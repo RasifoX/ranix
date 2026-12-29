@@ -38,10 +38,8 @@ EXPORT HRESULT WINAPI IStream_Reset(IStream *s) { LARGE_INTEGER z = { 0 }; retur
 #undef IStream_Read
 #undef IStream_Write
 EXPORT HRESULT WINAPI IStream_Size(IStream *s, ULARGE_INTEGER *n) { STATSTG t = { 0 }; HRESULT r = s->lpVtbl->Stat(s, &t, STATFLAG_NONAME); if (SUCCEEDED(r)) *n = t.cbSize; return r; }
-EXPORT HRESULT WINAPI SHIStream_Read(IStream *s, void *b, ULONG n) __asm__("IStream_Read");
-EXPORT HRESULT WINAPI SHIStream_Read(IStream *s, void *b, ULONG n) { ULONG k = 0; HRESULT r = s->lpVtbl->Read(s, b, n, &k); return FAILED(r) ? r : k == n ? S_OK : E_FAIL; }
-EXPORT HRESULT WINAPI SHIStream_Write(IStream *s, const void *b, ULONG n) __asm__("IStream_Write");
-EXPORT HRESULT WINAPI SHIStream_Write(IStream *s, const void *b, ULONG n) { ULONG k = 0; HRESULT r = s->lpVtbl->Write(s, b, n, &k); return FAILED(r) ? r : k == n ? S_OK : E_FAIL; }
+EXPORT HRESULT WINAPI IStream_Read(IStream *s, void *b, ULONG n) { ULONG k = 0; HRESULT r = s->lpVtbl->Read(s, b, n, &k); return FAILED(r) ? r : k == n ? S_OK : E_FAIL; }
+EXPORT HRESULT WINAPI IStream_Write(IStream *s, const void *b, ULONG n) { ULONG k = 0; HRESULT r = s->lpVtbl->Write(s, b, n, &k); return FAILED(r) ? r : k == n ? S_OK : E_FAIL; }
 
 static IUnknown *procref;
 EXPORT void WINAPI SetProcessReference(IUnknown *u) { procref = u; }

@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# winopen PROGRAM.EXE: a double click in a file manager. The program starts in its own folder,
+# without the execute permission too; one that writes to a console gets a terminal; one that
+# ends at once with an error says so in a window, with the last lines it wrote. (docs/WINDOWS.md)
+START=${WINSTART:-/usr/lib/ranix/win/winstart}
+has() { command -v "$1" > /dev/null 2>&1; }
+tell() {     # < and > make some dialogs take the text for HTML
+	set -- "$(printf %s "$1" | tr '<>' '()')"
+	if has kdialog; then kdialog --title "$NAME" --error "$1"
+	elif has zenity; then zenity --error --no-markup --title "$NAME" --text "$1"
+	elif has notify-send; then notify-send -- "$NAME" "$1"
+	fi
+	echo "$NAME: $1" >&2
+}
+# the number of $3 bytes at $2 of the file $1, least byte first
+number() { od -An -v -tu1 -j "$2" -N "$3" "$1" 2> /dev/null | awk '{ for (i = NF; i > 0; i--) v = v * 256 + $i } END { print v + 0 }'; }
+
+F=${1:-}
+NAME=$(basename "$F")
+[ -r "$F" ] || { tell "The file cannot be read."; exit 1; }
+F=$(readlink -f "$F")
+[ "$(head -c 2 "$F")" = MZ ] || { tell "This is not a Windows program."; exit 1; }
+[ -x "$START" ] || { tell "The Windows support of Ranix is not installed."; exit 1; }
+cd "$(dirname "$F")" || exit 1
+shift
+
+PE=$(number "$F" 60 4)
+KIND=$(number "$F" $((PE + 92)) 2)              # the subsystem: 2 windows, 3 a console
+if [ "$KIND" = 3 ] && ! [ -t 1 ]; then
+	SAY='"$@"; r=$?; echo; echo "[ended with $r, press Enter]"; read -r _'
+	for t in konsole xterm; do has $t && exec $t -e sh -c "$SAY" sh "$START" "$F" "$@"; done
+	has gnome-terminal && exec gnome-terminal -- sh -c "$SAY" sh "$START" "$F" "$@"
+fi
+
+D=$(mktemp -d "${TMPDIR:-/tmp}/winopen.XXXXXX") && mkfifo "$D/said" || exit 1
+trap 'rm -rf "$D"' EXIT
+trap 'exit 1' HUP INT TERM
+# the beginning of what it says is kept, the rest thrown away; a program that it leaves
+# behind may go on talking after it has ended
+{ dd bs=4096 count=4096 of="$D/log" 2> /dev/null; exec cat > /dev/null; } < "$D/said" &
+T0=$(date +%s)
+"$START" "$F" "$@" > "$D/said" 2>&1
+R=$?
+QUICK=0; [ $(($(date +%s) - T0)) -gt 20 ] || QUICK=1
+[ $R = 0 ] || [ $QUICK = 0 ] || { sleep 0.3; tell "The program ended with an error ($R).
+
+$(tail -n 6 "$D/log" | cut -c1-200)"; }
+exit $R

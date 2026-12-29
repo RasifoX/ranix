@@ -7,6 +7,7 @@
  * width of the code; the gs base stays the thread's struct wowt.
  */
 #include "standin.h"
+#include "../unix/table.h"
 #include <asm/ldt.h>
 #include <asm/prctl.h>
 #include <sys/auxv.h>
@@ -14,6 +15,7 @@
 #include <sys/syscall.h>
 
 #define GATE_LINUX 0x4C580000u          /* rxlx.h */
+#define GATE_UNIX  0x58550000u          /* ntdll/unixside32.c */
 #define P(v) ((void *)(uintptr_t)(uint32_t)(v))
 #define SX(v) ((void *)(intptr_t)(int32_t)(v))
 
@@ -586,6 +588,24 @@ uint32_t wow_callback(void *fn, void *a1, void *a2, void *a3)
 	return r;
 }
 
+/* The ELF modules for 32-bit code, which cannot call them: a function with up to eight
+ * values, none of them a floating point number, and memory above what it can reach */
+static int64_t unix_side(const int64_t *v)
+{
+	const rx_unix_t *u = unix_table(g_dlldir);
+	char p[600];
+	switch (v[0]) {
+	case 0:
+		snprintf(p, sizeof p, "%s/../unix/%s", u->unixdir, (const char *)v[1]);      /* ours are in x86/ */
+		return (int64_t)(uintptr_t)u->open(p);
+	case 1: return (int64_t)(uintptr_t)u->sym((void *)v[1], (const char *)v[2]);
+	case 2: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))v[1])(v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+	case 3: memcpy((void *)v[1], (const void *)v[2], (size_t)v[3]); return 0;
+	case 4: return (int64_t)strlen((const char *)v[1]);
+	}
+	return 0;
+}
+
 /* ---- the gate -------------------------------------------------------------------------- */
 
 __attribute__((used)) uint64_t wow_call(uint32_t nr, const uint32_t *stack, const int64_t *v)
@@ -600,6 +620,7 @@ __attribute__((used)) uint64_t wow_call(uint32_t nr, const uint32_t *stack, cons
 		self->idle = 0;
 		return r;
 	}
+	if (nr == GATE_UNIX) return (uint64_t)unix_side(v);      /* not idle: it may hold locks of glibc or Xlib */
 	nr -= RTX_CALL_BASE;
 	if (g_trace > 1) trace("32: call %#x (%x %x %x %x)", nr, a[0], a[1], a[2], a[3]);
 	for (unsigned i = 0; i < sizeof forms / sizeof *forms; i++) {

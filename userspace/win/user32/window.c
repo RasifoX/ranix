@@ -344,6 +344,7 @@ static HWND create(struct create *k, const WCHAR *name, HINSTANCE inst)
 
 	user_lock();
 	struct cls *cls = class_find(name, inst);
+	if (!cls) { user_unlock(); BOOL more = class_more(name); user_lock(); if (more) cls = class_find(name, inst); }
 	if (cls) cls->users++;
 	user_unlock();
 	if (!cls) { SetLastError(ERROR_CANNOT_FIND_WND_CLASS); return NULL; }

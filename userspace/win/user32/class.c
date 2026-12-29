@@ -25,6 +25,17 @@ struct cls *class_find(const WCHAR *name, HINSTANCE inst)
 	return global;
 }
 
+/* Nobody registered this name: the controls of comctl32 are there once it is loaded, and a
+ * program may count on another DLL for that (on Windows shell32 brings it). TRUE: look again */
+BOOL class_more(const WCHAR *name)
+{
+	static LONG done;
+	if (IS_INTRESOURCE(name)) return FALSE;
+	/* a second thread waits in the loader for the first, and looks again too: its first look may be old */
+	if (!done) { LoadLibraryW(L"comctl32.dll"); InterlockedExchange(&done, 1); }
+	return TRUE;
+}
+
 static void class_free(struct cls *c)
 {
 	for (struct cls **p = &classes; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
@@ -143,6 +154,7 @@ EXPORT WINBOOL WINAPI GetClassInfoExW(HINSTANCE inst, LPCWSTR name, LPWNDCLASSEX
 {
 	user_lock();
 	struct cls *c = class_find(name, inst);
+	if (!c) { user_unlock(); BOOL more = class_more(name); user_lock(); if (more) c = class_find(name, inst); }
 	ATOM a = c ? c->atom : 0;
 	if (c && o) {
 		UINT cb = o->cbSize;
@@ -158,6 +170,7 @@ EXPORT WINBOOL WINAPI GetClassInfoExA(HINSTANCE inst, LPCSTR name, LPWNDCLASSEXA
 	AUTOFREE WCHAR *w = IS_INTRESOURCE(name) ? NULL : wide_of(CP_ACP, name, -1);
 	user_lock();
 	struct cls *c = class_find(w ? w : (LPCWSTR)name, inst);
+	if (!c) { user_unlock(); BOOL more = class_more(w ? w : (LPCWSTR)name); user_lock(); if (more) c = class_find(w ? w : (LPCWSTR)name, inst); }
 	ATOM a = c ? c->atom : 0;
 	if (c && o) {
 		UINT cb = o->cbSize;

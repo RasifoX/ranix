@@ -1,0 +1,4 @@
+; SPDX-License-Identifier: EUPL-1.2
+EXPORTS
+	SHGetFolderPathA = shell32.SHGetFolderPathA
+	SHGetFolderPathW = shell32.SHGetFolderPathW

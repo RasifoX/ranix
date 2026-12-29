@@ -335,6 +335,24 @@ static void x_drag(uint64_t win, int edge, int x, int y)
 
 /* ---- pixels ------------------------------------------------------------------------------------------------- */
 
+/* A 32-bit program reaches the first 2 GB only: its pixels are put there. */
+static int low_memory;
+__attribute__((visibility("default"))) void rx_low_memory(int on);
+void rx_low_memory(int on) { low_memory = on; }
+static void *place(size_t size)
+{
+	void *p = low_memory ? mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0) : NULL;
+	return p == MAP_FAILED ? NULL : p;
+}
+
+/* What was mapped at p is not used after all: gone, but the low place stays ours */
+static void unplace(void *p, void *at, size_t size, int sysv)
+{
+	if (at) mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	else if (sysv) shmdt(p);
+	else munmap(p, size);
+}
+
 /* id of a buffer: this */
 struct shared { xcb_shm_seg_t seg; int sysv; size_t size; void *bits; };
 
@@ -346,30 +364,33 @@ static int x_buffer(rx_buffer *b, int w, int h)
 	if (!s) return ENOMEM;
 	s->sysv = -1;
 	s->size = (size + 4095) & ~(size_t)4095;
+	void *at = place(s->size);
+	if (low_memory && !at) { free(s); return ENOMEM; }
+	const int fixed = at ? MAP_FIXED : 0;
 	if (have_shm && shm_fd) {
 		int fd = memfd_create("window", MFD_CLOEXEC);
-		if (fd >= 0 && !ftruncate(fd, (off_t)s->size) && (s->bits = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) != MAP_FAILED) {
+		if (fd >= 0 && !ftruncate(fd, (off_t)s->size) && (s->bits = mmap(at, s->size, PROT_READ | PROT_WRITE, MAP_SHARED | fixed, fd, 0)) != MAP_FAILED) {
 			s->seg = xcb_generate_id(c);
 			xcb_generic_error_t *e = xcb_request_check(c, xcb_shm_attach_fd_checked(c, s->seg, fd, 1));     /* takes the descriptor */
 			round_done();
-			if (e) { free(e); munmap(s->bits, s->size); s->seg = 0; s->bits = NULL; shm_fd = 0; }
+			if (e) { free(e); unplace(s->bits, at, s->size, 0); s->seg = 0; s->bits = NULL; shm_fd = 0; }
 		} else { if (fd >= 0) close(fd); s->bits = NULL; }
 	}
 	if (!s->bits && have_shm) {
 		int id = shmget(IPC_PRIVATE, s->size, IPC_CREAT | 0600);
 		if (id >= 0) {
-			s->bits = shmat(id, NULL, 0);
+			s->bits = shmat(id, at, at ? SHM_REMAP : 0);
 			if (s->bits != (void *)-1) {
 				s->seg = xcb_generate_id(c);
 				xcb_generic_error_t *e = xcb_request_check(c, xcb_shm_attach_checked(c, s->seg, id, 1));
 				round_done();
-				if (e) { free(e); shmdt(s->bits); s->seg = 0; s->bits = NULL; have_shm = 0; } else s->sysv = id;
+				if (e) { free(e); unplace(s->bits, at, s->size, 1); s->seg = 0; s->bits = NULL; have_shm = 0; } else s->sysv = id;
 			} else s->bits = NULL;
 			shmctl(id, IPC_RMID, NULL);             /* goes with the last who uses it */
 		} else have_shm = 0;
 	}
 	/* a server on another machine: the pixels go through the connection */
-	if (!s->bits) { s->bits = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (s->bits == MAP_FAILED) { free(s); return ENOMEM; } }
+	if (!s->bits) { s->bits = mmap(at, s->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0); if (s->bits == MAP_FAILED) { if (at) munmap(at, s->size); free(s); return ENOMEM; } }
 	*b = (rx_buffer){ s->bits, w, h, w * 4, (uint64_t)s };
 	return 0;
 }

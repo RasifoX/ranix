@@ -24,7 +24,7 @@ static inline LONG_PTR lx6(LONG64 n, LONG64 a, LONG64 b, LONG64 c, LONG64 d, LON
 {
 	LONG64 v[7] = { n, a, b, c, d, e, f }, r;
 	void *p = v;
-	__asm__ volatile("call *%%fs:0xC0" : "=A"(r), "+c"(p) : "a"(RX_GATE_LINUX) : "memory", "cc");
+	__asm__ volatile("call *%%fs:0xC0" : "=A"(r), "+c"(p) : "a"(RX_GATE_LINUX) : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7");
 	return (LONG_PTR)r;
 }
 #else

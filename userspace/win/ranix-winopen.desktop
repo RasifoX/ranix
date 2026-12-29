@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Windows Program Starter
+Comment=Starts Windows programs on Ranix
+Exec=/usr/lib/ranix/win/winopen %f
+MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;application/x-msdos-program;
+Icon=application-x-ms-dos-executable
+NoDisplay=true

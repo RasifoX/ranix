@@ -41,6 +41,36 @@ EXPORT CH *WINAPI T(PathFindExtension)(const CH *p)
 }
 EXPORT void WINAPI T(PathStripPath)(CH *p) { CH *f = T(PathFindFileName)(p); if (f != p) memmove(p, f, (T(len_)(f) + 1) * sizeof(CH)); }
 EXPORT void WINAPI T(PathRemoveExtension)(CH *p) { if (p) *T(PathFindExtension)(p) = 0; }
+/* only for a name without one; ".exe" if none is given */
+EXPORT WINBOOL WINAPI T(PathAddExtension)(CH *p, const CH *e)
+{
+	static const CH exe[] = { '.', 'e', 'x', 'e', 0 };
+	CH *at = T(PathFindExtension)(p);
+	if (!p || *at) return FALSE;
+	if (!e) e = exe;
+	if ((at - p) + T(len_)(e) >= MAX_PATH) return FALSE;
+	memcpy(at, e, (T(len_)(e) + 1) * sizeof(CH));
+	return TRUE;
+}
+/* a number at the start of p: decimal, and hexadecimal if it is asked for */
+EXPORT WINBOOL WINAPI T(StrToInt64Ex)(const CH *p, STIF_FLAGS f, LONGLONG *o)
+{
+	ULONGLONG v = 0;
+	BOOL minus = FALSE, any = FALSE;
+	if (!p || !o || f & ~STIF_SUPPORT_HEX) return FALSE;
+	while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+	if (*p == '-' || *p == '+') minus = *p++ == '-';
+	int base = f & STIF_SUPPORT_HEX && p[0] == '0' && (p[1] | 32) == 'x' ? 16 : 10;
+	if (base == 16) { p += 2; minus = FALSE; }
+	for (;; p++, any = TRUE) {
+		int d = *p >= '0' && *p <= '9' ? *p - '0' : base == 16 && (*p | 32) >= 'a' && (*p | 32) <= 'f' ? (*p | 32) - 'a' + 10 : 16;
+		if (d >= base) break;
+		v = v * (ULONGLONG)base + (ULONGLONG)d;
+	}
+	if (any) *o = (LONGLONG)(minus ? 0 - v : v);
+	return any;
+}
+EXPORT WINBOOL WINAPI T(StrToIntEx)(const CH *p, STIF_FLAGS f, int *o) { LONGLONG v; if (!o || !T(StrToInt64Ex)(p, f, &v)) return FALSE; *o = (int)v; return TRUE; }
 EXPORT CH *WINAPI T(PathAddBackslash)(CH *p)
 {
 	int n = p ? T(len_)(p) : MAX_PATH;

@@ -43,7 +43,10 @@ the Windows program as 32-bit code.
 
 ## Using
 
-- The file needs the execute permission, like any program: `chmod +x program.exe`.
+- A double click in a file manager starts `/usr/lib/ranix/win/winopen`: the execute
+  permission is not needed there, a console program gets a terminal, and a program that
+  ends at once with an error says so in a window.
+- In a terminal the file needs the execute permission, like any program: `chmod +x program.exe`.
 - `Z:` is `/`, and `C:` is `~/.local/share/ranix-win/c`, made at the first start.
 - `winhttp.dll` answers only which proxy is set (none). A program that opens a
   connection through it is told that the function is missing.
@@ -61,8 +64,7 @@ the Windows program as 32-bit code.
 - Ctrl+C, Ctrl+\ (as Ctrl+Break), a closed terminal and `kill` (both as "close")
   reach the handlers of `SetConsoleCtrlHandler`.
 - Without a display `MessageBox` writes its text to standard error and fails: no
-  button counts as pressed. The clipboard cannot be opened then. 32-bit programs
-  are always in this case for now.
+  button counts as pressed. The clipboard cannot be opened then.
 
 ## What does not run
 
@@ -72,19 +74,20 @@ the Windows program as 32-bit code.
   for Windows, fetched by the user, `dotnet.exe program.dll` runs console programs; windows (WinForms, WPF), TLS and certificates do not work there yet
 - programs for ARM or for DOS, and DLLs started as if they were programs
 
-32-bit programs are at their beginning. `make -C userspace/win x86` (it needs
-gcc-mingw-w64-i686) builds the DLLs a console program needs, `ntdll`,
-`kernel32`, `ucrtbase`, `msvcrt`, `shlwapi`, `advapi32`, `combase` and
-`oleaut32`, and without a display `user32`, `gdi32`, `ole32`, `shell32`, `comctl32`, `comdlg32`, `version`,
-`mpr`, `uxtheme`, `imm32`, `dwmapi`, `msimg32`, `bcrypt`, `bcryptprimitives`, `userenv`, `secur32` and `wtsapi32`, into `build/win/x86`; `make check-x86` runs
+32-bit programs open their windows too. `make -C userspace/win x86` (it needs
+gcc-mingw-w64-i686) builds the same sources once more as 32-bit DLLs, into `build/win/x86`; `make check-x86` runs
 a program that prints, reads its arguments, writes and reads a file, uses a
 thread and an exception handler and ends with its exit code, and tests of
 threads, wrong pointers, and C++ exceptions and `__try` as clang makes them for
 Visual C++. A wrong pointer given to a system call is answered with error 998
 (`ERROR_NOACCESS`). Used on Ranix: the 32-bit `7zr.exe` 26.04 makes, lists, tests
 and unpacks an archive of a small tree, the files the same after it, and the
-32-bit `jq.exe` filters a file. Not there yet: every other DLL, and windows;
-`_except_handler4`, which programs built with `/GS` against a newer runtime use.
+32-bit `jq.exe` filters a file. On Linux, by the stand-in: PuTTY 0.8x and Notepad++ 8.7.5
+open, and the installers of Notepad++, 7-Zip and Inno Setup 6.3.3 (NSIS, 7-Zip's own, Inno's own)
+install them; the editor that Inno Setup installs does not start. On Ranix, on a laptop: PuTTY
+opens. Windows
+and fonts go through `ntdll/unixside32.c`. Not there yet: sound, 3D and names looked up in
+the net, and `_except_handler4`, which programs built with `/GS` against a newer runtime use.
 Programs of either width start each other. They share one `C:`; for a 32-bit program
 `C:\windows\system32` is the directory `syswow64` and the real one is `sysnative`, as on Windows, but
 `Wow64DisableWow64FsRedirection` changes nothing.

@@ -8,6 +8,7 @@ EXPORT DWORD WINAPI GetLastError(void) { return last_error(); }
 EXPORT VOID WINAPI SetLastError(DWORD e) { set_error(e); }
 
 static UINT error_mode;
+EXPORT UINT WINAPI SetHandleCount(UINT n) { return n; }      /* of 16-bit days: there is no such limit */
 EXPORT UINT WINAPI SetErrorMode(UINT m) { return InterlockedExchange((LONG *)&error_mode, m); }
 EXPORT UINT WINAPI GetErrorMode(void) { return error_mode; }
 EXPORT WINBOOL WINAPI SetThreadErrorMode(DWORD m, LPDWORD old) { return good(RtlSetThreadErrorMode(m, old)); }

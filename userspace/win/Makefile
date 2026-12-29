@@ -24,11 +24,11 @@ ONLY32 := ntdll/entry32.S ntdll/seh32.c ntdll/unixside32.c kernel32/fiber32.S ke
 SKIP := $(addprefix $(HERE),$(if $(WIN32),$(ONLY64),$(ONLY32)))
 PY := python3
 
-DLLS := ntdll kernel32 ucrtbase msvcrt $(if $(WIN32),shlwapi advapi32 gdi32 user32 combase oleaut32 ole32 shell32 comctl32 comdlg32 version mpr uxtheme imm32 dwmapi msimg32 bcrypt bcryptprimitives userenv secur32 wtsapi32)
+DLLS := ntdll kernel32 ucrtbase msvcrt $(if $(WIN32),shlwapi advapi32 gdi32 user32 combase oleaut32 ole32 shell32 comctl32 comdlg32 version mpr uxtheme imm32 dwmapi msimg32 bcrypt bcryptprimitives userenv secur32 wtsapi32 ws2_32 winmm psapi dbghelp rpcrt4 crypt32 iphlpapi dnsapi normaliz wldap32 sensapi wintrust wininet winhttp shfolder rstrtmgr shcore)
 
 # DLLs of one file, small/NAME.c. Their image bases follow the order of this
 # list, 1 MB apart: add new ones at the end.
-SMALL := $(if $(WIN32),,bcryptprimitives userenv)
+SMALL := $(if $(WIN32),,bcryptprimitives userenv shfolder rstrtmgr)
 
 # freestanding: memcpy and friends come from ntdll
 comma := ,
@@ -123,7 +123,7 @@ msvcrt_LD := $(OUT)/obj/libm/libm.a
 $(OUT)/debug/ucrtbase.dll $(OUT)/debug/msvcrt.dll: $(OUT)/obj/libm/libm.a
 
 ifdef WIN32
-# no ELF side yet (ntdll/unixside32.c): user32 and gdi32 work as they do without a display
+# windows and fonts through ntdll/unixside32.c; sound, 3D and the net's name lookups have no way yet
 $(eval $(call DLL,advapi32,kernel32 ntdll,0x73000000))
 $(eval $(call DLL,gdi32,kernel32 ntdll,0x72000000))
 $(eval $(call DLL,user32,gdi32 kernel32 ntdll,0x71000000))
@@ -150,6 +150,24 @@ $(eval $(call DLL,bcryptprimitives,kernel32 ntdll,0x61000000,-Wno-attributes,sma
 $(eval $(call DLL,userenv,kernel32 ntdll,0x60000000,-Wno-attributes,small))
 $(eval $(call DLL,secur32,kernel32 ntdll,0x5f000000,-Wno-attributes,small))
 $(eval $(call DLL,wtsapi32,kernel32 ntdll,0x5e000000,,small))
+$(eval $(call DLL,ws2_32,kernel32 ntdll,0x5d000000))
+mmdevapi_LD := -luuid
+$(eval $(call DLL,winmm,user32 kernel32 ntdll msvcrt,0x5c000000))
+$(eval $(call DLL,psapi,kernel32 ntdll,0x5b000000,-Wno-attributes,small))
+$(eval $(call DLL,dbghelp,kernel32 ntdll,0x5a000000,-Wno-attributes,small))
+$(eval $(call DLL,rpcrt4,kernel32 ntdll,0x59000000,-Wno-attributes,small))
+$(eval $(call DLL,crypt32,kernel32 ntdll,0x58000000,-Wno-attributes,small))
+$(eval $(call DLL,iphlpapi,kernel32 ntdll,0x57000000,-Wno-attributes,small))
+$(eval $(call DLL,dnsapi,kernel32 ntdll,0x56000000,-Wno-attributes,small))
+$(eval $(call DLL,normaliz,kernel32 ntdll,0x55000000,-Wno-attributes,small))
+$(eval $(call DLL,wldap32,kernel32 ntdll,0x54000000,-Wno-attributes,small))
+$(eval $(call DLL,sensapi,kernel32 ntdll,0x53000000,-Wno-attributes,small))
+$(eval $(call DLL,wintrust,kernel32 ntdll,0x52000000,-Wno-attributes,small))
+$(eval $(call DLL,wininet,kernel32 ntdll,0x51000000,-Wno-attributes,small))
+$(eval $(call DLL,winhttp,kernel32 ntdll,0x50000000,-Wno-attributes,small))
+$(eval $(call DLL,shfolder,shell32 kernel32 ntdll,0x4e000000,-Wno-attributes,small))
+$(eval $(call DLL,rstrtmgr,kernel32 ntdll,0x4d000000,-Wno-attributes,small))
+$(eval $(call DLL,shcore,shlwapi user32 gdi32 combase kernel32 ntdll,0x4c000000,-Wno-attributes,gui))
 endif
 
 n :=
