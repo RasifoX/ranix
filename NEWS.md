@@ -1,6 +1,6 @@
 # Ranix release notes
 
-## 0.9.5 (2026-12-28)
+## 0.9.5 (2026-12-30)
 
 Windows programs, 3D on NVIDIA cards, a package for computers with Debian or
 Ubuntu on them, and what a laptop needs. Below that, hundreds of changes that
@@ -25,7 +25,7 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
   and PipeWire, on by default. Wi-Fi with Intel's AX211, at up to 54 Mb/s for
   now. The brightness of screens on Intel graphics, and with `ranix.acpi_battery=1`
   the battery and the charger; both tried on an HP Victus 16. Closing its lid is
-  not noticed.
+  not noticed; Linux 7.3 does not notice it on that laptop either.
 - **Sleep** (`s2idle`), tried on that laptop: a key, the power button or an alarm wakes
   it. The firmware is told, so the lights of the keyboard and the fans go off; an NVIDIA
   card loses its power, and what is in its memory waits in RAM, or the sleep is refused
