@@ -90,6 +90,9 @@ typedef struct {
 	volatile int       asleep, parked;      /* a suspend asks for quiet; the thread keeps it */
 	int                tries, gone;
 	uint64_t           slept_ns, busy_ns;   /* the thread's sleeps, and its work without them */
+	/* why a movement may stutter (/proc/hwdiag): the thread came late, a step took long,
+	 * or the touchpad said nothing for a while with a finger on it */
+	uint64_t           late_max_ns, step_max_ns, quiet[4];   /* below 20, 50, 100 ms, longer */
 } lpss_tp_t;
 
 static lpss_tp_t *g_tp;                     /* one touchpad */
@@ -174,6 +177,8 @@ static void tp_thread(void *arg)
 	int up = 0, said = 0;
 	uint64_t since = 0;
 
+	input_thread_first(1);
+
 	gpio_map(t);
 	for (;;) {
 		uint64_t t0 = mono_ns(), s0 = t->slept_ns;
@@ -202,9 +207,15 @@ static void tp_thread(void *arg)
 			}
 		}
 		if (up) {
-			uint64_t n = t->tp.n_reports;
-			us = i2c_tp_step(&t->tp, mono_ns());
-			if (t->tp.n_reports != n) input_activity(INPUT_SRC_HW, 1);
+			uint64_t n = t->tp.n_reports, last = t->tp.last_report, now = mono_ns();
+			int down = t->tp.mt.sc_down != 0;
+			us = i2c_tp_step(&t->tp, now);
+			if (mono_ns() - now > t->step_max_ns) t->step_max_ns = mono_ns() - now;
+			if (t->tp.n_reports != n) {
+				uint64_t ms = (now - last) / 1000000;
+				if (down) t->quiet[ms < 20 ? 0 : ms < 50 ? 1 : ms < 100 ? 2 : 3]++;
+				input_activity(INPUT_SRC_HW, 1);
+			}
 			if (!us) { up = 0; why = "it stopped answering"; }
 			else if (mono_ns() - since > GOOD_NS) t->tries = 0;
 		}
@@ -214,7 +225,10 @@ static void tp_thread(void *arg)
 			if (++t->tries >= TRIES) break;
 			us = 2000000;
 		}
+		uint64_t due = mono_ns() + (uint64_t)us * 1000;
 		wait_us(t, us);
+		uint64_t late = mono_ns() - due;
+		if (up && late > t->late_max_ns) t->late_max_ns = late;
 	}
 	kprintf(KERN_WARN "i2c_touchpad: at %02x:%02x.%u address 0x%02x: %s, given up\n",
 	        t->pci.bus, t->pci.dev, t->pci.fn, t->tp.hid.sc_addr, why ? why : "no answer");
@@ -255,6 +269,13 @@ static void tp_diag(hw_out_t *o)
 	hw_kv(o, "reports", t->tp.n_reports);
 	hw_kv(o, "errors", t->tp.n_errors);
 	hw_kv(o, "busy_us", t->busy_ns / 1000);
+	hw_kv(o, "late_max_us", t->late_max_ns / 1000);
+	hw_kv(o, "step_max_us", t->step_max_ns / 1000);
+	hw_kv(o, "quiet_20ms", t->quiet[0]);
+	hw_kv(o, "quiet_50ms", t->quiet[1]);
+	hw_kv(o, "quiet_100ms", t->quiet[2]);
+	hw_kv(o, "quiet_longer", t->quiet[3]);
+	hw_kv(o, "released", t->tp.n_released);
 	hw_end(o);
 }
 

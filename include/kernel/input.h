@@ -59,4 +59,9 @@ int  input_get_source(void);
 void input_activity(int src, int pointer);   /* one key or pointer event happened */
 
 
+
+/* Whoever reads an input device, on its own thread: on, it runs before programs, as an
+ * interrupt thread does on Linux (SCHED_FIFO 50), so that a game that keeps the processors
+ * busy does not make the pointer jerk. Off for work that may take long. */
+void input_thread_first(int on);
 #endif

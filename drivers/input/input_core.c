@@ -356,6 +356,13 @@ static vfs_fops_t src_fops = {
 /* ---- the power button and the lid: devices of their own, as Linux's ACPI
  * button driver makes them ("Power Button", "Lid Switch"), besides event0 ---- */
 
+void input_thread_first(int on)
+{
+    process_t *me = task_current();
+    me->rt_priority = on ? 50 : 0;
+    me->sched_policy = on ? SCHED_FIFO : SCHED_NORMAL;
+}
+
 void input_power_button_add(void)
 {
     if (pwr_dev) return;

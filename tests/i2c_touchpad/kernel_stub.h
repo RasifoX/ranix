@@ -45,4 +45,6 @@ uint32_t mmio_read32(volatile uint32_t *p);
 void mmio_write32(volatile uint32_t *p, uint32_t v);
 void board_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud);
 void i2c_touchpad_init(void);
+
+static inline void input_thread_first(int on) { (void)on; }
 #endif

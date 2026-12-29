@@ -27,6 +27,7 @@ typedef struct {
 	uint64_t last_report, last_look;   /* ns */
 
 	uint64_t n_looks, n_reads, n_reports, n_errors;   /* for /proc/hwdiag */
+	uint64_t n_released;       /* fingers taken for lifted after RELEASE_NS without a word */
 } i2c_tp_t;
 
 /* Finds the device, sets it up and adds its evdev node (once). 0, or 1 with

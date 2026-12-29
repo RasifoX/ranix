@@ -25,6 +25,7 @@
  * log and on /proc/hwdiag and left alone.
  */
 #include <uapi/types.h>
+#include <kernel/input.h>
 #include <kernel/pci.h>
 #include <kernel/kprintf.h>
 #include <kernel/hwdiag.h>
@@ -681,9 +682,11 @@ static void uhci_thread(void)
 	may_yield = 1;
 	uint32_t n = 0, led_seen = input_kbd_led_gen();
 	for (;;) {
+		input_thread_first(1);
 		task_sleep_until(kernel_ticks + 4 * TIMER_HZ / 1000 + 1);
 		for (int i = 0; i < MAX_EP; i++)
 			if (g_ep[i].used) ep_poll(&g_ep[i]);
+		input_thread_first(0);
 		if (input_kbd_led_gen() != led_seen) {           /* a lock key, on any keyboard */
 			led_seen = input_kbd_led_gen();
 			mutex_lock(&uhci_lock);

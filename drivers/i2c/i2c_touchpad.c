@@ -104,7 +104,10 @@ unsigned i2c_tp_step(i2c_tp_t *tp, uint64_t now)
 
 	tp->n_looks++;
 	if (line < 0) tp->attn_ok = 0;
-	if (tp->mt.sc_down && now - tp->last_report > RELEASE_NS) hidmt_release(&tp->mt);
+	if (tp->mt.sc_down && now - tp->last_report > RELEASE_NS) {
+		hidmt_release(&tp->mt);
+		tp->n_released++;
+	}
 	if (tp->attn_ok && line == 0 && now - tp->last_look < RECHECK_NS)
 		return active ? LINE_ACTIVE_US : LINE_IDLE_US;
 

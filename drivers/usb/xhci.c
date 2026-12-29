@@ -334,20 +334,24 @@ static void usbd_thread(void)
 	for (;;) {
 		usbd_idle = 1;
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		input_thread_first(1);          /* until what keyboards and mice sent is told */
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 		usbd_idle = 0;
 
+		input_thread_first(0);          /* waiting for a disk transfer is not reading a mouse */
 		mutex_lock(&usb_lock);
+		input_thread_first(1);
+		event_t ev;
+		for (int h = 0; h < n_hc; h++)
+			while (evt_next(&g_hc[h], &ev, 0))
+				;                          /* evt_next routed what mattered */
+		input_thread_first(0);
 		if (input_kbd_led_gen() != led_seen) {          /* a lock key, on any keyboard */
 			led_seen = input_kbd_led_gen();
 			for (int i = 0; i < MAX_DEVS; i++)
 				for (int k = 0; g_devs[i].used && !g_devs[i].gone && k < g_devs[i].nhid; k++)
 					if (g_devs[i].hid[k].kind == HID_KBD) kbd_leds(&g_devs[i], &g_devs[i].hid[k]);
 		}
-		event_t ev;
-		for (int h = 0; h < n_hc; h++)
-			while (evt_next(&g_hc[h], &ev, 0))
-				;                          /* evt_next routed what mattered */
 		un_register_pending();
 		if (__atomic_exchange_n(&un_kick, 0, __ATOMIC_SEQ_CST)) un_service();
 		if (__atomic_exchange_n(&ser_kick, 0, __ATOMIC_SEQ_CST)) ser_echo_out();
