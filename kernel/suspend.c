@@ -31,11 +31,13 @@
 #include <kernel/cpumask.h>
 #include <kernel/device.h>
 #include <kernel/errno.h>
+#include <kernel/export.h>
 #include <kernel/hal.h>
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
+#include <kernel/pci.h>
 #include <kernel/proc.h>
 #include <kernel/smp.h>
 #include <kernel/time.h>
@@ -53,6 +55,7 @@ __attribute__((weak)) void arch_sleep_release_cpus(int kind) { (void)kind; }
 __attribute__((weak)) int arch_sleep_enter(int kind, uint64_t *rb, uint64_t *ra, int64_t *tb, int64_t *ta)
 { (void)kind; (void)rb; (void)ra; (void)tb; (void)ta; return -EINVAL; }
 __attribute__((weak)) void arch_sleep_after(void) { }
+__attribute__((weak)) void acpi_low_power(int in) { (void)in; }
 __attribute__((weak)) void arch_clock_rebase(uint64_t ns) { (void)ns; }
 __attribute__((weak)) uint64_t arch_clock_raw_ns(void) { return mono_ns(); }
 __attribute__((weak)) int rtc_wakealarm_set(int64_t at) { (void)at; return -EINVAL; }
@@ -72,12 +75,39 @@ void pm_register(pm_ops_t *ops)
 	if (pm_n < PM_MAX) pm_list[pm_n++] = ops;
 	else kprintf(KERN_WARN "PM: no room for %s\n", ops->name);
 }
+EXPORT_STAY(pm_register);
+
+static int drv_sleeps(const pm_ops_t *o) { return o->suspend || o->dev_suspend; }
+static int drv_wakes(const pm_ops_t *o) { return o->resume || o->dev_resume; }
+static int drv_suspend(pm_ops_t *o, int kind)
+{
+	int e = o->dev_suspend ? o->dev_suspend(o->priv, kind) : o->suspend(kind);
+	if (!e && o->pci) pci_sleep(o->pci);
+	return e;
+}
+static void drv_resume(pm_ops_t *o, int kind)
+{
+	if (!drv_wakes(o)) return;
+	if (o->pci) pci_wake(o->pci);            /* lost or not, the driver gives back what it holds */
+	if (o->dev_resume) o->dev_resume(o->priv, kind); else o->resume(kind);
+}
+
+/* Every driver sleeps: now the slots, and before the first of them wakes again. */
+static void slots(int on, int kind)
+{
+	pci_sleep_t *p[PM_MAX];
+	int n = 0;
+	if (on) { if (kind == SLEEP_S2IDLE) acpi_low_power(0); pci_give_power(); return; }
+	for (int i = 0; i < pm_n; i++) if (pm_list[i]->pci) p[n++] = pm_list[i]->pci;
+	pci_cut_power(p, n);
+	if (kind == SLEEP_S2IDLE) acpi_low_power(1);
+}
 
 /* deep only: a device that loses its state in S3 and has nobody to restore it */
 static const char *pm_blocker(void)
 {
 	for (int i = 0; i < pm_n; i++)
-		if (pm_list[i]->powers_off && !pm_list[i]->resume) return pm_list[i]->name;
+		if (pm_list[i]->powers_off && !drv_wakes(pm_list[i])) return pm_list[i]->name;
 	return 0;
 }
 
@@ -176,23 +206,25 @@ int sleep_enter(int kind)
 	block_flush_all();
 
 	for (i = pm_n - 1; i >= 0; i--) {
-		if (!pm_list[i]->suspend) continue;
+		if (!drv_sleeps(pm_list[i])) continue;
 		kprintf(KERN_INFO "PM: suspending %s\n", pm_list[i]->name);
-		int e = pm_list[i]->suspend(kind);
+		int e = drv_suspend(pm_list[i], kind);
 		if (e) {
 			kprintf(KERN_WARN "PM: %s refused to suspend (%d)\n", pm_list[i]->name, e);
 			for (int j = i + 1; j < pm_n; j++)
-				if (pm_list[j]->resume) pm_list[j]->resume(kind);
+				drv_resume(pm_list[j], kind);
 			err = fail("suspend_devices", e);
 			goto out;
 		}
 	}
 
+	slots(0, kind);
 	if (pm_test == TEST_DEVICES) {
 		kprintf(KERN_INFO "PM: test: devices are suspended, back in 5 s\n");
 		ksleep_ms(5000);
+		slots(1, kind);
 		for (i = 0; i < pm_n; i++)
-			if (pm_list[i]->resume) pm_list[i]->resume(kind);
+			drv_resume(pm_list[i], kind);
 		n_success++;
 		goto out;
 	}
@@ -236,8 +268,9 @@ int sleep_enter(int kind)
 	in_progress = 0;
 	vdso_sleep(0);
 	watchdog_wake();
+	slots(1, kind);
 	for (i = 0; i < pm_n; i++)
-		if (pm_list[i]->resume) pm_list[i]->resume(kind);
+		drv_resume(pm_list[i], kind);
 	unpin(&old);
 
 	if (w >= 0) {

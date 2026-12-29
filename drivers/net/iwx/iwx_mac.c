@@ -624,6 +624,8 @@ iwx_attach_thread(void *arg)
 	w->driver = "iwlwifi";
 	w->ops = &iwx_ops;
 	w->priv = sc;
+	sc->sleep = (pci_sleep_t){ .bus = sc->pci.bus, .dev = sc->pci.dev, .fn = sc->pci.fn };
+	w->pci = &sc->sleep;
 	workq_start(&sc->wq, "iwx", 1);
 	sc->registered = 1;
 	err = wiphy_register(w);

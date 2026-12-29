@@ -34,6 +34,8 @@ typedef struct dev_attr {
 	int (*show)(device_t *d, const struct dev_attr *a, char *buf, int cap);
 	/* one write, NUL-ended; 0 or -errno */
 	int (*store)(device_t *d, const struct dev_attr *a, const char *buf, int len);
+	uint16_t    which;         /* the driver's own: one show for many files */
+	int         cap;           /* the most it shows, 0: a page */
 } dev_attr_t;
 
 struct sysnode;
@@ -46,6 +48,7 @@ struct device {
 	const char *base;          /* without a parent: its place below /sys ("/devices/pci0000:00/0000:00:04.0");
 	                            * NULL: /devices/virtual */
 	const char *cls;           /* "sound": /sys/class/sound/NAME */
+	uint8_t     on_bus;        /* cls names a bus: /sys/bus/CLS/devices/NAME, and no directory of the class in its base */
 	const char *type;          /* DEVTYPE= in its uevent, NULL none */
 	const dev_attr_t *const *groups;   /* arrays ended by a NULL name, the list by NULL */
 	uint32_t    devt;          /* its number as st_rdev holds it (device_mkdev), 0 none */

@@ -216,9 +216,18 @@ struct drm_syncobj_transfer { uint32_t src_handle, dst_handle; uint64_t src_poin
 
 #define DRM_MODE_ENCODER_TMDS    2
 #define DRM_MODE_ENCODER_VIRTUAL 5
+#define DRM_MODE_CONNECTOR_Unknown 0
+#define DRM_MODE_CONNECTOR_VGA     1
+#define DRM_MODE_CONNECTOR_DVII    2
+#define DRM_MODE_CONNECTOR_DVID    3
+#define DRM_MODE_CONNECTOR_LVDS    7
+#define DRM_MODE_CONNECTOR_DisplayPort 10
+#define DRM_MODE_CONNECTOR_HDMIA   11
 #define DRM_MODE_CONNECTOR_eDP     14
 #define DRM_MODE_CONNECTOR_VIRTUAL 15
+#define DRM_MODE_CONNECTOR_USB     20
 #define DRM_MODE_CONNECTED       1
+#define DRM_MODE_DISCONNECTED 2
 #define DRM_MODE_SUBPIXEL_UNKNOWN 1
 
 #define DRM_MODE_PROP_RANGE     (1 << 1)

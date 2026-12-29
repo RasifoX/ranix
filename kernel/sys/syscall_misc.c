@@ -1514,7 +1514,12 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	block_flush_all();
 	fb_tty_sync();         /* no thread's turn comes after this line */
 	kprintf(KERN_INFO "reboot: system going down\n");
-	if (kexec) return kexec_execute();
+	if (kexec) {
+		xhci_stop();
+		return kexec_execute();
+	}
+	rescue_deadline((uint32_t)cmd != 0x01234567u, 30);
+	machine_rest();
 	if ((uint32_t)cmd != 0x01234567u) /* HALT, POWER_OFF */
 		board_poweroff();
 	board_reset();

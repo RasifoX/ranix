@@ -53,6 +53,10 @@ int  sleep_save_cpu(sleep_cpu_t *c);     /* 0 now; 1 when the wake page brings t
 void sleep_resume_entry(void);           /* wakeup.S: rdi = ctx, never returns */
 extern char sleep_wake_start[], sleep_wake_end[];
 
+/* cpu.c */
+void arch_sleep_wait_irq(volatile int *never);
+void arch_sleep_wait_word(volatile int *word, int while_it_is);
+
 /* smp.c */
 void lapic_timer_mask(void);
 void lapic_sleep_arm(uint64_t ns);

@@ -1179,6 +1179,7 @@ fi
 # its far end is a FIFO that loops every byte back (x86_64 test target, make test).
 if [ "$(uname -m)" = "x86_64" ]; then
 check "c-userial"    "OK"           "$(timeout 40 /bin/test_userial 2>&1 | last)"
+check "c-usbfs"      "ok"           "$(timeout 40 /bin/test_usbfs 2>&1 | grep -qE '^(OK|SKIP)' && echo ok || timeout 40 /bin/test_usbfs 2>&1 | grep FAIL | head -3 | tr '\n' ' ')"
 # USB network adapter: QEMU's usb-net (a gadget like the roboRIO's USB port) is usbnet0,
 # leased 172.22.11.x by its DHCP; bytes go round a TCP echo behind it
 check "c-usbnet"     "OK"           "$(timeout 60 /bin/test_usbnet 2>&1 | last)"

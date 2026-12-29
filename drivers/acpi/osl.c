@@ -3,13 +3,14 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /*
- * What ACPICA asks of a system, for one thread that evaluates methods (battery.c)
- * and nothing else. ACPI mode, events and interrupts are not turned on, and no
+ * What ACPICA asks of a system, for one thread at a time that evaluates methods
+ * (osl_one: battery.c, and pci_power.c around a sleep) and nothing else. ACPI mode, events and interrupts are not turned on, and no
  * _INI or _REG runs.
  *
  * A firmware method is a program from the maker of the machine, so what it reaches
  * is kept small here: it reads memory and PCI configuration, writes memory only
- * outside the RAM the kernel uses, and has the embedded controller's two ports. A
+ * outside the RAM the kernel uses, and has the embedded controller's two ports and
+ * port 0x80, where firmware shows how far it has come and nobody listens. A
  * write to another port (one of them starts firmware code in SMM) or to PCI
  * configuration is refused and ends the method; the first few are logged.
  */
@@ -110,7 +111,8 @@ ACPI_STATUS AcpiOsReadPort(ACPI_IO_ADDRESS port, UINT32 *v, UINT32 bits)
 }
 ACPI_STATUS AcpiOsWritePort(ACPI_IO_ADDRESS port, UINT32 v, UINT32 bits)
 {
-	(void)v; (void)bits;
+	(void)bits;
+	if (port == 0x80) { outb(0x80, (uint8_t)v); return AE_OK; }
 	refused("port", port);
 	return AE_ACCESS;
 }

@@ -102,6 +102,15 @@ static int backlight_blank(void)
 	return 0;
 }
 
+/* The desktop turned the screen off or on (DPMS). The last picture stays on it, and without
+ * its light it is dark, as on Linux. */
+void backlight_power(int on)
+{
+	if (backlight_get() < 0) return;
+	if (on) backlight_unblank();
+	else backlight_blank();
+}
+
 int backlight_set(int pct)
 {
 	if (backlight_get() < 0) return -19;
@@ -220,6 +229,7 @@ int igd_scanline(uint32_t *total)
 }
 #else
 void backlight_unblank(void) {}
+void backlight_power(int on) { (void)on; }
 int igd_scanline(uint32_t *total) { (void)total; return -1; }
 int backlight_get(void) { return -1; }
 int backlight_set(int pct) { (void)pct; return -19; }

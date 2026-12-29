@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/ino.h>
 #include <kernel/percpu.h>
 #include <kernel/kstat.h>
@@ -1664,6 +1665,7 @@ void cond_resched(void)
 		arch_yield();
 	}
 }
+EXPORT(cond_resched);
 void task_sleep(void) {
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *c = task_current();

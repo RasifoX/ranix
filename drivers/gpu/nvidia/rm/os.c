@@ -621,3 +621,60 @@ NV_STATUS os_get_version_info(os_version_info *v)
 NV_STATUS os_get_is_openrm(NvBool *open) { *open = NV_TRUE; return NV_OK; }
 NV_STATUS os_get_random_bytes(NvU8 *b, NvU16 n) { csprng_bytes(b, n); return NV_OK; }
 NV_STATUS os_registry_init(void) { return NV_OK; }
+
+/* ---- the card's memory while the machine sleeps ----
+ * A card without power forgets it, and with it every picture and program on the card. The core
+ * writes what is in use to a "file" before it goes and reads it back after. Here that is RAM,
+ * all of it taken before anything is stopped: when there is not enough, the sleep is refused. */
+
+typedef struct { NvU64 size; NvU32 n; uint64_t page[]; } kept_t;
+
+NvBool os_supports_kernel_suspend_notifiers(void) { return NV_TRUE; }       /* the sleep tells us: gpu.c */
+
+void os_close_file(void *file)
+{
+	kept_t *k = file;
+	if (!k) return;
+	for (NvU32 i = 0; i < k->n; i++) buddy_free(k->page[i], 0);
+	os_free_mem(k);
+}
+
+NV_STATUS os_allocate_temporary_file(void **file, NvU64 size)
+{
+	const uint64_t spare = (256ull << 20) / PAGE_SIZE;         /* for what still runs until all is asleep */
+	NvU64 n = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+	void *mem;
+	*file = NULL;
+	if (n + spare > buddy_total_pages()) return NV_ERR_INSUFFICIENT_RESOURCES;
+	if (!n || n > 1u << 26 || os_alloc_mem(&mem, sizeof(kept_t) + n * sizeof(uint64_t)) != NV_OK) return NV_ERR_INSUFFICIENT_RESOURCES;
+	kept_t *k = mem;
+	k->size = size;
+	k->n = 0;
+	while (k->n < n) {
+		void *p = buddy_alloc(0);
+		if (!p) break;
+		k->page[k->n++] = (uint64_t)p;
+	}
+	if (k->n < n || buddy_free_pages() < spare) {
+		kprintf(KERN_WARN "nvidia: %lu MB of the card's memory are in use, and there is no room for them: no sleep now\n", (unsigned long)(size >> 20));
+		os_close_file(k);
+		return NV_ERR_INSUFFICIENT_RESOURCES;
+	}
+	*file = k;
+	return NV_OK;
+}
+
+static NV_STATUS kept_copy(kept_t *k, NvU8 *buf, NvU64 size, NvU64 at, int in)
+{
+	if (!k || at > k->size || size > k->size - at) return NV_ERR_OPERATING_SYSTEM;
+	while (size) {
+		NvU64 off = at % PAGE_SIZE, n = PAGE_SIZE - off < size ? PAGE_SIZE - off : size;
+		NvU8 *p = (NvU8 *)PHYS_TO_VIRT(k->page[at / PAGE_SIZE]) + off;
+		if (in) memcpy(p, buf, n); else memcpy(buf, p, n);
+		buf += n; at += n; size -= n;
+		cond_resched();
+	}
+	return NV_OK;
+}
+NV_STATUS os_write_file(void *file, NvU8 *buf, NvU64 size, NvU64 at) { return kept_copy(file, buf, size, at, 1); }
+NV_STATUS os_read_file(void *file, NvU8 *buf, NvU64 size, NvU64 at) { return kept_copy(file, buf, size, at, 0); }

@@ -376,6 +376,8 @@ void input_power_button_add(void)
     pwr_dev = input_dev_add(&i);
 }
 
+int input_power_button_heard(void) { return input_dev_is_open(pwr_dev); }
+
 void input_power_button(int down)
 {
     input_report_key(KEY_POWER, down);

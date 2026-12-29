@@ -165,9 +165,7 @@ static void park_wait(void)
 {
 	while (park_hold) {
 		if (park_mwait) {
-			__asm__ volatile("monitor" :: "a"(&park_hold), "c"(0), "d"(0));
-			if (!park_hold) break;
-			__asm__ volatile("mwait" :: "a"(0), "c"(0));
+			arch_sleep_wait_word(&park_hold, 1);
 		} else {
 			__asm__ volatile("pause" ::: "memory");
 		}
@@ -282,6 +280,11 @@ void arch_sleep_release_cpus(int kind)
 	if (kind == SLEEP_DEEP) wake_aps_deep();
 	smp_mb();
 	park_hold = 0;
+	if (kind == SLEEP_KEXEC) return;
+	/* until each has left: one that is late would take the next sleep's hold for this one's */
+	uint64_t t0 = arch_clock_raw_ns();
+	for (int i = 1; i < smp_ncpus; i++)
+		while (park_state[i] && arch_clock_raw_ns() - t0 < 1000000000ULL) __asm__ volatile("pause" ::: "memory");
 }
 
 /* ---- s2idle ---- */
@@ -312,7 +315,7 @@ static int s2idle(void)
 	while (w == WAKE_NONE) {
 		sleep_timer_fired = 0;
 		lapic_sleep_arm(poll || sleep_limit_ns ? 1000000000ULL : 0);
-		arch_idle_deep(&never, 1);              /* sti; mwait (or hlt): back after an interrupt */
+		arch_sleep_wait_irq(&never);            /* sti; mwait (or hlt): back after an interrupt */
 		__asm__ volatile("cli");
 		nmi_watchdog_touch();
 		if ((w = acpi_sleep_wake_check(0))) break;

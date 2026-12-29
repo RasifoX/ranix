@@ -12,11 +12,18 @@
  * and is not built on its own.
  */
 
+static void ring_clear(ring_t *r);
 static int ring_init(ring_t *r)
 {
-	void *p = dma_page(&r->phys);
-	if (!p) return -1;
-	r->trb = p;
+	r->trb = dma_page(&r->phys);
+	if (!r->trb) return -1;
+	ring_clear(r);
+	return 0;
+}
+
+/* its page is empty: begin at the start */
+static void ring_clear(ring_t *r)
+{
 	r->idx = 0;
 	r->cycle = 1;
 	/* link TRB at the end loops back to the start (toggle cycle) */
@@ -25,7 +32,6 @@ static int ring_init(ring_t *r)
 	link->hi = (uint32_t)(r->phys >> 32);
 	link->status = 0;
 	link->control = TRB_TYPE(TRB_LINK) | TRB_ENT | r->cycle;
-	return 0;
 }
 
 /* push a TRB onto a transfer/command ring, advancing past the link TRB. A chained
@@ -56,6 +62,7 @@ typedef struct {
 } event_t;
 
 static int un_event(usb_dev_t *d, uint32_t dci, const event_t *ev);   /* usb_net.c */
+static int usbfs_event(usb_dev_t *d, uint32_t dci, const event_t *ev);   /* usb_devio.c */
 
 /* Events nobody is waiting for: HID reports, serial bytes, network frames and port
  * changes, wherever they turn up. */
@@ -73,6 +80,7 @@ static int event_route(xhci_t *x, const event_t *ev)
 	for (int i = 0; i < MAX_DEVS; i++) {
 		usb_dev_t *d = &g_devs[i];
 		if (!d->used || d->x != x || d->slot != slot) continue;   /* slots are per controller */
+		if (usbfs_event(d, dci, ev)) return 1;
 		if (d->net && (d->dci_in == (int)dci || d->dci_out == (int)dci))
 			return un_event(d, dci, ev);
 		if (d->ser && d->dci_in == (int)dci) {
@@ -127,20 +135,22 @@ static void ring_doorbell(xhci_t *x, uint32_t slot, uint32_t target)
 
 /* run the command ring, ring the host doorbell, wait for the command
  * completion event; returns CC and the slot id from the event. */
-static int cmd_exec(xhci_t *x, uint64_t param, uint32_t ctrl, uint8_t *out_slot)
+static int cmd_wait(xhci_t *x, uint64_t param, uint32_t ctrl, uint8_t *out_slot, uint32_t ms)
 {
 	int no = fault_cmd(x, ctrl);
 	if (no) return no;
 	uint64_t at = ring_push(&x->cmd, param, 0, ctrl);
 	ring_doorbell(x, 0, 0);
 	event_t ev;
-	while (evt_next(x, &ev, CMD_MS)) {
+	while (evt_next(x, &ev, ms)) {
 		if (TRB_GET_TYPE(ev.control) != TRB_EVT_CMD_COMP || ev.ptr != at) continue;
 		if (out_slot) *out_slot = (uint8_t)(ev.control >> 24);
 		return (int)TRB_GET_CC(ev.status);
 	}
 	return -1;
 }
+
+static int cmd_exec(xhci_t *x, uint64_t param, uint32_t ctrl, uint8_t *out_slot) { return cmd_wait(x, param, ctrl, out_slot, CMD_MS); }
 
 /* ---- input context helpers ---- */
 

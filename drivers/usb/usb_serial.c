@@ -224,6 +224,7 @@ static userial_t *ser_slot(int acm)
 		s->txq = kmalloc(US_TXQ);
 		dev_t rdev = (dev_t)((acm ? 166u : 188u) << 8 | (uint32_t)count);
 		devfs_register_device_gid_priv(s->name, S_IFCHR | 0660, DEVFS_GID_DIALOUT, rdev, &ser_fops, s);
+		devfs_node_can_go(s->name);        /* pulled: a path that was looked up before finds nothing */
 		__atomic_store_n(&g_ser[i], s, __ATOMIC_RELEASE);
 		return s;
 	}

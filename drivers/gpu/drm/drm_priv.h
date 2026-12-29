@@ -135,6 +135,8 @@ typedef struct drm_tiling { uint64_t modifier; uint16_t w, h, col; } drm_tiling_
 typedef int (*drm_ioctl_fn)(drm_filep_t *, void *);
 typedef struct { uint16_t size; uint8_t flags; drm_ioctl_fn fn; } drm_ioctl_desc_t;
 
+typedef struct drm_card drm_card_t;
+#define DRM_HEADS 16
 /* a hardware driver on top of the core (i915/, virtio/). The hooks are optional. */
 typedef struct {
 	const drm_ioctl_desc_t *ioctls;            /* indexed by nr - DRM_COMMAND_BASE */
@@ -144,13 +146,17 @@ typedef struct {
 	void (*handle_close)(drm_filep_t *fp, uint32_t handle, drm_gem_t *o);   /* under drm_lock */
 	const drm_tiling_t *tilings;              /* the layouts its buffers can have besides rows (o->modifier); a display back end need not take them */
 	uint32_t ntilings;
+	/* A card that draws, and whose outputs nothing here lights: how many heads it has, and its outputs' DRM connector
+	 * types (at most DRM_HEADS of each). KMS names them, none connected: a compositor draws only with a card whose KMS
+	 * has a CRTC, an encoder and a connector (libdrm's drmIsKMS). 0 or -errno; without drm_lock */
+	int  (*heads)(drm_card_t *c, uint32_t *crtcs, uint32_t *outputs, uint8_t *types);
 	void (*gem_free)(drm_gem_t *o);           /* the last reference is gone: call drm_gem_free_pages(o) once the device lets go of the pages, now or later, from any context */
 } drm_driver_t;
 extern const drm_driver_t *drm_drv;           /* of the card with the screen */
 
 /* A card that draws and has no screen of ours: cardN and renderD(128+N), without KMS.
  * Its pictures reach a screen as dma-bufs that the other card imports. */
-typedef struct drm_card {
+struct drm_card {
 	const drm_driver_t *drv;
 	const char *name, *desc;                  /* DRM_IOCTL_VERSION */
 	uint32_t version_major, version_minor, version_patch;
@@ -161,7 +167,7 @@ typedef struct drm_card {
 	drm_filep_t *master;
 	device_t node[2];
 	char     base[64], devname[2][24];
-} drm_card_t;
+};
 int drm_card_add(drm_card_t *c);              /* stays for good; 0 or -errno */
 
 extern mutex_t     drm_lock;

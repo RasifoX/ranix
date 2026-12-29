@@ -68,16 +68,19 @@ static int ctrl_xfer(usb_dev_t *d, uint8_t rtype, uint8_t req, uint16_t val,
 	                          TRB_TYPE(TRB_STATUS) | TRB_IOC | ((dir ? 0u : 1u) << 16));
 	ring_doorbell(x, d->slot, 1);              /* EP0 = DCI 1 */
 
+	d->ctrl_code = 0;
+	d->ctrl_left = 0;
 	event_t ev;
 	while (evt_next(x, &ev, CTRL_MS)) {
 		if (TRB_GET_TYPE(ev.control) != TRB_EVT_TRANSFER) continue;
 		if ((ev.control >> 24) != d->slot || ((ev.control >> 16) & 0x1F) != 1) continue;
 		uint32_t cc = TRB_GET_CC(ev.status);
-		if (ev.ptr != last && cc == CC_SHORT) continue;  /* a short data stage, then status */
+		if (ev.ptr != last && cc == CC_SHORT) { d->ctrl_left = (uint16_t)(ev.status & 0xFFFF); continue; }  /* a short data stage, then status */
 		if (cc == CC_SUCCESS || cc == CC_SHORT) {
 			fault_ctrl(d, rtype, req, idx);
 			return 0;
 		}
+		d->ctrl_code = (uint8_t)cc;
 		break;
 	}
 	/* a stalled request, a transfer error or no answer: the pipe has to take the next one */

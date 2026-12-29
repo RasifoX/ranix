@@ -80,6 +80,19 @@ void hid_kbd_report(struct input_dev *d, uint8_t prev[8], const uint8_t *r)
 	for (int i = 0; i < 8; i++) prev[i] = r[i];
 }
 
+void hid_kbd_keys(struct input_dev *d, uint8_t held[32], const uint8_t now[32])
+{
+	uint8_t mods = held[0xE0 / 8] ^ now[0xE0 / 8];
+	for (int i = 0; i < 8; i++)
+		if (mods & (1u << i))
+			input_usb_key(d, hid_mod[i], (now[0xE0 / 8] >> i) & 1, 0x700E0u + (uint32_t)i);
+	for (int down = 0; down < 2; down++)       /* what was let go first */
+		for (unsigned u = 4; u < 0xE0; u++)
+			if ((held[u / 8] ^ now[u / 8]) & (1u << (u % 8)) && (now[u / 8] >> (u % 8) & 1) == down)
+				key_change(d, (uint8_t)u, down);
+	for (int i = 0; i < 32; i++) held[i] = now[i];
+}
+
 int hid_kbd_repeat_due(void)
 {
 	return rep_code && (int64_t)(kernel_ticks - rep_at) >= 0;

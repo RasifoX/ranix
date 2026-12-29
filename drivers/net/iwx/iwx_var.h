@@ -238,6 +238,7 @@ struct iwx_self_init_dram {
 struct iwx_softc {
 	wiphy_t  w;
 	pci_fn_t pci;
+	pci_sleep_t	sleep;
 	uint8_t *sc_sh;             /* the registers */
 	uint8_t  sc_cap_off;        /* PCIe capability */
 	int      irq;

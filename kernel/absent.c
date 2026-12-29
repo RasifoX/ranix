@@ -40,6 +40,8 @@
 
 /* USB */
 WEAK void xhci_init(void) {}
+WEAK void xhci_stop(void) {}
+WEAK void backlight_power(int on) { (void)on; }
 WEAK void uhci_init(void) {}
 WEAK void ehci_route_init(void) {}
 
@@ -85,6 +87,7 @@ WEAK void fuse_register(void) {}
 
 /* RESCUE. A restart asked with SysRq must still happen; nothing syncs first. */
 WEAK void rescue_init(void) {}
+WEAK void rescue_deadline(int off, unsigned seconds) { (void)off; (void)seconds; }
 WEAK void emergency_act(int act, unsigned grace_s)
 {
 	(void)grace_s;
@@ -196,6 +199,7 @@ WEAK struct input_dev *input_dev_add(const input_dev_info_t *info) { (void)info;
 WEAK void input_dev_report(struct input_dev *d, uint16_t type, uint16_t code, int32_t value) { (void)d; (void)type; (void)code; (void)value; }
 WEAK void input_dev_sync(struct input_dev *d) { (void)d; }
 WEAK void input_dev_gone(struct input_dev *d) { (void)d; }
+WEAK int  input_dev_is_open(struct input_dev *d) { (void)d; return 0; }
 WEAK int  input_dev_grabbed(struct input_dev *d) { (void)d; return 0; }
 WEAK int  input_dev_key_held(struct input_dev *d, unsigned code) { (void)d; (void)code; return 0; }
 WEAK void input_dev_rep(struct input_dev *d, int *delay, int *period) { (void)d; *delay = 250; *period = 33; }
@@ -220,6 +224,7 @@ WEAK long sys_kexec_file_load(int kernel_fd, int initrd_fd, unsigned long cmdlin
 }
 WEAK int  arch_kexec_supported(void) { return 0; }
 WEAK void kexec_quiesce_register(void (*fn)(void)) { (void)fn; }
+WEAK void kexec_quiesce_run(void) {}
 WEAK int  kexec_loaded(void)  { return 0; }
 WEAK long kexec_execute(void) { return -ENOSYS; }
 WEAK long kexec_prepare(void) { return -ENOSYS; }

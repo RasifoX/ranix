@@ -12,6 +12,7 @@ that the persistent log is on by default when its RAM is usable.
 | Option | Meaning |
 |---|---|
 | `ranix.watchdog=N` | Reset N seconds after the last pet. Clamped to 10..1227; 0 is off. Also turns on reset-on-panic. |
+| `ranix.resetwd=N` | With `ranix.watchdog`: the timer runs on through a restart and ends one that hangs, N seconds after it began. Off by default: the timer goes on counting after the reset and would strike in the firmware's setup or a boot menu too. For machines nobody stands at. |
 | `panic=N` | Reset N seconds after a panic. `panic=0` freezes; a negative value resets at once. Without it, `ranix.watchdog` implies 5 s and a plain boot freezes. |
 | `ranix.pstore=off` | No persistent log. |
 | `ranix.pstore=0xADDR` | Move the log. Must be 1 MiB aligned, in usable RAM, clear of boot data. |

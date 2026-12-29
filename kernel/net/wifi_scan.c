@@ -544,7 +544,7 @@ static void wifi_thread(void)
         for (int i = 0; wiphy_get(i); i++) {
             wiphy_t *w = wiphy_get(i);
             wifi_if_t *wif = w->wif;
-            if (!wif || !wif->tx_buf) continue;
+            if (!wif || !wif->tx_buf || w->asleep) continue;
             mutex_lock(&w->mtx);
             wifi_settle(wif);
             if (rx_step(wif)) wifi_work = 1;

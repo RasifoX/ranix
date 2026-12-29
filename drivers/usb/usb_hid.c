@@ -18,10 +18,16 @@
 /* ---- HID: keyboards and mice ---- */
 
 
-/* boot keyboard reports: drivers/usb/hid_kbd.c, shared with UHCI */
-static void kbd_report(hid_ep_t *h, const uint8_t *r)
+/* Boot keyboard reports: drivers/usb/hid_kbd.c, shared with UHCI. One whose descriptor
+ * says more is read by that (hid_kbdmap.c). */
+static void kbd_report(hid_ep_t *h, const uint8_t *r, uint32_t len)
 {
-	hid_kbd_report(h->idev, h->prev, r);
+	uint8_t now[32];
+	if (h->by_map) {
+		if (hid_kbdmap_report(&h->km, r, len, now)) hid_kbd_keys(h->idev, h->held, now);
+	} else if (h->strict ? len == 8 && !r[1] : len >= 8) {
+		hid_kbd_report(h->idev, h->prev, r);
+	}
 }
 
 static int32_t get_bits(const uint8_t *r, uint32_t len, uint32_t off, uint32_t size)
@@ -241,7 +247,7 @@ static void hid_event(usb_dev_t *d, hid_ep_t *h, uint32_t status)
 		for (uint32_t i = 0; i < got && i < 4; i++) m |= (uint32_t)h->buf[i] << (i * 8);
 		__atomic_fetch_or(&d->hub_change, m, __ATOMIC_SEQ_CST);
 	} else if (h->kind == HID_KBD) {
-		if (got >= 8) kbd_report(h, h->buf);
+		kbd_report(h, h->buf, got);
 	} else if (h->kind == HID_JOY || h->kind == HID_XPAD || h->kind == HID_GIP) {
 		if (h->kind == HID_JOY) hj_report(h->joy, h->buf, got, joy_emit, h->idev);
 		else if (h->kind == HID_XPAD) hj_xpad_report(h->buf, got, joy_emit, h->idev);
@@ -438,8 +444,11 @@ static void gip_start(usb_dev_t *d, hid_ep_t *h)
 /* the lock lights on a keyboard: HID SET_REPORT, output report, one byte */
 static void kbd_leds(usb_dev_t *d, hid_ep_t *h)
 {
-	d->dma[0] = input_kbd_leds();
-	ctrl_xfer(d, 0x21, 0x09, 0x0200, h->iface, 1, 0);
+	uint16_t n = 0;
+	if (h->by_map && !h->km.leds) return;
+	if (h->by_map && h->km.led_id) d->dma[n++] = h->km.led_id;
+	d->dma[n++] = input_kbd_leds();
+	ctrl_xfer(d, 0x21, 0x09, (uint16_t)(0x0200 | (h->by_map ? h->km.led_id : 0)), h->iface, n, 0);
 }
 
 /* After SET_CONFIGURATION: name each interface, open its endpoint, start listening.
@@ -451,7 +460,18 @@ static int hid_attach(usb_dev_t *d, uint32_t speed)
 	for (int i = 0; i < d->nhid; i++) {
 		hid_ep_t src = d->hid[i], *h = &d->hid[keep];
 		if (src.kind == HID_KBD) {
-			ctrl_xfer(d, 0x21, 0x0B, 0, src.iface, 0, 0);   /* boot protocol */
+			/* The interfaces of gaming mice and keyboards say boot keyboard and send
+			 * numbered reports whatever protocol is asked for (a Razer receiver,
+			 * 1532:00b9: every key press came with Ctrl and Alt). So the descriptor
+			 * is read here too; a plain keyboard's is the boot report itself. */
+			memset(d->dma, 0, 1024);
+			int got = ctrl_xfer(d, 0x81, 6, 0x2200, src.iface, 1024, 1) == 0;
+			int keys = got && hid_kbdmap_parse(d->dma, 1024, &src.km);
+			if (got && src.km.inputs && !keys) continue;     /* a keyboard without keys: volume, the maker's own */
+			src.strict = (uint8_t)!keys;
+			src.by_map = (uint8_t)(keys && !hid_kbdmap_is_boot(&src.km));
+			if (src.by_map) kprintf(KERN_INFO "xhci: port %d keyboard iface %u read by its descriptor: %u fields%s\n", d->port + 1, src.iface, src.km.nf, src.km.numbered ? ", numbered reports" : "");
+			ctrl_xfer(d, 0x21, 0x0B, src.by_map, src.iface, 0, 0);   /* report protocol, or boot */
 			ctrl_xfer(d, 0x21, 0x0A, 0, src.iface, 0, 0);   /* report on change only */
 			kbd_leds(d, &src);                               /* the locks as they stand */
 		} else if (src.kind == HID_XPAD || src.kind == HID_GIP) {

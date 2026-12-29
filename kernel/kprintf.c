@@ -220,16 +220,16 @@ void klog_set_console_level(int level) { console_level = level; }
 int  klog_get_console_level(void)      { return console_level; }
 
 /* Linux's console_loglevel N lets through messages of priority below N (0
- * emergency .. 7 debug); Ranix's levels group those: error 0-3, warning 4,
- * info 5-6, debug 7. dmesg -n and /proc/sys/kernel/printk speak Linux's. */
+ * emergency .. 7 debug); Ranix's levels group those: critical 0-2, error 3,
+ * warning 4, info 5-6, debug 7. A panic is shown at every level. dmesg -n and /proc/sys/kernel/printk speak Linux's. */
 int klog_level_from_linux(int n)
 {
-	return n <= 4 ? KLOG_ERR : n == 5 ? KLOG_WARN : n <= 7 ? KLOG_INFO : KLOG_DEBUG;
+	return n <= 3 ? KLOG_CRIT : n == 4 ? KLOG_ERR : n == 5 ? KLOG_WARN : n <= 7 ? KLOG_INFO : KLOG_DEBUG;
 }
 
 int klog_level_to_linux(int level)
 {
-	return level <= KLOG_ERR ? 4 : level == KLOG_WARN ? 5 : level == KLOG_INFO ? 7 : 8;
+	return level <= KLOG_CRIT ? 3 : level == KLOG_ERR ? 4 : level == KLOG_WARN ? 5 : level == KLOG_INFO ? 7 : 8;
 }
 
 void klog_setup(void)
@@ -466,7 +466,7 @@ void kprintf(const char *fmt, ...)
     if (slot >= 0) { cap_slot = slot; cap_len = 0; cap_buf = rl[slot].last; }
     if (!cont || at_line_start) {
         line_level = level;
-        if (level <= KLOG_ERR) splash_error_line();   /* an error is never hidden */
+        if (level <= KLOG_ERR && level <= console_level) splash_error_line();   /* what comes to the screen is not hidden there */
     }
     console_on = !locked || line_level <= console_level;
 

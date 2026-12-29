@@ -239,7 +239,7 @@ void board_reset(void)
 	const char *only = cmdline_get("ranix.resetvia", via, sizeof(via));
 
 	__asm__ volatile("cli");
-	watchdog_off();
+	watchdog_over_reset();
 	pstore_end(PSTORE_STATE_REBOOT, NULL);
 	__asm__ volatile("wbinvd");
 

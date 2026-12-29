@@ -203,6 +203,8 @@ static int mt_report(input_dev_t *d, uint16_t code, int32_t *value)
 	return 1;
 }
 
+int input_dev_is_open(struct input_dev *d) { return d && __atomic_load_n(&d->opens, __ATOMIC_RELAXED) > 0; }
+
 void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t value)
 {
 	if (!d) return;

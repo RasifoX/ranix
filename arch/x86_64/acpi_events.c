@@ -7,9 +7,9 @@
  * GPE. Ranix runs no AML, so only what needs none is taken:
  *
  *   Power button  PWRBTN_STS in PM1 (fixed hardware). A press is a KEY_POWER key
- *                 (the desktop shows its shut-down question) and SIGPWR to init
- *                 (fjord-sys: with a desktop it lets the desktop ask; without
- *                 one, or pressed twice, it shuts down in order).
+ *                 (the desktop shows its shut-down question); while nobody
+ *                 reads the button's own device, SIGPWR to init as well, which
+ *                 can then shut down in order.
  *   EC GPE        the bit named by the EC device's Name (_GPE, n) in the DSDT,
  *                 a constant the AML need not run for. It wakes the EC event
  *                 reader (drivers/input/ec_keys.c) instead of a timer.
@@ -90,9 +90,12 @@ void acpi_power_pressed(void)
 	press_again = now + TIMER_HZ / 2;
 	presses++;
 	kprintf(KERN_INFO "acpi: power button\n");
+	int heard = input_power_button_heard();
 	input_power_button(1);
 	input_power_button(0);
-	process_t *init = proc_get(1);
+	/* logind or a desktop has the button and decides; without one init hears of it. systemd
+	 * takes the signal for a power failure */
+	process_t *init = heard ? NULL : proc_get(1);
 	if (init) {
 		task_signal_group(init, SIGPWR);
 		proc_put(init);

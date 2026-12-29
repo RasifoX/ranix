@@ -97,6 +97,7 @@ void mutex_lock(mutex_t *m);
  * may wait behind another task's long hold, so a stuck holder never makes its
  * waiters unkillable too. */
 int  mutex_lock_killable(mutex_t *m);
+int  mutex_trylock(mutex_t *m);   /* 1: taken; 0: another has it, and nothing was waited for */
 void mutex_unlock(mutex_t *m);
 
 /*

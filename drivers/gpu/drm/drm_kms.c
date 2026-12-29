@@ -1088,7 +1088,7 @@ int drm_ioctl_getproperty(drm_filep_t *fp, void *d)
 static int set_prop(uint32_t obj, uint32_t type, uint32_t prop, uint64_t v)
 {
 	if (obj == ID_CONNECTOR && (type == DRM_MODE_OBJECT_CONNECTOR || type == DRM_MODE_OBJECT_ANY)) {
-		if (prop == PROP_DPMS) { if (v > 3) return -EINVAL_; K.dpms = (uint32_t)v; return 0; }
+		if (prop == PROP_DPMS) { if (v > 3) return -EINVAL_; K.dpms = (uint32_t)v; backlight_power(!v); return 0; }
 		return -EINVAL_;
 	}
 	if (obj == ID_CRTC || obj == ID_PLANE_PRIMARY || obj == ID_PLANE_CURSOR || obj == ID_ENCODER) return -EINVAL_;

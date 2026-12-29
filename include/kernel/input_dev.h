@@ -115,6 +115,7 @@ static inline void input_dev_setkey(input_dev_info_t *i, unsigned code)
 
 struct input_dev;
 struct input_dev *input_dev_add(const input_dev_info_t *info);
+int  input_dev_is_open(struct input_dev *d);    /* a program has it */
 void input_dev_report(struct input_dev *d, uint16_t type, uint16_t code, int32_t value);
 void input_dev_sync(struct input_dev *d);
 void input_dev_gone(struct input_dev *d);

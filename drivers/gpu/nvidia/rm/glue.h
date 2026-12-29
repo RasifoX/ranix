@@ -8,6 +8,8 @@
 #define NVIDIA_RM_GLUE_H
 
 #include <uapi/types.h>
+#include <kernel/pci.h>
+#include <kernel/sleep.h>
 #include <kernel/ktimer.h>
 #include <kernel/list.h>
 #include <kernel/sync.h>
@@ -99,12 +101,19 @@ typedef struct nvk_gpu {
 	work_t       bh_locked, bh_unlocked;
 	ktimer_t     rc_timer;
 	work_t       rc_work;
+	pci_sleep_t  where;             /* a sleep: gpu.c */
+	pm_ops_t     pm;
+	uint8_t      slept;
 } nvk_gpu_t;
 
 /* fn(a, b, c) on a stack large enough for the core: every call into it that a
  * program, a thread, a timer or an interrupt begins goes through here (stack.c) */
 typedef long (*nvk_call_t)(long a, long b, long c);
 long nvk_deep(nvk_call_t fn, long a, long b, long c);
+long nvk_enter(nvk_call_t fn, long a, long b, long c);   /* the same for a program's call: it waits while the cards sleep */
+void nvk_modeset_hold(int on);
+void nvk_modeset_sleep(NvU32 gpu_id);
+void nvk_modeset_wake(NvU32 gpu_id);
 int  nvk_stacks_init(void);
 
 extern nvk_gpu_t nvk_ctl;

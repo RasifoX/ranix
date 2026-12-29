@@ -43,6 +43,9 @@ void disk_movable_init(void);                    /* the same for disks (drivers/
 void ahci_init(void);
 void nvme_init(void);
 void xhci_init(void);
+void xhci_stop(void);
+void rescue_deadline(int off, unsigned seconds);   /* whatever happens, a power-off or a reset by then (kernel/rescue.c) */
+void machine_rest(void);           /* before a reset or a power-off (kernel/machine_rest.c) */
 void rtl8168_init(void);
 void e1000_init(void);
 void rtw8723_init(void);

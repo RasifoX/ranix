@@ -24,6 +24,7 @@
 #include <kernel/net/socket.h>
 #include <kernel/kprintf.h>
 #include <kernel/mm/heap.h>
+#include <kernel/pci.h>
 #include <kernel/lib/string.h>
 #include <kernel/errno.h>
 #include <kernel/vfs.h>
@@ -150,6 +151,30 @@ static void wifi_pick_name(char *out)
     memcpy(out, "wlan", 5);
 }
 
+/* A sleep, for every driver the same: the network is left and the radio off; after it the
+ * radio is on again and whoever manages the network joins. The mutex is held all the
+ * while, and with it all who would use the radio. */
+static int wifi_suspend(void *priv, int kind)
+{
+    wiphy_t *w = priv;
+    (void)kind;
+    mutex_lock(&w->mtx);
+    w->asleep = 1;
+    if (!w->pci || !w->pci->lost) wifi_radio(w->wif, 0);
+    return 0;
+}
+
+static void wifi_resume(void *priv, int kind)
+{
+    wiphy_t *w = priv;
+    (void)kind;
+    int lost = w->pci && w->pci->lost;       /* it stays asleep, but nobody waits for it */
+    if (!lost && !w->wif->dev->admin_down) wifi_radio(w->wif, 1);
+    w->asleep = (uint8_t)lost;
+    mutex_unlock(&w->mtx);
+    wifi_kick();
+}
+
 int wiphy_register(wiphy_t *w)
 {
     if (!w || !w->ops || !w->ops->tx || !w->ops->set_channel || !w->nchans) return -EINVAL;
@@ -207,6 +232,9 @@ int wiphy_register(wiphy_t *w)
     mutex_lock(&w->mtx);
     wifi_radio(wif, 1);   /* an interface is born up here */
     mutex_unlock(&w->mtx);
+    w->pm = (pm_ops_t){ .name = w->driver ? w->driver : "wifi", .priv = w, .dev_suspend = wifi_suspend,
+                        .dev_resume = wifi_resume, .pci = w->pci };
+    pm_register(&w->pm);
     /* a driver whose firmware is on the disk comes when udev and NetworkManager run */
     sysfs_net_event(d, "add");
     netlink_link_notify(d);

@@ -144,6 +144,7 @@ int acpi_ec_events_look(void)
 {
 	char q[5];
 	while (asleep) { parked = 1; ksleep_ms(50); }      /* no method runs until the machine is awake again */
+	mutex_lock(&osl_one);
 	static uint64_t next_try;               /* one that has been silent for long is asked every 5 s */
 	for (int i = 0; i < 16 && (failures < 10 || kernel_ticks >= next_try); i++) {
 		UINT32 held;
@@ -163,6 +164,7 @@ int acpi_ec_events_look(void)
 	if (lid_again) { lid_again = 0; lid_look(); }
 	int r = changed;
 	changed = 0;
+	mutex_unlock(&osl_one);
 	return r;
 }
 

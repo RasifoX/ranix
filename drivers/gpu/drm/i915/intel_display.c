@@ -27,6 +27,7 @@
 #include "../drm_priv.h"
 #include "intel_display.h"
 #include "ranix_gt.h"
+#include <kernel/sleep.h>
 
 /* Gen9 display registers, pipe A; pipes B and C are +0x1000 each */
 #define PIPEDSL(p)        (0x70000 + (p) * 0x1000)
@@ -54,7 +55,7 @@
 static struct {
 	volatile uint8_t *mmio;    /* BAR0: registers, GGTT at +8 MiB */
 	int      pipe;
-	int      watched;          /* Gen12 and later: only the beam is read, D.mmio is nobody else's */
+	int      watched;          /* Gen12 and later: only the beam is read, and the planes stop in a sleep; D.mmio is nobody else's */
 	int      hwcount;          /* the pipe frame counter moves */
 	uint32_t vtotal, vblank_start, vdisplay;
 	uint64_t line_ns;
@@ -386,12 +387,46 @@ static drm_display_t watched = {
 	.vblank = vblank, .wait_vblank_start = wait_vblank_start, .debug = watch_debug,
 };
 
+/* ── a sleep ──
+ * The panel is dark, but its picture would still be read from memory sixty times a second, and
+ * neither the memory nor the processor's package gets any rest. The planes stop, the pipe goes on
+ * with black, and the link to the panel stays as the firmware trained it. */
+#define PLANES 7                             /* 1 to 6 of the pipe, 0x100 apart, and its cursor */
+static uint32_t plane_ctl(int i) { return i < PLANES - 1 ? (uint32_t)(PLANE_CTL(D.pipe) + i * 0x100) : (uint32_t)(0x70080 + D.pipe * 0x1000); }
+static uint32_t plane_arm(int i) { return i < PLANES - 1 ? (uint32_t)(PLANE_SURF(D.pipe) + i * 0x100) : (uint32_t)(0x70084 + D.pipe * 0x1000); }
+static uint32_t slept[PLANES];               /* what is given back, 0: it was off */
+
+static int planes_off(int kind)
+{
+	if (kind != SLEEP_S2IDLE) return 0;    /* S3 takes the registers: the firmware or nobody lights it again */
+	for (int i = 0; i < PLANES; i++) {
+		uint32_t c = rd(plane_ctl(i)), on = i < PLANES - 1 ? PLANE_CTL_ENABLE : 0x3F;       /* the cursor has a mode, 0 for none */
+		slept[i] = c != ~0u && c & on ? c : 0;
+		if (!slept[i]) continue;
+		wr(plane_ctl(i), c & ~on);
+		wr(plane_arm(i), rd(plane_arm(i)));
+	}
+	drm_sleep_ms(40);                    /* taken over at the next frame */
+	return 0;
+}
+static void planes_on(int kind)
+{
+	(void)kind;
+	for (int i = 0; i < PLANES; i++) {
+		if (!slept[i]) continue;
+		wr(plane_ctl(i), slept[i]);
+		wr(plane_arm(i), rd(plane_arm(i)));
+		slept[i] = 0;
+	}
+}
+static pm_ops_t planes_pm = { .name = "i915 planes", .suspend = planes_off, .resume = planes_on };
+
 static const drm_display_t *watch_probe(uint64_t bar, uint16_t id, const drm_fw_fb_t *fb,
                                         struct drm_mode_modeinfo *mode, uint64_t *frame_ns)
 {
 	struct drm_mode_modeinfo m = *mode;
 	D.watched = 1;
-	D.mmio = ioremap(bar, WATCH_REGS, VM_READ | VM_NOCACHE | VM_DEVICE);
+	D.mmio = ioremap(bar, WATCH_REGS, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	if (!D.mmio) return NULL;
 	D.pipe = -1;
 	for (int p = 0; p < 4 && D.pipe < 0; p++) {   /* a pipe without power reads as all ones or zeros */
@@ -445,7 +480,11 @@ const drm_display_t *intel_display_probe(const drm_fw_fb_t *fb, struct drm_mode_
 	if (!gen12 && hi != 0x19 && hi != 0x59 && hi != 0x3E && hi != 0x9B) return NULL;   /* Gen9 display */
 	uint64_t bar = (pci_read32(b, dv, fn, PCI_BAR0) & ~0xFULL) | (uint64_t)pci_read32(b, dv, fn, PCI_BAR1) << 32;
 	if (!bar) return NULL;
-	if (gen12) return cmdline_has("ranix.nobeam") ? NULL : watch_probe(bar, id, fb, mode, frame_ns);
+	if (gen12) {
+		const drm_display_t *w = cmdline_has("ranix.nobeam") ? NULL : watch_probe(bar, id, fb, mode, frame_ns);
+		if (w) pm_register(&planes_pm);
+		return w;
+	}
 	D.mmio = ioremap(bar, 0x1000000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	if (!D.mmio) return NULL;
 	D.fb = *fb;
@@ -468,5 +507,6 @@ const drm_display_t *intel_display_probe(const drm_fw_fb_t *fb, struct drm_mode_
 	        id, 'A' + D.pipe, D.fw_ctl, D.fw_surf, D.fw_stride, D.vtotal,
 	        (unsigned)(*frame_ns / 1000000), (unsigned)(*frame_ns / 1000 % 1000),
 	        (unsigned long)(D.gtt_entries * PAGE_SIZE >> 20), *can_flip ? ", flips" : "");
+	pm_register(&planes_pm);
 	return &intel_display;
 }

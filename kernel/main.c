@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/export.h>
 #include <kernel/lib/sha256.h>
 #include <kernel/board.h>
 #include <kernel/cmdline.h>
@@ -57,6 +58,7 @@
 
 fb_info_t global_fb;
 uint64_t  global_fb_phys = 0;
+EXPORT(global_fb_phys);
 
 
 /* Read the command line from the device tree, then start the kernel log. */

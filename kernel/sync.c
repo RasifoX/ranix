@@ -842,6 +842,8 @@ int mutex_lock_killable(mutex_t *m)
 	}
 }
 
+int mutex_trylock(mutex_t *m) { return mutex_take(m, __builtin_return_address(0)); }
+
 void mutex_unlock(mutex_t *m)
 {
 	m->owner = 0;

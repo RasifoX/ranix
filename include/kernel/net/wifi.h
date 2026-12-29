@@ -17,6 +17,7 @@
  * below. Design, and what a driver gives and gets: docs/WIFI.md. */
 
 #include <uapi/types.h>
+#include <kernel/sleep.h>
 #include <kernel/sync.h>
 
 struct netdev;
@@ -236,7 +237,10 @@ typedef struct wiphy {
     const char *driver;           /* its driver's name, for sysfs and logs */
     const wiphy_ops_t *ops;
     void       *priv;             /* the driver's */
+    struct pci_sleep_dev *pci;    /* its card, to go to D3 in a sleep; NULL: only its radio goes off */
     /* the core's */
+    pm_ops_t    pm;
+    volatile int asleep;          /* in a sleep: its mutex is taken from the start to the end */
     int         idx;              /* phyN, set at registration */
     char        name[16];
     uint16_t    freq;             /* the current channel, 0 until set */

@@ -402,6 +402,20 @@ void watchdog_off(void)
 	watchdog_sleep();
 }
 
+/* ranix.resetwd=SECONDS, with ranix.watchdog: a reset that hangs is ended by the hardware.
+ * Only for a machine that starts by itself in less than that, with nobody in its boot menu
+ * or its setup: there the timer would strike too. No locks, as cmdline_get. */
+void watchdog_over_reset(void)
+{
+	char buf[16];
+	int ok = 0;
+	unsigned secs = wd_armed && cmdline_get("ranix.resetwd", buf, sizeof(buf)) ? parse_uint(buf, &ok) : 0;
+	watchdog_sleep();
+	if (!ok || !secs) return;
+	if (secs < WD_SECS_MIN) secs = WD_SECS_MIN;
+	wd_hw->start(secs > wd_hw->max_secs ? wd_hw->max_secs : secs);
+}
+
 void watchdog_wake(void)
 {
 	if (!wd_armed) return;

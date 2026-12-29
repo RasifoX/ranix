@@ -298,6 +298,16 @@ NvBool nvkms_ioctl_from_kapi_try_pmlock(struct nvkms_per_open *o, NvU32 cmd, voi
 void nvkms_lock_pm_from_kapi(void) {}
 void nvkms_unlock_pm_from_kapi(void) {}
 
+/* A sleep: from one to the other no call and no timer comes in, for the lock stays taken */
+void nvk_modeset_hold(int on)       /* before a card's own lock, as everywhere */
+{
+	static int held;
+	if (on && up) { nvk_lock_take(&core, 1); held = 1; }
+	else if (!on && held) { held = 0; nvk_lock_give(&core, 1); }
+}
+void nvk_modeset_sleep(NvU32 id) { if (up) nvKmsSuspend(id); }
+void nvk_modeset_wake(NvU32 id) { if (up) nvKmsResume(id); }
+
 /* ---- /dev/nvidia-modeset ---- */
 
 static vfs_fops_t fops;
@@ -330,11 +340,11 @@ static long open_deep(long a, long b, long c)
 	((vfs_file_t *)a)->priv = o;
 	return 0;
 }
-static int ms_open(vfs_inode_t *in, vfs_file_t *f, int flags) { (void)in; (void)flags; return nvk_may_open() ? (int)nvk_deep(open_deep, (long)f, 0, 0) : -EACCES; }
+static int ms_open(vfs_inode_t *in, vfs_file_t *f, int flags) { (void)in; (void)flags; return nvk_may_open() ? (int)nvk_enter(open_deep, (long)f, 0, 0) : -EACCES; }
 static long close_deep(long a, long b, long c) { (void)b; (void)c; close_one((struct nvkms_per_open *)a); return 0; }
 static int ms_close(vfs_file_t *f)
 {
-	if (f->priv) nvk_deep(close_deep, (long)f->priv, 0, 0);
+	if (f->priv) nvk_enter(close_deep, (long)f->priv, 0, 0);
 	f->priv = NULL;
 	return 0;
 }
@@ -345,7 +355,7 @@ static long ioctl_deep(long a, long b, long c)
 	if (copy_from_user(&p, (void *)c, sizeof(p))) return -EFAULT;
 	return call((struct nvkms_per_open *)a, p.cmd, p.address, p.size) ? 0 : -EPERM;
 }
-static int ms_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg) { return (int)nvk_deep(ioctl_deep, (long)f->priv, (long)cmd, (long)arg); }
+static int ms_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg) { return (int)nvk_enter(ioctl_deep, (long)f->priv, (long)cmd, (long)arg); }
 static int ms_poll(vfs_file_t *f)
 {
 	return __atomic_load_n(&((struct nvkms_per_open *)f->priv)->events, __ATOMIC_ACQUIRE) ? POLLIN | POLLPRI : 0;

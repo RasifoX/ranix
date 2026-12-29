@@ -34,6 +34,12 @@ static void dev_release(usb_dev_t *d)
 }
 
 
+/* No driver here is for it: it is configured, and there for programs (usb_devio.c) */
+static int plain_attach(usb_dev_t *d, uint8_t cfgval)
+{
+	return ctrl_xfer(d, 0x00, 9, cfgval, 0, 0, 0);
+}
+
 static usb_dev_t *dev_alloc(void)
 {
 	for (int i = 0; i < MAX_DEVS; i++)
@@ -109,6 +115,7 @@ static void dev_setup(usb_dev_t *d, xhci_t *x, int port, usb_dev_t *parent, int 
 	d->speed = (uint8_t)speed;
 	d->parent = parent;
 	d->hub_port = (uint8_t)hub_port;
+	uf_kick = 1;                /* shown to programs as soon as it is what it will be */
 	if (parent) {
 		d->depth = parent->depth + 1;
 		d->route = parent->route | (uint32_t)(hub_port > 15 ? 15 : hub_port) << (parent->depth * 4);
@@ -276,8 +283,8 @@ static int enumerate(xhci_t *x, int port, usb_dev_t *parent, int hub_port, uint3
 	if (total > 4096) total = 4096;
 	if (ctrl_xfer(d, 0x80, 6, 0x0200, 0, total, 1) != 0) goto fail;
 	uint8_t cfgval = d->dma[5];
+	d->cfgval = cfgval;
 
-	/* only a disk is configured: anything else on the bus stays as we found it */
 	if (devclass == 9) {
 		if (d->depth >= 5) goto fail;       /* the spec's limit */
 		/* the descriptor is in dma, which the requests below overwrite */
@@ -297,6 +304,7 @@ static int enumerate(xhci_t *x, int port, usb_dev_t *parent, int hub_port, uint3
 	un_desc_t nd;
 	uint8_t ncfgval = cfgval;
 	if (!m.found && usbnet_find(d, ncfg, total, &nd, &ncfgval) != UN_NONE) {
+		d->cfgval = ncfgval;
 		if (usbnet_attach(d, &nd, ncfgval) != 0) goto fail;
 		return 0;
 	}
@@ -309,7 +317,7 @@ static int enumerate(xhci_t *x, int port, usb_dev_t *parent, int hub_port, uint3
 		if (m.uas_only)
 			kprintf(KERN_WARN "xhci: port %d disk offers UAS only, not supported\n", port + 1);
 		hid_scan(d, d->dma, total);
-		if (!d->nhid) goto fail;
+		if (!d->nhid) { if (plain_attach(d, cfgval)) goto fail; return 0; }
 		if (ctrl_xfer(d, 0x00, 9, cfgval, 0, 0, 0) != 0) goto fail;
 		if (hid_attach(d, speed) <= 0) goto fail;
 		return 0;

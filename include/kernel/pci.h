@@ -91,6 +91,32 @@ int  arch_pci_intx(uint8_t bus, uint8_t dev, uint8_t fn);
 #define PCI_CAP_PCIE  0x10   /* PCI Express */
 #define PCI_CAP_MSIX  0x11
 
+/* One function through a sleep (kernel/pci_sleep.c): pm_ops_t's pci names it, and
+ * kernel/suspend.c does the rest. A driver fills in the first line. */
+typedef struct pci_sleep_dev {
+	uint8_t  bus, dev, fn;
+	uint8_t  down, cold;                /* cold: its power was off, it knows nothing any more */
+	uint8_t  no_ext;
+	uint8_t  lost;                      /* it did not come back: its driver's resume finds this and leaves the card alone */
+	uint16_t devctl, linkctl, devctl2, msix;
+	uint32_t head[16], msi[4];
+	volatile uint32_t *table;            /* MSI-X: its table, and what it held */
+	uint32_t *entries, words;
+	volatile uint32_t *ext;              /* its extended configuration space, if there is a way to it */
+	uint32_t bar_size[6], latency, l1ss[2];
+} pci_sleep_t;
+void pci_sleep(pci_sleep_t *s);
+void pci_wake(pci_sleep_t *s);
+/* When all have gone to sleep: the slots whose power the firmware can switch off, if
+ * nothing in them is awake; and on again before the first of them wakes. */
+void pci_cut_power(pci_sleep_t *const *all, int n);
+void pci_give_power(void);
+void pci_survives_cut(uint8_t bus, uint8_t dev, uint8_t fn);     /* its driver sees by itself that it starts from nothing */
+int  acpi_pci_can_cut(uint8_t dev, uint8_t fn);                  /* the bridge on bus 0: drivers/acpi/pci_power.c */
+int  acpi_pci_power(uint8_t dev, uint8_t fn, int on);
+uint64_t acpi_pci_ext(uint8_t bus, uint8_t dev, uint8_t fn);    /* where its 4 KB of configuration are (MCFG); 0: not known */
+void acpi_low_power(int in);                                    /* s2idle begins, ends: drivers/acpi/low_power.c */
+
 #define PCI_VENDOR_ID   0x00
 #define PCI_DEVICE_ID   0x02
 #define PCI_COMMAND     0x04

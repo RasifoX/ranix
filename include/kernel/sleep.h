@@ -67,6 +67,11 @@ typedef struct pm_ops {
 	int  (*suspend)(int kind);
 	void (*resume)(int kind);
 	int  powers_off;                    /* its device loses state in S3 */
+	/* one of several devices of a driver: with priv, in place of the two above */
+	void *priv;
+	int  (*dev_suspend)(void *priv, int kind);
+	void (*dev_resume)(void *priv, int kind);
+	struct pci_sleep_dev *pci;          /* NULL, or the function that goes to D3 between the two */
 	struct pm_ops *next;
 } pm_ops_t;
 

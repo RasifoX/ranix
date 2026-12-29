@@ -192,6 +192,10 @@ static const char *start(void)
 	return NULL;
 }
 
+mutex_t osl_one = MUTEX_INIT;
+static volatile int running;
+int osl_running(void) { return running; }
+
 static void battery_thread(void *arg)
 {
 	(void)arg;
@@ -199,8 +203,11 @@ static void battery_thread(void *arg)
 	if (why) { kprintf(KERN_WARN "acpi: %s: no battery\n", why); return; }
 	kprintf(KERN_INFO "acpi: %d batteries and adapters, controller %s\n", nsup, osl_ec() ? "named" : "not named");
 	int events = !acpi_ec_events_start(ec_path, ec_dev);
+	running = 1;
 	while (nsup || events) {
+		mutex_lock(&osl_one);
 		for (int i = 0; i < nsup; i++) ask(&sup[i]);
+		mutex_unlock(&osl_one);
 		if (!events) { ksleep_ms(POLL_MS); continue; }
 		for (int ms = 0; ms < POLL_MS; ms += EVENT_MS) {
 			ksleep_ms(EVENT_MS);

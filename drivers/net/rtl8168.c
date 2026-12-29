@@ -61,6 +61,8 @@
  * IOAPIC. No RX or TX checksum offload, VLAN stripping, TSO or jumbo frames.
  */
 
+#include <kernel/work.h>
+#include <kernel/sleep.h>
 #include <kernel/net/net.h>
 #include <kernel/pci.h>
 #include <kernel/sync.h>
@@ -166,6 +168,7 @@
 
 #define BMCR_RESTART    0x0200
 #define BMCR_ANEG       0x1000
+#define BMCR_PDOWN      0x0800
 #define BMCR_RESET      0x8000
 #define ANAR_10_100     0x01E1  /* 802.3 selector, 10/100 half and full */
 #define GBCR_1000FD     0x0200
@@ -254,6 +257,8 @@ typedef struct {
     uint32_t tx_cur;
     int      tx_stalled;    /* ring was full: fail fast until a slot frees */
 
+    volatile int asleep;    /* suspended: its registers do not answer */
+    int msi;
     volatile int dead;      /* device stopped answering; stay away from it */
     int      syserr_logged;
     int      link_state;    /* for the speed log line only */
@@ -368,6 +373,7 @@ static void rtl_rx_arm(rtl_t *r, uint32_t i)
     d->opts1   = DESC_OWN | (i == RX_COUNT - 1 ? DESC_EOR : 0) | BUF_SIZE;
 }
 
+static void rtl_rings_fill(rtl_t *r);
 static int rtl_rings_init(rtl_t *r)
 {
     if (rtl_dma_alloc(&r->rx_ring_mem, RX_COUNT * sizeof(rtl_desc_t)) != 0 ||
@@ -379,6 +385,14 @@ static int rtl_rings_init(rtl_t *r)
     r->rx_ring = (rtl_desc_t *)r->rx_ring_mem.virt;
     r->tx_ring = (rtl_desc_t *)r->tx_ring_mem.virt;
 
+    rtl_rings_fill(r);
+    return 0;
+}
+
+/* Both rings as at the start, for a chip that begins at their first slot */
+static void rtl_rings_fill(rtl_t *r)
+{
+    r->rx_cur = r->tx_cur = 0;
     for (uint32_t i = 0; i < RX_COUNT; i++)
         rtl_rx_arm(r, i);
 
@@ -390,7 +404,6 @@ static int rtl_rings_init(rtl_t *r)
         r->tx_ring[i].addr_hi = (uint32_t)(pa >> 32);
         r->tx_ring[i].opts1   = (i == TX_COUNT - 1) ? DESC_EOR : 0;
     }
-    return 0;
 }
 
 /* ── MII access through PHYAR ────────────────────────────── */
@@ -645,13 +658,13 @@ static int rtl_tx(netdev_t *dev, skb_t *skb)
     rtl_t *r = (rtl_t *)dev->priv;
     uint32_t len = skb->len;
 
-    if (r->dead || len == 0 || len > TX_MAX_FRAME) {
+    if (r->dead || r->asleep || len == 0 || len > TX_MAX_FRAME) {
         skb_free(skb);
         return -1;
     }
 
     uint64_t f = spin_lock_irq(&r->tx_lock);
-    int full = rtl_tx_fill(r, skb->data, len, 0);
+    int full = r->asleep || rtl_tx_fill(r, skb->data, len, 0);
     spin_unlock_irq(&r->tx_lock, f);
     skb_free(skb);
     return full ? -1 : 0;
@@ -662,7 +675,7 @@ static int rtl_tx(netdev_t *dev, skb_t *skb)
 static int rtl_poll_xmit(netdev_t *dev, const void *frame, uint32_t len, int force)
 {
     rtl_t *r = (rtl_t *)dev->priv;
-    if (!r || r->dead || len == 0 || len > TX_MAX_FRAME) return -1;
+    if (!r || r->dead || r->asleep || len == 0 || len > TX_MAX_FRAME) return -1;
     if (force) return rtl_tx_fill(r, frame, len, 1) ? -1 : 0;
     uint64_t f;
     if (!spin_trylock_irq(&r->tx_lock, &f)) return -1;
@@ -708,7 +721,7 @@ static void rtl_rx_frame(netdev_t *dev, rtl_t *r, uint32_t i, uint32_t st)
 static void rtl_poll(netdev_t *dev)
 {
     rtl_t *r = (rtl_t *)dev->priv;
-    if (!r || r->dead) return;
+    if (!r || r->dead || r->asleep) return;
 
     if (atomic_cmpxchg32(&r->poll_busy, 0, 1) != 0) return;
 
@@ -764,6 +777,7 @@ static void rtl_poll(netdev_t *dev)
 static void rtl_irq(void)
 {
     rtl_t *r = &g_rtl;
+    if (r->asleep) return;
     uint16_t isr = rd16(r, REG_ISR);
 
     if (isr == 0xFFFF) return;      /* rtl_poll reports the dead device */
@@ -807,7 +821,7 @@ static int rtl_downshifted(const rtl_t *r, const rtl_phyregs_t *pr, int mbps)
 static int rtl_link_check(netdev_t *dev)
 {
     rtl_t *r = (rtl_t *)dev->priv;
-    if (r->dead) return 0;
+    if (r->dead || r->asleep) return 0;
 
     uint8_t st = rd8(r, REG_PHYSTATUS);
     int up = (st != 0xFF) && (st & PHYSTATUS_LINK);
@@ -925,6 +939,44 @@ static void rtl_diag(hw_out_t *o)
         hw_kv(o, "tally", 0);
     }
     hw_end(o);
+}
+
+static void rtl_pci_tune(rtl_t *r);
+
+/* ── sleep ───────────────────────────────────────────────── */
+
+static int rtl_suspend(void *priv, int kind)
+{
+    rtl_t *r = priv;
+    (void)kind;
+    r->asleep = 1;
+    while (atomic_cmpxchg32(&r->poll_busy, 0, 1) != 0) ksleep_ms(1);   /* held until the resume */
+    uint64_t f = spin_lock_irq(&r->tx_lock);     /* who sends now is done after this */
+    spin_unlock_irq(&r->tx_lock, f);
+    if (r->dead) return 0;
+    rtl_quiesce(r);
+    rtl_phy_write(r, MII_PAGE, 0);
+    rtl_phy_write(r, MII_BMCR, BMCR_PDOWN);
+    if (rtl_reset(r) != 0) kprintf(KERN_WARN "rtl8168: chip ignored reset before the sleep\n");
+    return 0;
+}
+
+static void rtl_resume(void *priv, int kind)
+{
+    rtl_t *r = priv;
+    (void)kind;
+    if (!r->dead) {
+        rtl_pci_tune(r);
+        if (rtl_reset(r) != 0) kprintf(KERN_ERR "rtl8168: chip reset timed out after the sleep\n");
+        rtl_rings_fill(r);
+        rtl_phy_init(r);
+        if (rtl_start(r) != 0) kprintf(KERN_ERR "rtl8168: chip did not enable tx/rx after the sleep\n");
+        if (r->msi) wr16(r, REG_IMR, IMR_RX);
+        r->link_state = 0;                       /* a new link: its watcher asks for an address again */
+    }
+    __asm__ volatile("" ::: "memory");
+    r->asleep = 0;
+    r->poll_busy = 0;
 }
 
 /* ── probe ───────────────────────────────────────────────── */
@@ -1069,6 +1121,12 @@ void rtl8168_init(void)
         irq_register_chip(VEC_MSI_FIRST, rtl_irq, "r8169", "PCI-MSI");
         wr16(r, REG_IMR, IMR_RX);
     }
+    r->msi = msi;
+    static pci_sleep_t where;
+    static pm_ops_t pm = { .name = "r8169", .dev_suspend = rtl_suspend, .dev_resume = rtl_resume, .powers_off = 1, .pci = &where };
+    where = (pci_sleep_t){ .bus = r->bus, .dev = r->dev, .fn = r->fn };
+    pm.priv = r;
+    pm_register(&pm);
 
     kprintf(KERN_INFO "rtl8168: %s at %02x:%02x.%u XID 0x%03x rev 0x%02x TxConfig 0x%08x, %s%s, no firmware patch\n",
             r->fam->name, r->bus, r->dev, r->fn, rtl_xid(txcfg), rev, txcfg,

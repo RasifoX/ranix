@@ -175,6 +175,8 @@ long sys_kexec_load(unsigned long entry, unsigned long nr, const void *segs, uns
 	return r;
 }
 
+void kexec_quiesce_run(void) { for (int i = 0; i < g_nquiesce; i++) g_quiesce[i](); }
+
 /* Everything that can fail, while the filesystems are still up: the caller on
  * the boot CPU (firmware and kernels expect the switch there), and the arch's
  * own pages. */
@@ -203,7 +205,7 @@ long kexec_execute(void)
 	        (unsigned long)g_img.entry, g_img.nseg);
 	irq_disable();
 	arch_kexec_stop_cpus();
-	for (int i = 0; i < g_nquiesce; i++) g_quiesce[i]();
+	kexec_quiesce_run();
 	watchdog_off();
 	arch_kexec_jump(&g_img);
 }

@@ -380,10 +380,11 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 	if (!a->show) return -EIO;
 	device_t *d = file_dev(n);
 	if (!d) return -ENODEV;
-	char *t = kmalloc(ATTR_BUF);
+	int cap = a->cap ? a->cap : ATTR_BUF;
+	char *t = kmalloc((size_t)cap);
 	ssize_t r = -ENOMEM;
 	if (t) {
-		r = a->show(d, a, t, ATTR_BUF);
+		r = a->show(d, a, t, cap);
 		if (r >= 0) {
 			size_t c = f->pos < r ? (size_t)(r - f->pos) : 0;
 			if (c > len) c = len;

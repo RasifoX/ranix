@@ -857,10 +857,85 @@ static int ioc_drop_master(drm_filep_t *fp, void *d)
 	return 0;
 }
 
+/* KMS of a card whose outputs nothing here lights (drm_driver_t.heads): they are named, and none is connected */
+#define DARK_CRTC 0x100u
+#define DARK_ENC  0x200u
+#define DARK_CONN 0x300u
+static int has_heads(const drm_filep_t *fp) { return fp->card && fp->card->drv && fp->card->drv->heads; }
+static int dark_ids(uint64_t to, uint32_t room, uint32_t first, uint32_t n)
+{
+	uint32_t ids[DRM_HEADS];
+	for (uint32_t i = 0; i < n; i++) ids[i] = first + i;
+	/* drm_lock is not held here */
+	return n && room >= n && to && copy_to_user((void *)(uintptr_t)to, ids, n * sizeof(ids[0])) ? -EFAULT_ : 0;
+}
+static int dark_kms(drm_filep_t *fp, uint32_t nr, void *d)
+{
+	uint32_t nc = 0, no = 0, i;
+	uint8_t type[DRM_HEADS];
+	int e = 0;
+	if (nr == DRM_NR_MODE_ADDFB || nr == DRM_NR_MODE_ADDFB2) return -EINVAL_;      /* no plane takes any format */
+	if (nr == DRM_NR_WAIT_VBLANK || nr == DRM_NR_MODE_ATOMIC || nr == DRM_NR_MODE_CREATEPROPBLOB) return -EOPNOTSUPP_;
+	if (nr == DRM_NR_MODE_GETPLANERESOURCES) { ((struct drm_mode_get_plane_res *)d)->count_planes = 0; return 0; }
+	if ((e = fp->card->drv->heads(fp->card, &nc, &no, type))) return e;
+	switch (nr) {
+	case DRM_NR_MODE_GETRESOURCES: {
+		struct drm_mode_card_res *r = d;
+		if ((e = dark_ids(r->crtc_id_ptr, r->count_crtcs, DARK_CRTC, nc)) || (e = dark_ids(r->encoder_id_ptr, r->count_encoders, DARK_ENC, no)) ||
+		    (e = dark_ids(r->connector_id_ptr, r->count_connectors, DARK_CONN, no))) return e;
+		r->count_fbs = 0;
+		r->count_crtcs = nc;
+		r->count_encoders = r->count_connectors = no;
+		r->min_width = r->min_height = 0;
+		r->max_width = r->max_height = 32767;
+		return 0;
+	}
+	case DRM_NR_MODE_GETCRTC: {
+		struct drm_mode_crtc *c = d;
+		uint32_t id = c->crtc_id;
+		if (id - DARK_CRTC >= nc) return -ENOENT_;
+		memset(c, 0, sizeof(*c));
+		c->crtc_id = id;
+		return 0;
+	}
+	case DRM_NR_MODE_GETENCODER: {
+		struct drm_mode_get_encoder *c = d;
+		if (c->encoder_id - DARK_ENC >= no) return -ENOENT_;
+		c->encoder_type = DRM_MODE_ENCODER_TMDS;
+		c->crtc_id = c->possible_clones = 0;
+		c->possible_crtcs = (1u << nc) - 1;
+		return 0;
+	}
+	case DRM_NR_MODE_GETCONNECTOR: {
+		struct drm_mode_get_connector *c = d;
+		if ((i = c->connector_id - DARK_CONN) >= no) return -ENOENT_;
+		if ((e = dark_ids(c->encoders_ptr, c->count_encoders, DARK_ENC + i, 1))) return e;
+		c->count_encoders = 1;
+		c->count_modes = c->count_props = 0;
+		c->encoder_id = 0;
+		c->connector_type = type[i];
+		c->connector_type_id = 1;
+		for (uint32_t k = 0; k < i; k++) c->connector_type_id += type[k] == type[i];
+		c->connection = DRM_MODE_DISCONNECTED;
+		c->mm_width = c->mm_height = c->pad = 0;
+		c->subpixel = DRM_MODE_SUBPIXEL_UNKNOWN;
+		return 0;
+	}
+	case DRM_NR_MODE_OBJ_GETPROPERTIES: {
+		struct drm_mode_obj_get_properties *c = d;
+		if (c->obj_id - DARK_CRTC >= nc && c->obj_id - DARK_CONN >= no) return -ENOENT_;
+		c->count_props = 0;
+		return 0;
+	}
+	}
+	return -ENOENT_;
+}
+
 static int ioc_get_cap(drm_filep_t *fp, void *d)
 {
 	struct drm_get_cap *c = d;
-	if (fp->card)
+	if (has_heads(fp) && c->capability == DRM_CAP_ASYNC_PAGE_FLIP) return (int)(c->value = 0);
+	if (fp->card && !has_heads(fp))
 		switch (c->capability) {         /* the rest is about a screen */
 		case DRM_CAP_PRIME: case DRM_CAP_TIMESTAMP_MONOTONIC: case DRM_CAP_SYNCOBJ: case DRM_CAP_SYNCOBJ_TIMELINE: break;
 		default: return -EOPNOTSUPP_;
@@ -942,6 +1017,7 @@ static int ioc_create_dumb(drm_filep_t *fp, void *d)
 	drm_gem_t *o = drm_gem_alloc(size);
 	if (!o) return -ENOMEM_;
 	o->stride = (uint32_t)pitch;             /* before the driver sees it (handle_open) */
+	o->card = fp->card;
 	uint32_t h;
 	int e = drm_gem_handle_new(fp, o, &h);
 	drm_gem_put(o);                          /* the handle holds it now */
@@ -1095,7 +1171,9 @@ static int drm_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	} else dsc = &drm_ioctls[nr];
 	if (!dsc->fn) return -EINVAL_;
 	if (fp->render && !(dsc->flags & F_RENDER)) return -EACCES_;
-	if (fp->card && (dsc->flags & F_CARD)) return -EOPNOTSUPP_;   /* no screen */
+	int empty = 0;
+	if (fp->card && (dsc->flags & F_CARD) && nr != DRM_NR_MODE_CREATE_DUMB && nr != DRM_NR_MODE_MAP_DUMB && nr != DRM_NR_MODE_DESTROY_DUMB) empty = 1;
+	if (fp->card && (dsc->flags & F_CARD) && !has_heads(fp)) return -EOPNOTSUPP_;   /* no screen */
 
 	uint8_t kbuf[256] __attribute__((aligned(8)));
 	uint32_t usize = DRM_IOC_SIZE(cmd), dir = DRM_IOC_DIR(cmd);
@@ -1105,7 +1183,9 @@ static int drm_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	if ((dir & DRM_IOC_WRITE) && n && copy_from_user(kbuf, (void *)(uintptr_t)arg, n)) return -EFAULT_;
 
 	int r;
-	if (dsc->flags & F_NOLOCK) {
+	if (empty) {
+		r = dark_kms(fp, nr, kbuf);
+	} else if (dsc->flags & F_NOLOCK) {
 		r = dsc->fn(fp, kbuf);
 	} else {
 		if (mutex_lock_killable(&drm_lock)) return -EINTR_;

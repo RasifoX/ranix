@@ -277,6 +277,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/block/nvmeq.c \
         drivers/usb/xhci.c \
         drivers/usb/hid_kbd.c \
+        drivers/usb/hid_kbdmap.c \
         drivers/usb/usb_bot.c \
         drivers/usb/ehci_route.c \
         drivers/usb/uhci.c \
@@ -1703,6 +1704,7 @@ hostpowertest:
 	sh tests/sigbit_audit.sh
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_kbd_model.c kernel/tty/kbd_model.c kernel/tty/keymaps.c drivers/input/ps2/set1.c -o $(BUILD_DIR)/host/kbd_model && $(BUILD_DIR)/host/kbd_model
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_synaptics.c drivers/input/ps2/synaptics.c -o $(BUILD_DIR)/host/synaptics && $(BUILD_DIR)/host/synaptics
+	cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_hidkbd.c drivers/usb/hid_kbdmap.c -o $(BUILD_DIR)/host/hidkbd && $(BUILD_DIR)/host/hidkbd
 	cc -std=gnu11 -Wall -Wextra -I. tests/host_ec_hotkey.c drivers/input/ec_hotkey.c -o $(BUILD_DIR)/host/ec_hotkey && $(BUILD_DIR)/host/ec_hotkey
 	cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-sign-compare -DTP_HOST -I. -Itests/host_input_dev tests/host_i2c_touchpad.c drivers/i2c/dwiic.c drivers/i2c/ihidev.c drivers/i2c/hid.c drivers/i2c/hidmt.c drivers/i2c/i2c_touchpad.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/i2c_touchpad && $(BUILD_DIR)/host/i2c_touchpad
 	cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-sign-compare -DTP_HOST -I. -Itests/i2c_touchpad tests/host_lpss_touchpad.c drivers/i2c/dwiic.c drivers/i2c/ihidev.c drivers/i2c/hid.c drivers/i2c/hidmt.c drivers/i2c/i2c_touchpad.c kernel/pci.c -o $(BUILD_DIR)/host/lpss_touchpad && $(BUILD_DIR)/host/lpss_touchpad

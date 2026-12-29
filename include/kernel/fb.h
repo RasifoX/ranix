@@ -36,6 +36,7 @@ void fb_ask_display(fb_info_t *fb, u64 phys);
 int  backlight_get(void);
 int  backlight_set(int pct);
 void backlight_unblank(void);
+void backlight_power(int on);           /* the screen as a whole: DPMS */
 int  igd_scanline(uint32_t *total);
 
 #endif

@@ -114,7 +114,7 @@ static const dev_attr_t dev_numbers = { .name = "dev", .mode = 0444, .show = dev
 static void in_lists(device_t *d, void (*what)(struct sysnode *dir, const char *name, const char *path), const char *path)
 {
 	char t[64];
-	ksnprintf(t, sizeof t, "/class/%s", d->cls);
+	ksnprintf(t, sizeof t, d->on_bus ? "/bus/%s/devices" : "/class/%s", d->cls);
 	what(sysnode_dir(t), d->name, path);
 	if (!d->devt_valid) return;
 	ksnprintf(t, sizeof t, "%u:%u", device_major(d->devt), device_minor(d->devt));
@@ -134,6 +134,7 @@ static struct sysnode *home_of(device_t *d)
 {
 	char t[PATH_CAP];
 	if (d->parent) return d->parent->node;
+	if (d->on_bus && d->base) return sysnode_dir(d->base);
 	ksnprintf(t, sizeof t, "%s/%s", d->base ? d->base : "/devices/virtual", d->cls);
 	return sysnode_dir(t);
 }
@@ -157,9 +158,10 @@ int device_add(device_t *d)
 	}
 	d->added = 1;
 	attributes(d);
-	ksnprintf(to, sizeof to, "/class/%s", d->cls);
+	ksnprintf(to, sizeof to, d->on_bus ? "/bus/%s" : "/class/%s", d->cls);
 	sysnode_link(d->node, "subsystem", to);
-	if (d->parent && device_path(d->parent, to, sizeof to) >= 0) sysnode_link(d->node, "device", to);
+	if (d->on_bus) { }                       /* its directory says where it is */
+	else if (d->parent && device_path(d->parent, to, sizeof to) >= 0) sysnode_link(d->node, "device", to);
 	else if (d->base) sysnode_link(d->node, "device", d->base);
 	device_path(d, path, sizeof path);
 	in_lists(d, sysnode_link, path);

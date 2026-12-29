@@ -19,6 +19,7 @@
 #include <kernel/errno.h>
 #include <drivers/block/nvme.h>
 #include <drivers/block/nvmeq.h>
+#include <kernel/sleep.h>
 
 /*
  * NVMe disks (PCI class 01:08:02), polling. Finds the controllers and what is
@@ -48,6 +49,8 @@ typedef struct {
 	int        where;       /* its PCI function */
 	int        nr;          /* nvme<nr> */
 	int        disks;
+	int        rest;        /* its deepest power state for doing nothing, 0: none */
+	pm_ops_t   pm;
 	int        dead;        /* a command never came back: see nvme_wait */
 	mutex_t    lock;        /* the queues and the pool: its namespaces share them */
 } nvme_t;
@@ -212,6 +215,39 @@ static int nvme_add_ns(nvme_t *n, uint32_t nsid, const uint8_t *id, const char *
 	return 0;
 }
 
+/* A sleeping machine: the deepest state in which it does no work (NVM Express base
+ * specification, 8.4). A request that comes all the same takes it out of there by
+ * itself, so nothing depends on the order; awake it is told to be quick again. */
+static int nvme_rest(void *arg, int kind)
+{
+	nvme_t *n = arg;
+	if (kind != SLEEP_S2IDLE) return -EBUSY;     /* S3 takes its queues, and nothing gives them back */
+	if (!n->rest) return 0;
+	mutex_lock(&n->lock);
+	if (!n->dead) {
+		nvmeq_power(&n->q, (uint32_t)n->rest);
+		if (nvme_wait(n, nvme_identified)) kprintf(KERN_WARN "nvme%d: does not take power state %d\n", n->nr, n->rest);
+	}
+	mutex_unlock(&n->lock);
+	return 0;
+}
+static void nvme_unrest(void *arg, int kind)
+{
+	nvme_t *n = arg;
+	(void)kind;
+	mutex_lock(&n->lock);
+	if (!n->dead && n->rest) { nvmeq_power(&n->q, 0); nvme_wait(n, nvme_identified); }
+	mutex_unlock(&n->lock);
+}
+static void nvme_rest_find(nvme_t *n, const uint8_t *id)
+{
+	for (int i = id[263] & 31; i > 0 && !n->rest; i--)          /* NPSS; NOPS in the state's descriptor */
+		if (id[2048 + 32 * i + 3] & 2) n->rest = i;
+	if (n->rest) kprintf(KERN_INFO "nvme%d: rests in power state %d while the machine sleeps\n", n->nr, n->rest);
+	n->pm = (pm_ops_t){ .name = "nvme", .priv = n, .dev_suspend = nvme_rest, .dev_resume = nvme_unrest };
+	pm_register(&n->pm);
+}
+
 /* kexec: the controller told to finish and write out what it holds (CC.SHN),
  * then off, so that it forgets the queues. IRQs are off, nobody submits. */
 static nvme_t *live[8];
@@ -309,6 +345,7 @@ static int nvme_probe(const pci_fn_t *f)
 	block_copy_serial(serial, sizeof(serial), (const char *)id + 4, 20);
 	int cache = id[525] & 1 ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;   /* VWC: a volatile write cache */
 	uint32_t nn = *(uint32_t *)(id + 516);                              /* NN: the highest namespace id */
+	nvme_rest_find(n, id);
 	if (id[77] && id[77] < NVMEQ_POOL_ORDER) n->max_bytes = 4096u << id[77];   /* MDTS */
 	for (uint32_t i = 1; i <= nn && i <= NVME_NS_LOOK && !n->dead; i++) {
 		memset(id, 0, 4096);

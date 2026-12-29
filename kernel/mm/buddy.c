@@ -466,6 +466,7 @@ uint64_t buddy_free_pages(void)
 	spin_unlock_irq(&buddy_lock, f);
 	return n;
 }
+EXPORT(buddy_free_pages);
 
 /* what the allocator was given: _npages also spans holes and reserved windows */
 uint64_t buddy_total_pages(void) { return _managed; }

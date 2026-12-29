@@ -65,7 +65,7 @@ static int started(render_t *r)
 {
 	if (__atomic_load_n(&r->dev, __ATOMIC_ACQUIRE)) return 0;
 	if (mutex_lock_killable(&r->lock)) return -EINTR;
-	int e = r->dev ? 0 : (int)nvk_deep(start_deep, (long)r, 0, 0);
+	int e = r->dev ? 0 : (int)nvk_enter(start_deep, (long)r, 0, 0);
 	mutex_unlock(&r->lock);
 	return e;
 }
@@ -87,7 +87,7 @@ static workq_t frees = WORKQ_INIT(frees);
 static void buffer_free(work_t *w)
 {
 	buffer_t *b = (buffer_t *)w;
-	nvk_deep(free_deep, (long)b->dev, (long)b->m, 0);
+	nvk_enter(free_deep, (long)b->dev, (long)b->m, 0);
 	kfree(b);
 }
 
@@ -109,7 +109,7 @@ static struct NvKmsKapiMemory *mem_of(const drm_gem_t *o) { return ((buffer_t *)
 
 static void gem_free(drm_gem_t *o)
 {
-	if (o->import) { drm_gem_free_pages(o); return; }
+	if (o->import || !o->priv) { drm_gem_free_pages(o); return; }
 	work_queue(&frees, &((buffer_t *)o->priv)->w);
 	kfree(o->pages);
 	kfree(o);
@@ -152,7 +152,7 @@ static int gem_new(drm_filep_t *fp, struct NvKmsKapiMemory *m, uint64_t size, ui
 	o->card = fp->card;
 	o->uses = o->use0;
 	o->cap_uses = sizeof(o->use0) / sizeof(o->use0[0]);
-	e = (int)nvk_deep(pages_deep, (long)o, (long)r->dev, (long)m);
+	e = (int)nvk_enter(pages_deep, (long)o, (long)r->dev, (long)m);
 	if (e) goto no;
 	work_init(&b->w, buffer_free);
 	b->dev = r->dev;
@@ -164,7 +164,7 @@ static int gem_new(drm_filep_t *fp, struct NvKmsKapiMemory *m, uint64_t size, ui
 	mutex_unlock(&drm_lock);
 	return e;
 no:
-	nvk_deep(free_deep, (long)r->dev, (long)m, 0);
+	nvk_enter(free_deep, (long)r->dev, (long)m, 0);
 	if (o) kfree(o->pages);
 	kfree(o);
 	kfree(b);
@@ -183,7 +183,7 @@ static int do_import(drm_filep_t *fp, void *d)
 	import_t *p = d;
 	int e = started(r);
 	if (e) return e;
-	struct NvKmsKapiMemory *m = (struct NvKmsKapiMemory *)nvk_deep(import_deep, (long)r->dev, (long)p, 0);
+	struct NvKmsKapiMemory *m = (struct NvKmsKapiMemory *)nvk_enter(import_deep, (long)r->dev, (long)p, 0);
 	return m ? gem_new(fp, m, p->mem_size, &p->handle) : -EINVAL;
 }
 
@@ -211,10 +211,10 @@ static int do_alloc(drm_filep_t *fp, void *d)
 	if (p->pad0 || p->pad1) return -EINVAL;
 	int e = started(r);
 	if (e) return e;
-	struct NvKmsKapiMemory *m = (struct NvKmsKapiMemory *)nvk_deep(alloc_deep, (long)r, (long)p, 0);
+	struct NvKmsKapiMemory *m = (struct NvKmsKapiMemory *)nvk_enter(alloc_deep, (long)r, (long)p, 0);
 	if (!m) {
 		frees_wait();
-		m = (struct NvKmsKapiMemory *)nvk_deep(alloc_deep, (long)r, (long)p, 0);
+		m = (struct NvKmsKapiMemory *)nvk_enter(alloc_deep, (long)r, (long)p, 0);
 	}
 	return m ? gem_new(fp, m, p->size, &p->handle) : -EINVAL;
 }
@@ -232,12 +232,12 @@ static int do_export(drm_filep_t *fp, void *d)
 	if (p->pad) return -EINVAL;
 	mutex_lock(&drm_lock);
 	drm_gem_t *o = drm_gem_lookup(fp, p->handle);
-	if (o && o->import) o = NULL;
+	if (o && !o->priv) o = NULL;             /* another card's, or a dumb buffer: no memory of the core's */
 	drm_gem_get(o);
 	mutex_unlock(&drm_lock);
 	if (!o) return -EINVAL;
 	exporting_t x = { (render_t *)fp->card, o, p };
-	int e = (int)nvk_deep(export_deep, (long)&x, 0, 0);
+	int e = (int)nvk_enter(export_deep, (long)&x, 0, 0);
 	mutex_lock(&drm_lock);
 	drm_gem_put(o);
 	mutex_unlock(&drm_lock);
@@ -266,10 +266,10 @@ static int do_offset(drm_filep_t *fp, void *d)
 	 * such a buffer before it has an offset. */
 	mutex_lock(&r->lock);
 	if (o->io && !o->import && !o->pages[0]) {
-		uint64_t at = (uint64_t)nvk_deep(window_deep, (long)r, (long)mem_of(o), 0);
+		uint64_t at = (uint64_t)nvk_enter(window_deep, (long)r, (long)mem_of(o), 0);
 		if (!at) {              /* closed buffers may have the room still */
 			frees_wait();
-			at = (uint64_t)nvk_deep(window_deep, (long)r, (long)mem_of(o), 0);
+			at = (uint64_t)nvk_enter(window_deep, (long)r, (long)mem_of(o), 0);
 		}
 		const nv_aperture_t *all = r->gpu->nv.fb;
 		uint64_t size = (uint64_t)o->npages * PAGE_SIZE;
@@ -303,7 +303,7 @@ static int do_identify(drm_filep_t *fp, void *d)
 {
 	identify_t *p = d;
 	const drm_gem_t *o = drm_gem_lookup(fp, p->handle);
-	p->type = !o ? TYPE_UNKNOWN : o->import ? TYPE_DMABUF : TYPE_NVKMS;
+	p->type = !o ? TYPE_UNKNOWN : o->import ? TYPE_DMABUF : o->priv ? TYPE_NVKMS : TYPE_UNKNOWN;
 	return 0;
 }
 static int do_unique(drm_filep_t *fp, void *d)
@@ -314,6 +314,43 @@ static int do_unique(drm_filep_t *fp, void *d)
 	return 0;
 }
 static int do_dmabuf(drm_filep_t *fp, void *d) { (void)d; return started((render_t *)fp->card); }
+
+/* The card's own heads and connectors, as the core has them. Where none is wired out (a laptop whose
+ * every output is the other card's) one of no kind stands for the way over that card. */
+static long types_deep(long a, long b, long c)
+{
+	const render_t *r = (const render_t *)a;
+	uint8_t *types = (uint8_t *)b;
+	for (NvU32 i = 0; i < (NvU32)c; i++) {
+		struct NvKmsKapiConnectorInfo info;
+		memset(&info, 0, sizeof(info));
+		types[i] = DRM_MODE_CONNECTOR_Unknown;
+		if (!kms.getConnectorInfo(r->dev, r->info.connectorHandles[i], &info)) continue;
+		switch (info.type) {
+		case NVKMS_CONNECTOR_TYPE_DP:    types[i] = DRM_MODE_CONNECTOR_DisplayPort; break;
+		case NVKMS_CONNECTOR_TYPE_HDMI:  types[i] = DRM_MODE_CONNECTOR_HDMIA; break;
+		case NVKMS_CONNECTOR_TYPE_USBC:  types[i] = DRM_MODE_CONNECTOR_USB; break;
+		case NVKMS_CONNECTOR_TYPE_DVI_I: types[i] = DRM_MODE_CONNECTOR_DVII; break;
+		case NVKMS_CONNECTOR_TYPE_DVI_D: types[i] = DRM_MODE_CONNECTOR_DVID; break;
+		case NVKMS_CONNECTOR_TYPE_VGA:   types[i] = DRM_MODE_CONNECTOR_VGA; break;
+		case NVKMS_CONNECTOR_TYPE_LVDS:  types[i] = DRM_MODE_CONNECTOR_LVDS; break;
+		default: break;
+		}
+	}
+	return 0;
+}
+static int heads(drm_card_t *card, uint32_t *crtcs, uint32_t *outputs, uint8_t *types)
+{
+	render_t *r = (render_t *)card;
+	int e = started(r);
+	if (e) return e;
+	*crtcs = r->info.numHeads < 1 ? 1 : r->info.numHeads > DRM_HEADS ? DRM_HEADS : r->info.numHeads;
+	*outputs = r->info.numConnectors > DRM_HEADS ? DRM_HEADS : r->info.numConnectors;
+	if (*outputs) return (int)nvk_enter(types_deep, (long)r, (long)types, (long)*outputs);
+	*outputs = 1;
+	types[0] = DRM_MODE_CONNECTOR_VIRTUAL;
+	return 0;
+}
 
 /* What is missing here answers EINVAL, as from an older nvidia-drm: fences, screens, a program's own memory. */
 #define D(st, fl, f) { sizeof(st), F_RENDER | (fl), f }
@@ -327,7 +364,7 @@ static const drm_ioctl_desc_t ioctls[] = {
 	[0x0f] = { 0, F_RENDER | F_NOLOCK, do_dmabuf },
 	[0x18] = D(unique_t, 0, do_unique),
 };
-static const drm_driver_t driver = { .ioctls = ioctls, .nioctls = sizeof(ioctls) / sizeof(ioctls[0]), .gem_free = gem_free };
+static const drm_driver_t driver = { .ioctls = ioctls, .nioctls = sizeof(ioctls) / sizeof(ioctls[0]), .heads = heads, .gem_free = gem_free };
 
 /* the modeset core is up */
 void nvk_render_start(void)

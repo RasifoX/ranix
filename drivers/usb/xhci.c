@@ -57,17 +57,20 @@
  * (keyboards and mice), usb_serial.c (serial ports: CDC-ACM, CH341, CP210x, FTDI;
  * the chip arithmetic is userial_proto.c), usb_net.c (network adapters: CDC-ECM,
  * RNDIS; usbnet_proto.c), usb_enum.c (enumeration, hubs),
- * usb_port.c (plug, unplug).
+ * usb_port.c (plug, unplug), usb_devio.c (every device as a file, for libusb).
  */
 
 #if defined(__x86_64__)
 
 #include <drivers/usb/hid_kbd.h>
+#include <drivers/usb/hid_kbdmap.h>
 #include <drivers/usb/usb_time.h>
 #include <drivers/usb/usb_bot.h>
 #include <kernel/termios_abi.h>   /* usb_serial_ioctl.c */
 #include <kernel/tty/serial_line.h>
 #include <kernel/poll.h>
+#include <kernel/device.h>
+#include <kernel/lib/kfmt.h>
 #include "xhci_hw.h"
 #include "userial_proto.h"
 #include "usbnet_proto.h"
@@ -80,7 +83,9 @@ typedef struct {
 	uint32_t cycle;
 } ring_t;
 
+typedef struct uf_dev uf_dev_t;
 typedef struct {
+	int       bdf;
 	volatile uint8_t *cap;     /* MMIO base (ioremap'd) */
 	volatile uint8_t *op;
 	volatile uint8_t *rt;
@@ -104,6 +109,7 @@ typedef struct {
 	 * without knowing which controller their device sits on) */
 
 	uint32_t  nports;          /* /proc/hwdiag */
+	uint32_t  npads;           /* scratchpad pages */
 	volatile uint32_t n_recover;   /* endpoint resets after a failed transfer */
 
 	volatile uint64_t port_pending;  /* bit i: port i reported a change */
@@ -145,6 +151,9 @@ typedef struct {
 	uint8_t  out_addr, gip_seq; /* HID_GIP: its interrupt OUT endpoint, message number */
 	uint16_t out_mps;
 	uint8_t  prev[8];          /* keyboard: last report */
+	uint8_t  by_map, strict;   /* keyboard: read by km; no descriptor, only a clean boot report counts */
+	uint8_t  held[32];         /* by_map: the usages held */
+	struct hid_kbdmap km;
 	uint8_t  buttons;
 	uint8_t  shown;            /* mouse: first reports written to the log */
 	uint8_t  boot_miss;        /* mouse: boot-sized reports not matching the report id */
@@ -195,6 +204,10 @@ typedef struct usb_dev {
 	uint8_t   iproduct;        /* its product string's index */
 	uint8_t   imanufacturer;   /* and its maker's */
 	uint32_t  hub_tried;
+	struct uf_dev *uf;         /* as programs see it: usb_devio.c */
+	uint8_t   uf_tried;
+	uint8_t   ctrl_code;       /* how the last control transfer that failed ended, 0: no answer */
+	uint16_t  ctrl_left;       /* what the last one that did not fail lacked of its length */
 	volatile uint32_t hub_change;
 } usb_dev_t;
 
@@ -210,6 +223,7 @@ static mutex_t    usb_lock = MUTEX_INIT;
 static usb_dev_t  g_devs[MAX_DEVS];
 static process_t *volatile usbd_task;
 static volatile int usbd_idle;
+static volatile int uf_kick;                /* usb_devio.c: an endpoint stopped with an error, or a device to be shown */
 
 
 static void hid_event(usb_dev_t *d, hid_ep_t *h, uint32_t status);
@@ -252,6 +266,8 @@ static void dma_free(uint64_t *phys)
 }
 
 static int dev_restart(usb_dev_t *d);   /* usb_port.c */
+static int dev_readdress(usb_dev_t *d);
+static void uf_restarted(usb_dev_t *d);   /* usb_devio.c */
 
 #include "xhci_fault.c"
 #include "xhci_ring.c"
@@ -261,6 +277,7 @@ static int dev_restart(usb_dev_t *d);   /* usb_port.c */
 #include "usb_serial.c"
 #include "usb_net.c"
 #include "usb_enum.c"
+#include "usb_devio.c"
 #include "usb_port.c"
 
 /* Firmware may be driving the controller for legacy keyboards. The handover is a
@@ -306,6 +323,7 @@ static int scratchpad_setup(xhci_t *x)
 		arr[i] = ph;
 	}
 	x->dcbaa[0] = arr_phys;
+	x->npads = n;
 	kprintf(KERN_INFO "xhci: %u scratchpad pages\n", n);
 	return 0;
 }
@@ -326,6 +344,7 @@ static int ring_has_event(xhci_t *x)
 	return (x->erst_seg[x->evt_idx].control & TRB_C) == x->evt_cycle;
 }
 
+static volatile int stopped;
 static volatile uint32_t led_seen;   /* the lock-light change last shown (input_kbd_led_gen) */
 
 static void usbd_thread(void)
@@ -336,6 +355,7 @@ static void usbd_thread(void)
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		input_thread_first(1);          /* until what keyboards and mice sent is told */
 		task_sleep_until(kernel_ticks + TIMER_HZ);
+		if (stopped) continue;          /* xhci_stop: the controllers are at rest for good */
 		usbd_idle = 0;
 
 		input_thread_first(0);          /* waiting for a disk transfer is not reading a mouse */
@@ -373,6 +393,8 @@ static void usbd_thread(void)
 					if (ch >> p & 1) hub_port(d, p);
 			}
 		}
+		uf_kick = 0;
+		usbfs_service();
 		mutex_unlock(&usb_lock);
 
 		usb_bot_probe();   /* partitions of a disk just plugged in: reads take the lock again */
@@ -387,7 +409,7 @@ static void xhci_tick(void)
 	if (!usbd_idle || !usbd_task) return;
 	int ev = 0;
 	for (int h = 0; h < n_hc && !ev; h++) ev = ring_has_event(&g_hc[h]);
-	if (ev || un_kick || ser_kick || hid_kbd_repeat_due() || input_kbd_led_gen() != led_seen)
+	if (ev || un_kick || ser_kick || uf_kick || hid_kbd_repeat_due() || input_kbd_led_gen() != led_seen)
 		task_wake(usbd_task);
 }
 
@@ -455,10 +477,93 @@ static void xhci_diag(hw_out_t *o)
 	for (int h = 0; h < n_hc; h++) xhci_diag_one(o, &g_hc[h], h);
 }
 
+/* No transfer and no write to memory after this. */
+static int hc_halt(xhci_t *x)
+{
+	if (rd32(x->op, OP_USBSTS) & USBSTS_HCH) return 0;
+	wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~(USBCMD_RS | USBCMD_INTE));
+	uint64_t t = usb_now();
+	while (!(rd32(x->op, OP_USBSTS) & USBSTS_HCH)) {
+		if (usb_since(t) > 100 * USB_NS_PER_MS) return -1;
+		cpu_relax();
+	}
+	return 0;
+}
+
+/* Intel's controllers take a millisecond after HCRST before any register of theirs may be
+ * touched; sooner, the system hangs once in a long while (Linux xhci_reset, FreeBSD waits
+ * for all of them). */
+static int hc_reset(xhci_t *x)
+{
+	if (hc_halt(x)) {               /* a running one must not be reset (5.4.1) */
+		kprintf(KERN_ERR "xhci: controller does not halt\n");
+		return -1;
+	}
+	wr32(x->op, OP_USBCMD, USBCMD_HCRST);
+	delay_ms(1);
+	if (wait_clear(x, OP_USBCMD, USBCMD_HCRST, 1000) == 0 && wait_clear(x, OP_USBSTS, USBSTS_CNR, 1000) == 0) return 0;
+	kprintf(KERN_ERR "xhci: controller did not come out of reset\n");
+	return -1;
+}
+
+/* a page for the controller, empty: kept from one start of it to the next */
+static int hc_page(void **at, uint64_t *phys)
+{
+	if (*at) memset(*at, 0, 4096);
+	else *at = dma_page(phys);
+	return *at ? 0 : -1;
+}
+
+/* From whatever state it is in to one that runs, with nothing in its rings. */
+static int hc_start(xhci_t *x)
+{
+	if (hc_reset(x)) return -1;
+
+	/* DCBAA: the scratchpad's entry stays what it is */
+	uint64_t pad = x->dcbaa ? x->dcbaa[0] : 0;
+	if (hc_page((void **)&x->dcbaa, &x->dcbaa_phys)) return -1;
+	x->dcbaa[0] = pad;
+	for (uint32_t i = 0; pad && i < x->npads; i++) memset((void *)PHYS_TO_VIRT(((uint64_t *)PHYS_TO_VIRT(pad))[i]), 0, 4096);
+	if (!pad && scratchpad_setup(x) != 0) return -1;
+	wr32(x->op, OP_CONFIG, x->maxslots);
+	wr64(x->op, OP_DCBAAP, x->dcbaa_phys);
+
+	/* command ring */
+	if (hc_page((void **)&x->cmd.trb, &x->cmd.phys)) return -1;
+	ring_clear(&x->cmd);
+	wr64(x->op, OP_CRCR, x->cmd.phys | 1);   /* RCS=1 */
+
+	/* event ring: one segment + 1-entry ERST */
+	if (hc_page((void **)&x->erst_seg, &x->erst_seg_phys) || hc_page((void **)&x->erst, &x->erst_phys)) return -1;
+	x->evt_idx = 0;
+	x->evt_cycle = 1;
+	x->erst[0] = x->erst_seg_phys;
+	x->erst[1] = EVT_TRBS;
+	wr32(x->rt, RT_IR0 + IR_ERSTSZ, 1);
+	wr64(x->rt, RT_IR0 + IR_ERDP, x->erst_seg_phys);
+	wr64(x->rt, RT_IR0 + IR_ERSTBA, x->erst_phys);
+
+	/* run */
+	wr32(x->op, OP_USBCMD, USBCMD_RS);
+	if (wait_clear(x, OP_USBSTS, USBSTS_HCH, 100)) {
+		kprintf(KERN_ERR "xhci: controller did not start\n");
+		hc_halt(x);
+		return -1;
+	}
+	return 0;
+}
+
+/* It runs, but does it answer? A Kaby Lake's took every command of one start in silence. */
+static int hc_answers(xhci_t *x)
+{
+	return !fault_start() && cmd_wait(x, 0, TRB_TYPE(TRB_NOOP_CMD), NULL, 1000) == CC_SUCCESS;
+}
+
 /* Bring one controller up and its connected ports with it. 0: running. */
 static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 {
 	uint16_t cmd = pci_read16(bus, dev, fn, PCI_COMMAND);
+	x->bdf = bus << 8 | dev << 3 | fn;
 	pci_write16(bus, dev, fn, PCI_COMMAND, cmd | PCI_CMD_MEM | PCI_CMD_MASTER);
 
 	uint64_t bar = pci_read32(bus, dev, fn, PCI_BAR0) & ~0xFUL;
@@ -480,50 +585,15 @@ static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 
 	bios_handoff(x, hcc1);
 
-	/* reset */
-	uint32_t sts = rd32(x->op, OP_USBSTS);
-	if (!(sts & USBSTS_HCH)) {
-		wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~USBCMD_RS);
-		uint64_t t = usb_now();
-		while (!(rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_since(t) < 100 * USB_NS_PER_MS)
-			cpu_relax();
-	}
-	wr32(x->op, OP_USBCMD, USBCMD_HCRST);
-	if (wait_clear(x, OP_USBCMD, USBCMD_HCRST, 1000) != 0 ||
-	    wait_clear(x, OP_USBSTS, USBSTS_CNR, 1000) != 0) {
-		kprintf(KERN_ERR "xhci: controller did not come out of reset\n");
-		return -1;
-	}
-
-	/* DCBAA */
-	x->dcbaa = dma_page(&x->dcbaa_phys);
-	if (!x->dcbaa || scratchpad_setup(x) != 0) return -1;
-	wr32(x->op, OP_CONFIG, x->maxslots);
-	wr64(x->op, OP_DCBAAP, x->dcbaa_phys);
-
-	/* command ring */
-	if (ring_init(&x->cmd) != 0) return -1;
-	wr64(x->op, OP_CRCR, x->cmd.phys | 1);   /* RCS=1 */
-
-	/* event ring: one segment + 1-entry ERST */
-	x->erst_seg = dma_page(&x->erst_seg_phys);
-	x->erst = dma_page(&x->erst_phys);
-	if (!x->erst_seg || !x->erst) return -1;
-	x->evt_idx = 0;
-	x->evt_cycle = 1;
-	x->erst[0] = x->erst_seg_phys;
-	x->erst[1] = EVT_TRBS;
-	wr32(x->rt, RT_IR0 + IR_ERSTSZ, 1);
-	wr64(x->rt, RT_IR0 + IR_ERDP, x->erst_seg_phys);
-	wr64(x->rt, RT_IR0 + IR_ERSTBA, x->erst_phys);
-
-	/* run */
-	wr32(x->op, OP_USBCMD, USBCMD_RS);
-	uint64_t t = usb_now();
-	while ((rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_since(t) < 100 * USB_NS_PER_MS)
-		cpu_relax();
-	if (rd32(x->op, OP_USBSTS) & USBSTS_HCH) {
-		kprintf(KERN_ERR "xhci: controller did not start\n");
+	int tries = 0;
+	do {
+		if (hc_start(x)) return -1;
+		if (hc_answers(x)) break;
+		kprintf(KERN_WARN "xhci: %02x:%02x.%u takes no command (status 0x%x), reset again\n", bus, dev, fn, rd32(x->op, OP_USBSTS));
+	} while (++tries < 3);
+	if (tries == 3) {
+		kprintf(KERN_ERR "xhci: %02x:%02x.%u does not answer, not used\n", bus, dev, fn);
+		hc_halt(x);
 		return -1;
 	}
 
@@ -546,6 +616,16 @@ static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 	return 0;
 }
 
+/* The system ends (a restart, a power-off, another kernel): the firmware, or who comes
+ * next, finds every controller at rest. Interrupts may be off; it takes 0.1 s at most for
+ * one that does not answer. */
+void xhci_stop(void)
+{
+	stopped = 1;
+	for (int h = 0; h < n_hc; h++)
+		if (hc_halt(&g_hc[h])) kprintf(KERN_WARN "xhci: a controller does not stop\n");
+}
+
 void xhci_init(void)
 {
 	uint8_t bus, dev, fn;
@@ -562,4 +642,5 @@ void xhci_init(void)
 
 #else
 void xhci_init(void) {}
+void xhci_stop(void) {}
 #endif

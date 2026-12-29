@@ -31,6 +31,8 @@
 #define ADM_CREATE_SQ 0x01
 #define ADM_CREATE_CQ 0x05
 #define ADM_IDENTIFY  0x06
+#define ADM_FEATURES  0x09               /* Set Features */
+#define FEATURE_POWER 0x02
 #define NVM_FLUSH     0x00
 #define NVM_WRITE     0x01
 #define NVM_READ      0x02
@@ -169,6 +171,11 @@ int nvmeq_ready(nvmeq_t *v)
 void nvmeq_identify(nvmeq_t *v, uint32_t what, uint32_t unit)
 {
 	give(v, &v->admin, (struct nvmeq_sqe){ .cdw0 = ADM_IDENTIFY, .nsid = unit, .prp1 = v->env->pool_bus, .cdw10 = what });
+}
+
+void nvmeq_power(nvmeq_t *v, uint32_t state)
+{
+	give(v, &v->admin, (struct nvmeq_sqe){ .cdw0 = ADM_FEATURES, .cdw10 = FEATURE_POWER, .cdw11 = state });
 }
 
 int nvmeq_identified(nvmeq_t *v)

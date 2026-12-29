@@ -43,6 +43,7 @@ int  nvmeq_ready(nvmeq_t *v);
  * controller (what 1) or a namespace (what 0) into the pool. Then until it is not 0:
  * 1 they are there, -EIO refused. No request may be under way. */
 void nvmeq_identify(nvmeq_t *v, uint32_t what, uint32_t unit);
+void nvmeq_power(nvmeq_t *v, uint32_t state);           /* Set Features; nvmeq_identified says when it is done */
 int  nvmeq_identified(nvmeq_t *v);
 /* Off, and it knows no address any more: 0, or -EAGAIN when it does not say so yet */
 int  nvmeq_off(const disk_env_t *env);

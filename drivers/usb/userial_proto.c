@@ -22,6 +22,7 @@ static const struct { uint16_t vid, pid; uint8_t kind; } us_ids[] = {
 	{ 0x10C4, 0xEA80, US_CP210X },
 	{ 0x0403, 0x6001, US_FTDI },    /* FT232R, FT232BM; QEMU usb-serial */
 	{ 0x0403, 0x6015, US_FTDI },    /* FT-X series */
+	{ 0x0403, 0x6014, US_FTDI },    /* FT232H */
 };
 
 /* The bulk endpoints of interface num (alternate setting 0). 1 when it has both. */

@@ -12,11 +12,13 @@
  * Levels are small numbers, lower is graver; ranix.loglevel=N puts messages of
  * level N and graver on the console, every message goes to the ring. */
 #define KLOG_TAG     '\x7f'
+#define KLOG_CRIT    0       /* what a program calls critical or worse in /dev/kmsg */
 #define KLOG_ERR     1
 #define KLOG_WARN    2
 #define KLOG_INFO    3
 #define KLOG_DEBUG   4
 
+#define KERN_CRIT    "\x7f" "0"
 #define KERN_ERR     "\x7f" "1"
 #define KERN_WARN    "\x7f" "2"
 #define KERN_INFO    "\x7f" "3"

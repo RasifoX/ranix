@@ -27,10 +27,10 @@ copied to the screen by the program or the X server.
 
 What does not work yet:
 
-- No screen that is wired to the card itself.
+- No screen that is wired to the card itself. Its outputs are listed as not connected.
 - No CUDA (`nvidia-uvm`).
 - `vulkaninfo` crashes where it asks for displays.
-- Wayland, suspend and runs of hours have not been tried.
+- Runs of hours have not been tried.
 
 Known fault: after a guest was killed, the card did not start in 2 of 60 following
 guests, and one of those guests ended without a message. The card worked again in
@@ -161,4 +161,15 @@ Options, given to `insmod` as `NAME=VALUE`, or on the kernel command line as
 Where the card with the screen has no 3D (most Intel laptops, for now) `ranix-nvidia` lets
 X11 programs draw with the NVIDIA card: a file in `/usr/lib/systemd/user-environment-generators`
 sets `__NV_PRIME_RENDER_OFFLOAD` and `__GLX_VENDOR_LIBRARY_NAME` at login. Vulkan programs
-choose it themselves. Native Wayland programs with OpenGL still draw with the processor.
+choose it themselves.
+
+A Wayland desktop draws with the card when its compositor is told to. For KWin, with the
+card as `card1` and the one that has the screen as `card0`:
+
+    KWIN_DRM_DEVICES=/dev/dri/card1:/dev/dri/card0
+
+`ranix-nvidia` puts the two files in place that this needs beside Mesa's: the card's part of
+libgbm and its EGL platform. The picture is copied to the other card by the processor.
+
+In a sleep the card's power is cut. What is in its memory is kept in RAM meanwhile; if there
+is not room for it and 256 MB more, the sleep is refused and the kernel's log says why.

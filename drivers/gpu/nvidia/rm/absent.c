@@ -37,12 +37,12 @@ static void once(uint8_t *said, const char *name)
 	X(nv_indicate_idle) X(nv_indicate_not_idle) X(nv_pci_read_gpu_pdi_from_dvsec) X(nv_register_sgt) \
 	X(nv_revoke_gpu_mappings) X(nv_schedule_uvm_drain_p2p) X(nv_set_freq) X(nv_set_tegra_brightness_level) \
 	X(nv_tegra_dce_client_ipc_send_recv) X(nv_tegra_dce_register_ipc_client) X(nv_tegra_dce_unregister_ipc_client) \
-	X(os_alloc_pages_node) X(os_allocate_temporary_file) X(os_call_vgpu_vfio) X(os_device_vm_present) \
+	X(os_alloc_pages_node) X(os_call_vgpu_vfio) X(os_device_vm_present) \
 	X(os_dmem_cgroup_try_charge) X(os_enable_pci_req_atomics) X(os_get_acpi_rsdp_from_uefi) \
 	X(os_get_numa_node_memory_usage) X(os_get_smbios_header) X(os_get_tegra_platform) X(os_inject_vgx_msi) \
 	X(os_iommu_sva_bind) X(os_numa_add_gpu_memory) X(os_numa_memblock_size) X(os_numa_remove_gpu_memory) \
-	X(os_offline_page_at_address) X(os_read_device_cert_digests) X(os_read_device_certificate) X(os_read_file) \
-	X(os_tegra_igpu_perf_boost) X(os_write_file)
+	X(os_offline_page_at_address) X(os_read_device_cert_digests) X(os_read_device_certificate) \
+	X(os_tegra_igpu_perf_boost)
 STATUSES(UNSUPPORTED)
 
 /* nothing, no, none, NULL */
@@ -57,15 +57,14 @@ STATUSES(UNSUPPORTED)
 	X(nv_pci_tegra_pm_init) X(nv_platform_supports_s0ix) X(nv_s2idle_pm_configured) X(nv_schedule_uvm_isr) \
 	X(nv_schedule_uvm_resume_p2p) X(nv_tegra_get_rm_interface_type) X(nv_unregister_sgt) X(nv_uvm_resume) \
 	X(nv_uvm_suspend) X(os_add_record_for_crashLog) X(os_cgroup_for_pid) X(os_cgroup_get) X(os_cgroup_get_from_fd) \
-	X(os_cgroup_implementation) X(os_cgroup_parent) X(os_cgroup_put) X(os_close_file) \
+	X(os_cgroup_implementation) X(os_cgroup_parent) X(os_cgroup_put) \
 	X(os_delete_record_for_crashLog) X(os_disable_console_access) X(os_dmem_cgroup_pool_state_put) \
 	X(os_dmem_cgroup_register_region) X(os_dmem_cgroup_state_evict_valuable) X(os_dmem_cgroup_uncharge) \
 	X(os_dmem_cgroup_unregister_region) X(os_enable_console_access) X(os_get_grid_csp_support) \
 	X(os_get_reclaimable_memory_usage) X(os_imex_channel_count) X(os_iommu_sva_unbind) \
 	X(os_is_bif_reset_supported) X(os_is_grid_supported) X(os_is_nvswitch_present) X(os_is_tdisp_tdi_run_state) \
 	X(os_is_vgx_hyper) X(os_map_device_paddr_range_protected) X(os_nv_cap_close_fd) X(os_nv_cap_create_dir_entry) \
-	X(os_nv_cap_create_file_entry) X(os_nv_cap_destroy_entry) X(os_pci_remove) X(os_pci_remove_supported) \
-	X(os_supports_kernel_suspend_notifiers)
+	X(os_nv_cap_create_file_entry) X(os_nv_cap_destroy_entry) X(os_pci_remove) X(os_pci_remove_supported)
 NONES(ZERO)
 
 /* NVLink and NVSwitch: their libraries are not started */

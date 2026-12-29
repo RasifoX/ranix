@@ -37,6 +37,7 @@ long kexec_prepare(void);
 /* What must be quiet before another kernel takes the machine (DMA running,
  * a device writing into memory the new kernel owns). Run with IRQs off. */
 void kexec_quiesce_register(void (*fn)(void));
+void kexec_quiesce_run(void);            /* a restart and a power-off need the same */
 
 /* arch: may this arch start a kernel at all; may mem..mem+len be one's
  * destination; jump (does not return). Weak defaults say no. */

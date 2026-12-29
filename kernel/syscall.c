@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/binfmt_misc.h>
+#include <kernel/init.h>
 #include <kernel/landlock.h>
 #include <kernel/keys.h>
 #include <kernel/kexec.h>

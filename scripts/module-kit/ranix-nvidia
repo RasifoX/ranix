@@ -32,6 +32,7 @@ readonly CONF=/etc/ld.so.conf.d/00-ranix-nvidia.conf
 readonly UNIT=/etc/systemd/system/ranix-nvidia.service
 readonly ICD=/etc/vulkan/icd.d/ranix_nvidia.json
 readonly EGL=/etc/glvnd/egl_vendor.d/09_ranix_nvidia.json
+readonly EXT=/etc/egl/egl_external_platform.d/15_ranix_nvidia_gbm.json
 readonly SMI=/usr/local/bin/nvidia-smi
 readonly GEN=/usr/lib/systemd/user-environment-generators/60-ranix-gpu
 readonly PKG=/var/lib/ranix-nvidia/driver.run
@@ -74,6 +75,21 @@ entry() { # LINK FILE LIBRARY DIR...
 	fi
 }
 
+# A Wayland compositor draws with the card through libgbm, which looks for the card's part
+# beside itself, by the name of its DRM driver
+gbm() {
+	for d in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+		[ -e $d/libgbm.so.1 ] || continue
+		link=$d/gbm/nvidia-drm_gbm.so
+		if [ ! -e $link ] && { [ ! -L $link ] || grep -qxF $link $LIST; }; then
+			mkdir -p $d/gbm
+			note $link
+			ln -sfn $RUN/lib/libnvidia-allocator.so.1 $link
+		fi
+		return 0
+	done
+}
+
 # After an update of the kernel: the part between it and NVIDIA's core once more, from
 # what is here. Nothing is downloaded; about a minute.
 refit() {
@@ -103,6 +119,8 @@ load() {
 	ldconfig
 	entry $ICD icd.json libGLX_nvidia /usr/share/vulkan/icd.d /etc/vulkan/icd.d
 	entry $EGL egl.json libEGL_nvidia /usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d
+	[ ! -f $OPT/share/gbm.json ] || entry $EXT gbm.json libnvidia-egl-gbm /usr/share/egl/egl_external_platform.d /etc/egl/egl_external_platform.d
+	gbm
 	i=0
 	while [ ! -e /dev/nvidia0 ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
 	[ -e /dev/nvidia0 ] || die "the card did not start; the kernel's reason: $(dmesg | grep 'nvidia:\|NVRM:' | tail -1)"
@@ -124,7 +142,8 @@ remove() {
 		while IFS= read -r f; do
 			case $f in
 			*/../*|*/..|*/) continue ;;
-			/opt/ranix/?*|/lib/firmware/nvidia/620.85.02/?*|$CONF|$UNIT|$ICD|$EGL|$SMI|$GEN) ;;
+			/opt/ranix/?*|/lib/firmware/nvidia/620.85.02/?*|$CONF|$UNIT|$ICD|$EGL|$EXT|$SMI|$GEN) ;;
+			/usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so|/usr/lib64/gbm/nvidia-drm_gbm.so|/usr/lib/gbm/nvidia-drm_gbm.so) ;;
 			*) continue ;;
 			esac
 			if [ -L "$f" ] || [ -f "$f" ]; then rm -f -- "$f"; fi
@@ -204,6 +223,7 @@ libraries() {
 	place $x/LICENSE $OPT
 	place $x/nvidia_icd.json $OPT/share icd.json
 	place $x/10_nvidia.json $OPT/share egl.json
+	[ ! -f $x/15_nvidia_gbm.json ] || place $x/15_nvidia_gbm.json $OPT/share gbm.json
 	if [ ! -d $FW ] || grep -q "^$FW/" $LIST; then
 		mkdir -p $FW
 		for f in $x/firmware/*.bin; do place "$f" $FW; done

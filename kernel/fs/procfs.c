@@ -1233,6 +1233,7 @@ static int fill_proc_corefilter(char *buf, size_t sz, int pid);
 static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_P_STATM   19
 #define PROC_F_P_SYSCALL 96
+#define PROC_F_P_WCHAN   264
 #define PROC_F_P_STACK   165   /* /proc/PID/stack and task/TID/stack */
 #define PROC_F_P_AUXV    97
 #define PROC_F_P_MOUNTINFO 25
@@ -1584,6 +1585,7 @@ static const struct {
 	{ "statm",   PROC_F_P_STATM   },
 	{ "syscall", PROC_F_P_SYSCALL },
 	{ "stack",   PROC_F_P_STACK   },
+	{ "wchan",   PROC_F_P_WCHAN   },
 	{ "auxv",    PROC_F_P_AUXV    },
 	{ "mountinfo", PROC_F_P_MOUNTINFO },
 	{ "mounts",    PROC_F_MOUNTS },        /* what /proc/mounts shows */
@@ -1896,6 +1898,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_OOMSCORE: n = fill_proc_oom(tmp, pr->type, pr->pid); break;
 	case PROC_F_P_SYSCALL: n = fill_proc_syscall(tmp, sz, pr->pid); break;
 	case PROC_F_P_STACK:   n = fill_proc_stack(tmp, sz, pr->pid); break;
+	case PROC_F_P_WCHAN:   tmp[0] = '0'; n = 1; break;     /* what Linux says of a task that runs, and to who may not know */
 	case PROC_F_P_AUXV:   n = fill_proc_auxv(tmp, sz, pr->pid); break;
 	case PROC_F_P_MOUNTINFO: n = (int)vfs_proc_mountinfo(tmp, sz); break;
 	case PROC_F_P_CMDLINE:n = fill_proc_cmdline(tmp, sz, pr->pid); break;

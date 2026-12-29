@@ -322,7 +322,7 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)(h + (size_t)ll + 1);
 }
 
-/* "<N>" at the start of a write is its level, as on Linux: 0-3 an error,
+/* "<N>" at the start of a write is its level, as on Linux: 0-2 critical, 3 an error,
  * 4 a warning, 5-6 info, 7 debug. The console level and the boot screen
  * treat the line like the kernel's own (an error shows on the screen). */
 /* "<N>" with up to 3 digits, facility * 8 + level as syslog writes it
@@ -337,7 +337,7 @@ static int kmsg_level(const char *kb, size_t n, size_t *plen)
 	if (i == 1 || i >= n || kb[i] != '>' || v > 191) return -1;
 	*plen = i + 1;
 	int l = v & 7;
-	return l <= 3 ? KLOG_ERR : l == 4 ? KLOG_WARN : l <= 6 ? KLOG_INFO : KLOG_DEBUG;
+	return l <= 2 ? KLOG_CRIT : l == 3 ? KLOG_ERR : l == 4 ? KLOG_WARN : l <= 6 ? KLOG_INFO : KLOG_DEBUG;
 }
 
 /* Every line of a write may start with its own "<N>"; a line with only the
@@ -353,6 +353,7 @@ static void kmsg_emit(int lv, char *t, size_t n)
 	char keep = t[n];
 	t[n] = '\0';   /* kprintf has no precision: the line ends here for the call */
 	switch (lv) {
+	case 0:  kprintf(KERN_CRIT "%s\n", t); break;
 	case 1:  kprintf(KERN_ERR "%s\n", t); break;
 	case 2:  kprintf(KERN_WARN "%s\n", t); break;
 	case 4:  kprintf(KERN_DEBUG "%s\n", t); break;
@@ -374,10 +375,10 @@ static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 	while (i < len) {
 		size_t pl = 0;
 		int lv = kmsg_level(kb + i, len - i, &pl);
-		if (lv > 0) i += pl;
+		if (lv >= 0) i += pl;
 		size_t e = i;
 		while (e < len && kb[e] != '\n') e++;
-		if (lv > 0 || e > i) kmsg_emit(lv > 0 ? lv : 3, kb + i, e - i);
+		if (lv >= 0 || e > i) kmsg_emit(lv >= 0 ? lv : 3, kb + i, e - i);
 		i = e + 1;
 	}
 	mutex_unlock(&kmsg_wlock);
@@ -825,7 +826,19 @@ static vfs_inode_t *devfs_inode_for(devfs_entry_t *e)
 	return in;
 }
 
-/* Subdirectory support: devices named "subdir/devname" appear under /dev/subdir/ */
+/* Directories: a device named "snd/controlC0" or "bus/usb/001/002" is found below /dev/snd,
+ * /dev/bus/usb/001. One is known by the name of a device in it (priv) and by how many
+ * directories it is down, which its inode number says from DEVFS_SUBDIR_INO on. */
+#define DEVFS_SUBDIR_INO 0xde00u
+#define DEVFS_DEPTH_MAX  0xffu
+static size_t subdir_len(const vfs_inode_t *dir)
+{
+	const char *s = dir->priv;
+	uint32_t deep = dir->ino >= DEVFS_SUBDIR_INO && dir->ino <= DEVFS_SUBDIR_INO + DEVFS_DEPTH_MAX ? (uint32_t)(dir->ino - DEVFS_SUBDIR_INO) : 0;
+	size_t n = 0;
+	for (; s[n] && (s[n] != '/' || deep--); n++) { }
+	return n;
+}
 
 static int devfs_stat(vfs_inode_t *in, vfs_stat_t *out); /* forward */
 static vfs_fops_t devfs_dir_fops;                        /* forward */
@@ -860,25 +873,45 @@ static vfs_inode_t *devfs_subdir_make(const char *subdir_name)
 static vfs_inode_t *devfs_subdir_lookup(vfs_inode_t *dir, const char *name)
 {
 	const char *ref = (const char *)dir->priv;
-	int plen = 0; while (ref[plen] && ref[plen] != '/') plen++;
+	size_t plen = subdir_len(dir), n = strlen(name);
 	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
-		if (strncmp(e->name, ref, (size_t)plen) == 0 && e->name[plen] == '/' &&
-		    strcmp(e->name + plen + 1, name) == 0)
-			return e->hidden ? NULL : devfs_inode_for(e);
+		if (strncmp(e->name, ref, plen) || e->name[plen] != '/' || strncmp(e->name + plen + 1, name, n)) continue;
+		if (!e->name[plen + 1 + n]) return e->hidden ? NULL : devfs_inode_for(e);
+		if (e->name[plen + 1 + n] != '/') continue;
+		vfs_inode_t *in = devfs_subdir_make(e->name);
+		uint64_t deep = dir->ino >= DEVFS_SUBDIR_INO && dir->ino < DEVFS_SUBDIR_INO + DEVFS_DEPTH_MAX ? dir->ino + 1 : DEVFS_SUBDIR_INO + 1;
+		if (in) in->ino = deep;
+		return in;
 	}
 	return NULL;
+}
+
+/* the first device below the directory of e that is plen characters long, of those in it */
+static int subdir_first(const devfs_entry_t *e, size_t plen)
+{
+	const devfs_entry_t *k = devfs_list;
+	while (k != e && (strncmp(k->name, e->name, plen) || k->name[plen] != '/')) k = k->next;
+	return k == e;
 }
 
 static int devfs_subdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	const char *ref = (const char *)dir->priv;
-	int plen = 0; while (ref[plen] && ref[plen] != '/') plen++;
+	size_t plen = subdir_len(dir);
 	uint32_t count = 0;
 	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
-		if (e->hidden) continue;
-		if (strncmp(e->name, ref, (size_t)plen) == 0 && e->name[plen] == '/') {
+		if (strncmp(e->name, ref, plen) == 0 && e->name[plen] == '/') {
+			const char *shortname = e->name + plen + 1, *slash = strchr(shortname, '/');
+			if (slash ? !subdir_first(e, (size_t)(slash - e->name)) : e->hidden) continue;
+			if (count == idx && slash) {
+				out->ino      = DEVFS_SUBDIR_INO + 1;
+				out->mode     = S_IFDIR | 0755;
+				out->next_off = idx + 1;
+				memcpy(out->name, shortname, (size_t)(slash - shortname));
+				out->name[slash - shortname] = '\0';
+				return 0;
+			}
 			if (count == idx) {
-				const char *shortname = e->name + plen + 1;
 				out->ino      = devfs_entry_ino(e);
 				out->mode     = e->mode;
 				out->next_off = idx + 1;
@@ -1171,12 +1204,12 @@ static vfs_inode_t *upper_of(vfs_inode_t *dir, int make)
 	if (dir->iops == &devfs_root_iops) return devfs_upper;
 	if (dir->iops != &devfs_subdir_iops) return dir;
 	const char *ref = dir->priv;
-	char name[32];
-	size_t n = 0;
-	while (ref[n] && ref[n] != '/') n++;
+	char name[64];
+	size_t n = subdir_len(dir);
 	if (!devfs_subs || n >= sizeof(name) || (n == 3 && !memcmp(ref, "pts", 3))) return NULL;
 	memcpy(name, ref, n);
 	name[n] = '\0';
+	for (char *c = name; *c; c++) if (*c == '/') *c = '!';     /* one flat list of them */
 	vfs_inode_t *up = devfs_subs->iops->lookup(devfs_subs, name);
 	if (up || !make) return up;
 	devfs_subs->iops->mkdir(devfs_subs, name, 0755);   /* or another task has just */

@@ -34,6 +34,7 @@ void arch_halt(void)  { __asm__ volatile("hlt"); }
 /* MWAIT reaches the states that shut a core's clocks and caches; HLT stops at C1. The
  * hint is taken only if the local timer survives there (ARAT) and CPUID lists the state. */
 static uint32_t mwait_hint;
+static uint32_t sleep_hint;         /* the deepest state listed: for a machine asleep, where the way back may take long */
 static int mwait_ok;
 static int mwait_usable;   /* MONITOR/MWAIT, ARAT and a C-state listed: deep idle may be chosen */
 
@@ -48,6 +49,8 @@ void arch_idle_init(void)
 	if (!(a & (1u << 2))) return;              /* ARAT */
 	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(5), "c"(0));
 	if (!(c & 1)) return;
+	for (int n = 7; n >= 1 && !sleep_hint; n--)
+		if ((d >> (n * 4)) & 0xF) sleep_hint = (uint32_t)(n - 1) << 4;
 	for (int n = 3; n >= 1; n--)               /* C6, C3, C1: hint (n-1) << 4 */
 		if ((d >> (n * 4)) & 0xF) {
 			mwait_hint = (uint32_t)(n - 1) << 4;
@@ -83,6 +86,24 @@ void arch_idle_deep(volatile int *flag, int deep)
 	if (*flag) { __asm__ volatile("sti"); return; }
 	/* as with sti;hlt, nothing can land between the two */
 	__asm__ volatile("sti; mwait" :: "a"(mwait_hint), "c"(0));
+}
+
+/* One wait of a CPU in s2idle, as deep as it can: a package goes no deeper than its
+ * lightest core. The first CPU is ended by an interrupt; the parked ones have
+ * interrupts off and wait for *word to be written. */
+void arch_sleep_wait_irq(volatile int *never)
+{
+	uint32_t was = mwait_hint;
+	if (sleep_hint > was) mwait_hint = sleep_hint;
+	arch_idle_deep(never, 1);
+	mwait_hint = was;
+}
+
+void arch_sleep_wait_word(volatile int *word, int while_it_is)
+{
+	__asm__ volatile("monitor" :: "a"(word), "c"(0), "d"(0));
+	if (*word != while_it_is) return;
+	__asm__ volatile("mwait" :: "a"(sleep_hint), "c"(0));
 }
 
 void arch_idle_halt(volatile int *flag)

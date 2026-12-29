@@ -62,8 +62,9 @@ static void dev_unplug(usb_dev_t *d)
 	for (int i = 0; i < d->nhid; i++) {
 		hid_ep_t *h = &d->hid[i];
 		if (h->kind == HID_KBD) {      /* nothing may stay held down */
-			static const uint8_t none[8];
-			kbd_report(h, none);
+			static const uint8_t none[32];
+			if (h->by_map) hid_kbd_keys(h->idev, h->held, none);
+			else hid_kbd_report(h->idev, h->prev, none);
 			input_dev_gone(h->idev);
 			h->idev = 0;
 		} else if (h->kind == HID_JOY || h->kind == HID_XPAD || h->kind == HID_GIP) {
@@ -77,7 +78,9 @@ static void dev_unplug(usb_dev_t *d)
 	if (d->ser) ser_unplug(d);         /* the name stays, hidden */
 	if (d->net) un_unplug(d);          /* the interface stays, its carrier down */
 	if (d->bot.disk) usb_bot_detach(&d->bot);   /* the name stays, reading nothing */
+	uf_dev_t *u = d->uf;
 	dev_release(d);
+	if (u) uf_gone(u);
 }
 
 /* Port p of hub d: its status, the changes in the upper half; 0: no answer. */
@@ -111,9 +114,11 @@ static int dev_same(usb_dev_t *d)
 	uint8_t serial_idx = dd[16];
 	if ((dd[8] | dd[9] << 8) != d->vid || (dd[10] | dd[11] << 8) != d->pid ||
 	    (dd[12] | dd[13] << 8) != d->bcd) return 0;
+	char was[sizeof d->serial];
+	memcpy(was, d->is_disk ? d->bot.serial : d->serial, sizeof was);
 	memset(d->serial, 0, sizeof(d->serial));
 	string_serial(d, serial_idx);
-	return memcmp(d->serial, d->bot.serial, sizeof(d->serial)) == 0;
+	return memcmp(d->serial, was, sizeof was) == 0;
 }
 
 /* A disk that no longer answers: its port reset, then address, configuration and
@@ -122,12 +127,21 @@ static int dev_same(usb_dev_t *d)
  * pulled meanwhile: then the port's change is left for usbd to see. */
 static int dev_restart(usb_dev_t *d)
 {
+	if (d->gone) return -1;
+	ep_quiesce(d, (uint32_t)d->dci_in, &d->ep_in);
+	ep_quiesce(d, (uint32_t)d->dci_out, &d->ep_out);
+	int r = dev_readdress(d) ? -1 : bulk_restart(d, BULK_BOTH);
+	if (!r) uf_restarted(d);
+	return r;
+}
+
+/* that, up to the configuration: no endpoint but the first one is there afterwards */
+static int dev_readdress(usb_dev_t *d)
+{
 	xhci_t *x = d->x;
 	uint32_t slot = (uint32_t)d->slot << 24, reg = OP_PORTS + d->port * 0x10;
 	int warm = 0;
 	if (d->gone) return -1;
-	ep_quiesce(d, (uint32_t)d->dci_in, &d->ep_in);
-	ep_quiesce(d, (uint32_t)d->dci_out, &d->ep_out);
 	if (d->parent) {
 		uint32_t st = hub_port_status(d->parent, d->hub_port);
 		if ((st & 0x10001) != 1) return -1;      /* connected, and all the time */
@@ -161,10 +175,10 @@ static int dev_restart(usb_dev_t *d)
 	if (cc != CC_SUCCESS) return -1;
 	delay_ms(10);
 	/* a warm reset hides a swap, and without a serial number nothing else tells */
-	if (warm && !d->bot.serial[0]) return -1;
+	if (warm && !(d->is_disk ? d->bot.serial[0] : d->serial[0])) return -1;
 	if (!dev_same(d) || ctrl_xfer(d, 0x00, 9, d->cfgval, 0, 0, 0) != 0) return -1;
 	if (warm) wr32(x->op, reg, (rd32(x->op, reg) & PORTSC_KEEP) | PORTSC_CSC);
-	return bulk_restart(d, BULK_BOTH);
+	return 0;
 }
 
 /* One port of a hub, after its status endpoint named it. */

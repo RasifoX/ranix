@@ -203,6 +203,13 @@ static void hard_tick(void)
 	board_reset();
 }
 
+/* a restart asked for elsewhere: the same, should the way to it not end */
+void rescue_deadline(int off, unsigned seconds)
+{
+	rx_hard_kind = off ? ACT_POWEROFF : ACT_REBOOT;
+	rx_hard_at = kernel_ticks + (uint64_t)seconds * TIMER_HZ;
+}
+
 static void do_sync(void)
 {
 	rx_sync_state = 1;
@@ -231,6 +238,7 @@ static void rescue_worker(void)
 			fb_tty_sync();
 			kprintf(KERN_WARN "rescue: synced in %lu ms, %s\n", (unsigned long)rx_sync_ms,
 			        a == ACT_POWEROFF ? "power off" : "reset");
+			machine_rest();
 			if (a == ACT_POWEROFF) board_poweroff();
 			board_reset();
 		}

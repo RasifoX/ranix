@@ -758,7 +758,9 @@ static void hda_resume(int kind)
 {
 	for (int i = 0; i < nctls; i++) {
 		hda_ctl_t *h = ctls[i];
-		if (kind != SLEEP_S2IDLE) ctl_again(h);
+		/* held in reset: its power was off (kernel/pci_sleep.c), whatever kind of sleep it was */
+		int lost = kind != SLEEP_S2IDLE || !(r32(h, R_GCTL) & GCTL_RUN);
+		if (lost) ctl_again(h);
 		mutex_lock(&h->cmd_lock);
 		h->asleep = 0;
 		mutex_unlock(&h->cmd_lock);
@@ -766,7 +768,7 @@ static void hda_resume(int kind)
 		for (int c = 0; c < HDA_CODECS; c++) {
 			if (!h->codec[c]) continue;
 			mutex_lock(&h->card->ctl_lock);
-			if (kind != SLEEP_S2IDLE) hda_codec_again(h->codec[c]);
+			if (lost) hda_codec_again(h->codec[c]);
 			mutex_unlock(&h->card->ctl_lock);
 			hda_jack_event(h->codec[c]);     /* something may have been plugged in meanwhile */
 		}
@@ -789,7 +791,7 @@ void hda_init(void)
 		for (int p = 0; p < 2; p++)
 			for (int n = 0; pci_find_class_nth(4, subs[s], progs[p], n, &bus, &dev, &fn) == 0; n++) {
 				if (subs[s] != 3 && pci_read16(bus, dev, fn, 0) != 0x8086) continue;
-				if (hda_try(bus, dev, fn) == 0) pci_set_driver(bus, dev, fn, "snd_hda_intel");
+				if (hda_try(bus, dev, fn) == 0) { pci_set_driver(bus, dev, fn, "snd_hda_intel"); pci_survives_cut(bus, dev, fn); }
 			}
 	int ticked = 0;
 	for (int i = 0; i < nctls; i++) ticked |= ctls[i]->irq == NEVER_IRQ;

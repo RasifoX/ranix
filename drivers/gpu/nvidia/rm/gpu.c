@@ -10,6 +10,7 @@
 #include "glue.h"
 #include <kernel/cmdline.h>
 #include <kernel/errno.h>
+#include <kernel/fb.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
@@ -226,6 +227,89 @@ void nvk_gpu_put(nvk_gpu_t *g)
 	nvk_lock_give(&g->lock, 1);
 }
 
+/* ---- a sleep ----
+ * The order of NVIDIA's own module (nv.c: nv_preempt_user_channels, nvidia_suspend): no
+ * program inside, its channels stopped, the display part, the core, and then the card can
+ * go to D3 (kernel/pci_sleep.c). A card that nobody has open has nothing running. */
+
+static nvk_lock_t entry;            /* a program's call has one unit, the sleep all of them */
+static int asleep;                  /* cards suspended: the first takes the lock, the last gives it back */
+
+long nvk_enter(nvk_call_t fn, long a, long b, long c)
+{
+	nvk_lock_take(&entry, 1);
+	long r = nvk_deep(fn, a, b, c);
+	nvk_lock_give(&entry, 1);
+	return r;
+}
+
+static long sleep_deep(long a, long b, long c)
+{
+	nvk_gpu_t *g = (nvk_gpu_t *)a;
+	nv_state_t *nv = &g->nv;
+	(void)b; (void)c;
+	nvk_lock_take(&g->lock, 1);
+	NV_STATUS st = NV_OK;
+	if (nv->flags & NV_FLAG_INITIALIZED && !g->where.lost) {
+		rm_ref_dynamic_power(&nvk_sp, nv, NV_DYNAMIC_PM_FINE);
+		st = rm_stop_user_channels(&nvk_sp, nv);
+		if (st != NV_OK) kprintf(KERN_WARN "nvidia: channels did not stop (0x%x)\n", st);
+		nvk_modeset_sleep(nv->gpu_id);
+		os_flush_work_queue(&g->queue, NV_TRUE);
+		st = rm_power_management(&nvk_sp, nv, NV_PM_ACTION_STANDBY);
+		work_cancel_sync(&g->bh_locked);
+		work_cancel_sync(&g->bh_unlocked);
+		nv->flags |= NV_FLAG_SUSPENDED;
+		g->slept = 1;
+	}
+	nvk_lock_give(&g->lock, 1);
+	return st;
+}
+
+static long wake_deep(long a, long b, long c)
+{
+	nvk_gpu_t *g = (nvk_gpu_t *)a;
+	nv_state_t *nv = &g->nv;
+	(void)b; (void)c;
+	if (!g->slept) return 0;
+	g->slept = 0;
+	nvk_lock_take(&g->lock, 1);
+	NV_STATUS st = rm_power_management(&nvk_sp, nv, NV_PM_ACTION_RESUME);
+	if (st == NV_OK) {
+		nv->flags &= ~NV_FLAG_SUSPENDED;
+	} else {
+		kprintf(KERN_ERR "nvidia: %02x:%02x.%u: the card did not wake (0x%x)\n", g->bus, g->dev, g->fn, st);
+	}
+	if (st == NV_OK) nvk_modeset_wake(nv->gpu_id);
+	if (st == NV_OK) st = rm_restart_user_channels(&nvk_sp, nv);
+	rm_unref_dynamic_power(&nvk_sp, nv, NV_DYNAMIC_PM_FINE);
+	nvk_lock_give(&g->lock, 1);
+	return st;
+}
+
+static void gpu_resume(void *priv, int kind)
+{
+	(void)kind;
+	nvk_gpu_t *g = priv;
+	if (!g->where.lost) nvk_deep(wake_deep, (long)g, 0, 0);
+	else if (g->slept) kprintf(KERN_ERR "nvidia: %02x:%02x.%u: the card is lost until the next start\n", g->bus, g->dev, g->fn);
+	if (--asleep) return;
+	nvk_modeset_hold(0);
+	nvk_lock_give(&entry, NVK_RW_UNITS);
+}
+
+static int gpu_suspend(void *priv, int kind)
+{
+	nvk_gpu_t *g = priv;
+	(void)kind;
+	if (!asleep++) { nvk_lock_take(&entry, NVK_RW_UNITS); nvk_modeset_hold(1); }
+	long st = nvk_deep(sleep_deep, (long)g, 0, 0);
+	if (!st) return 0;
+	kprintf(KERN_ERR "nvidia: %02x:%02x.%u: the card does not go to sleep (0x%lx)\n", g->bus, g->dev, g->fn, st);
+	gpu_resume(g, kind);
+	return -EBUSY;
+}
+
 /* ---- events ---- */
 
 #define EVENTS_MAX 4096                  /* in one file; a program that never reads them stops there */
@@ -387,7 +471,7 @@ int nvk_may_open(void)
 static int nvk_open(vfs_inode_t *in, vfs_file_t *file, int flags)
 {
 	if (!nvk_may_open()) return -EACCES;
-	return (int)nvk_deep(open_deep, (long)in, (long)file, flags);
+	return (int)nvk_enter(open_deep, (long)in, (long)file, flags);
 }
 
 static long close_deep(long a, long b, long c)
@@ -426,7 +510,7 @@ static long close_deep(long a, long b, long c)
 	kfree(f);
 	return 0;
 }
-static int nvk_close(vfs_file_t *file) { return (int)nvk_deep(close_deep, (long)file, 0, 0); }
+static int nvk_close(vfs_file_t *file) { return (int)nvk_enter(close_deep, (long)file, 0, 0); }
 
 /* An event without data is told once: who asked has it, which is what the
  * libraries count on (they have no call to take it). */
@@ -552,7 +636,7 @@ static long ioctl_deep(long a_file, long a_cmd, long a_arg)
 
 static int nvk_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t uarg)
 {
-	return (int)nvk_deep(ioctl_deep, (long)file, (long)cmd, (long)uarg);
+	return (int)nvk_enter(ioctl_deep, (long)file, (long)cmd, (long)uarg);
 }
 
 static vfs_fops_t nvk_fops = {
@@ -676,6 +760,13 @@ static void gpu_probe(int fi, int slot)
 	rm_notify_gpu_addition(&nvk_sp, nv);
 	rm_enable_dynamic_power_management(&nvk_sp, nv);
 	pci_set_driver(bus, dev, fn, "nvidia");
+	g->where = (pci_sleep_t){ .bus = bus, .dev = dev, .fn = fn };
+	g->pm = (pm_ops_t){ .name = "nvidia", .priv = g, .dev_suspend = gpu_suspend, .dev_resume = gpu_resume, .powers_off = 1, .pci = &g->where };
+	/* a screen the firmware lit from this card's memory goes dark without it, and nothing here lights it again */
+	int lit = 0;
+	for (int i = 0; i < NV_GPU_NUM_BARS; i++) lit |= nv->bars[i].size && global_fb_phys >= nv->bars[i].cpu_address && global_fb_phys < nv->bars[i].cpu_address + nv->bars[i].size;
+	if (lit) kprintf(KERN_INFO "nvidia: %02x:%02x.%u: the screen is on this card: it stays awake in a sleep\n", bus, dev, fn);
+	else pm_register(&g->pm);
 	kprintf(KERN_INFO "nvidia: %02x:%02x.%u [10de:%04x]: /dev/nvidia%d, registers 0x%lx, memory window 0x%lx (%lu MB)\n",
 	        bus, dev, fn, device, slot, (unsigned long)nv->regs->cpu_address,
 	        (unsigned long)nv->fb->cpu_address, (unsigned long)(nv->fb->size >> 20));
@@ -772,6 +863,7 @@ static int nv_start(void)
 	}
 	if (!cards && !option("always", v, sizeof(v))) return -ENODEV;
 	if (nvk_stacks_init()) return -ENOMEM;
+	nvk_lock_init(&entry, NVK_RW_UNITS);
 	nvk_lock_init(&ready, 0);
 	gpu_state_init(&nvk_ctl);
 	nvk_ctl.minor = NVK_CTL_MINOR;

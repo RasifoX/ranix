@@ -41,6 +41,7 @@ WEAK void watchdog_touch(void) {}
 WEAK void watchdog_boot_done(void) {}
 WEAK void watchdog_sleep(void) {}
 WEAK void watchdog_off(void) {}
+WEAK void watchdog_over_reset(void) {}
 WEAK void watchdog_wake(void) {}
 
 WEAK void panic_reset_begin(const char *msg) { (void)msg; }

@@ -1546,12 +1546,12 @@ static vfs_inode_t *sysfs_bus_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "pci") == 0) return sysfs_dir(&sysfs_pci_iops, -1);
-	return NULL;
+	return sysfs_dev_lookup("/bus", name);
 }
 static int sysfs_bus_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx != 0) return -1;
+	if (idx != 0) return after(sysfs_dev_readdir("/bus", idx - 1, out), idx, out);
 	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = 1;
 	put_str(out->name, "pci"); out->name[3] = '\0';
 	return 0;

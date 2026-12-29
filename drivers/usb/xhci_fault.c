@@ -60,6 +60,9 @@ static int fault_cmd(xhci_t *x, uint32_t ctrl)
 	return 0;
 }
 
+/* The controller's first two starts leave it deaf. */
+static int fault_start(void) { static int n; return n++ < 2; }
+
 /* A control request went through. */
 static void fault_ctrl(usb_dev_t *d, uint8_t rtype, uint8_t req, uint16_t idx)
 {
@@ -68,5 +71,6 @@ static void fault_ctrl(usb_dev_t *d, uint8_t rtype, uint8_t req, uint16_t idx)
 #else
 static inline int  fault_bulk(usb_dev_t *d, int dci) { (void)d; (void)dci; return 0; }
 static inline int  fault_cmd(xhci_t *x, uint32_t ctrl) { (void)x; (void)ctrl; return 0; }
+static inline int  fault_start(void) { return 0; }
 static inline void fault_ctrl(usb_dev_t *d, uint8_t t, uint8_t r, uint16_t i) { (void)d; (void)t; (void)r; (void)i; }
 #endif
