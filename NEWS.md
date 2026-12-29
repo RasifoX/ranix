@@ -17,7 +17,7 @@ experimental: do not run it on a machine whose data you cannot afford to lose.
 - **NVIDIA cards, Turing (GTX 16, RTX 20) and later,** with the core of NVIDIA's
   open kernel modules. Nothing of NVIDIA's is included; `ranix-nvidia` fetches and
   builds it with one command. Tried with one card, an RTX 4060 Laptop GPU, on
-  Debian 13 and Arch (`docs/NVIDIA.md`).
+  Debian 13 and Arch; not tried on Ubuntu (`docs/NVIDIA.md`).
 - **One package to try it.** `ranix-try` starts Ranix once on the system that is
   already installed, and the start after that is the old kernel again
   (`docs/PACKAGE.md`).
