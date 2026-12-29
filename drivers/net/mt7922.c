@@ -28,6 +28,7 @@
  * PCI Bus Power Management Interface 1.2 (PMCSR, 10 ms after D3hot), PCI Express
  * Base 3.0 (7.8.7 Link Control, ASPM bits 1:0).
  */
+#include <kernel/firmware.h>
 #include <uapi/types.h>
 #include <kernel/pci.h>
 #include <kernel/kprintf.h>
@@ -183,26 +184,6 @@ static void *mt_dma_alloc(mt_bus_t *b, uint32_t bytes, uint64_t *phys)
 }
 
 /* A whole file into kmalloc'd memory, in the writer's process context. */
-static uint8_t *mt_read_file(const char *path, size_t *len)
-{
-    vfs_stat_t st = {0};
-    if (vfs_stat(path, &st) != 0 || st.size <= 0 || (uint64_t)st.size > FW_MAX) return 0;
-    uint8_t *buf = kmalloc((size_t)st.size);
-    if (!buf) return 0;
-    int fd = vfs_open(path, O_RDONLY, 0);
-    if (fd < 0) { kfree(buf); return 0; }
-    size_t got = 0;
-    while (got < (size_t)st.size) {
-        ssize_t n = vfs_kread_fd(fd, buf + got, (size_t)st.size - got);
-        if (n <= 0) break;
-        got += (size_t)n;
-    }
-    vfs_close(fd);
-    if (got != (size_t)st.size) { kfree(buf); return 0; }
-    *len = got;
-    return buf;
-}
-
 /* Once the firmware runs, nothing on the host takes what the card sends: there
  * is no data path yet and no interrupt handler (INTx is off, the step is
  * polled). Left as it was, with bus mastering on, the WFDMA engines running and
@@ -257,8 +238,8 @@ static int mt_load(void)
     if (g.mcu.stage == MT_FW_ST_UP) return 0;            /* once is enough until a reset path exists */
     g.loads++;
     size_t pl = 0, rl = 0;
-    uint8_t *patch = mt_read_file(FW_PATCH, &pl);
-    uint8_t *ram = patch ? mt_read_file(FW_RAM, &rl) : 0;
+    uint8_t *patch = firmware_read(FW_PATCH, FW_MAX, &pl);
+    uint8_t *ram = patch ? firmware_read(FW_RAM, FW_MAX, &rl) : 0;
     if (!patch || !ram) {
         g.mcu.stage = MT_FW_ST_NOFILE;
         kprintf(KERN_ERR "mt7922: firmware: cannot read %s, stage nofile\n", patch ? FW_RAM : FW_PATCH);

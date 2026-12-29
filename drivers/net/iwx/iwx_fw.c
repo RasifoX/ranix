@@ -102,6 +102,7 @@
  * the firmware asks for once it runs), what it says about the card. The files
  * are Intel's and do not come with the kernel. They are read as the word of a
  * stranger: every length is checked against what is left. */
+#include <kernel/firmware.h>
 #include "iwx_var.h"
 #include <kernel/lib/kfmt.h>
 #include <kernel/mm/heap.h>
@@ -128,36 +129,6 @@ iwx_lookup_notif_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
 }
 
 /* ---- the file ---- */
-
-static uint8_t *
-iwx_read_file(const char *path, size_t *len)
-{
-	vfs_stat_t st = {0};
-	uint8_t *buf;
-	size_t got = 0;
-	int fd;
-
-	if (vfs_stat(path, &st) != 0 || st.size <= 0 || (uint64_t)st.size > IWX_FW_MAX)
-		return NULL;
-	buf = kmalloc((size_t)st.size);
-	if (!buf)
-		return NULL;
-	fd = vfs_open(path, O_RDONLY, 0);
-	while (fd >= 0 && got < (size_t)st.size) {
-		ssize_t n = vfs_kread_fd(fd, buf + got, (size_t)st.size - got);
-		if (n <= 0)
-			break;
-		got += (size_t)n;
-	}
-	if (fd >= 0)
-		vfs_close(fd);
-	if (got != (size_t)st.size) {
-		kfree(buf);
-		return NULL;
-	}
-	*len = got;
-	return buf;
-}
 
 void
 iwx_fw_info_free(struct iwx_fw_info *fw)
@@ -286,7 +257,7 @@ iwx_read_firmware(struct iwx_softc *sc)
 
 	if (fw->fw_rawdata)
 		return 0;
-	fw->fw_rawdata = iwx_read_file(sc->sc_fwname, &fw->fw_rawsize);
+	fw->fw_rawdata = firmware_read(sc->sc_fwname, IWX_FW_MAX, &fw->fw_rawsize);
 	if (!fw->fw_rawdata)
 		return -ENOENT;
 
@@ -621,7 +592,7 @@ iwx_load_pnvm(struct iwx_softc *sc)
 	if (!sc->sc_sku_id[0] && !sc->sc_sku_id[1] && !sc->sc_sku_id[2])
 		return 0;
 	if (!fw->pnvm && !fw->pnvm_file) {
-		fw->pnvm_file = iwx_read_file(sc->sc_pnvm_name, &fw->pnvm_file_len);
+		fw->pnvm_file = firmware_read(sc->sc_pnvm_name, IWX_FW_MAX, &fw->pnvm_file_len);
 		if (!fw->pnvm_file)
 			iwx_err("cannot read %s\n", sc->sc_pnvm_name);
 	}
