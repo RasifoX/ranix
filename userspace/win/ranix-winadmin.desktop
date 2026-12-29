@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-msdownload;application/x-msdos-program;
+Actions=winadmin;
+X-KDE-Priority=TopLevel
+
+[Desktop Action winadmin]
+Name=Run as administrator
+Icon=security-high
+Exec=env RXWIN_ADMIN=1 /usr/lib/ranix/win/winopen %f

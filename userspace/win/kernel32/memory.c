@@ -291,6 +291,45 @@ EXPORT WINBOOL WINAPI GetLogicalProcessorInformationEx(LOGICAL_PROCESSOR_RELATIO
 }
 
 static DWORD cpus(void) { return rx_peb()->NumberOfProcessors; }
+/* every processor as a set of its own, as Windows numbers them (from 0x100); which share a core or a cache, and how
+ * fast a core is, is what GetLogicalProcessorInformationEx says. */
+struct cpuset { DWORD size, type, id; WORD group; BYTE cpu, core, cache, node, efficiency, flags; DWORD zero; DWORD64 tag; };
+_Static_assert(sizeof(struct cpuset) == 32, "SYSTEM_CPU_SET_INFORMATION");
+static void cpuset_mark(struct cpuset *s, DWORD n, LOGICAL_PROCESSOR_RELATIONSHIP rel)
+{
+	DWORD len = 0;
+	if (GetLogicalProcessorInformationEx(rel, NULL, &len) || !len) return;
+	BYTE *b = mem_get(len);
+	if (!b) return;
+	if (GetLogicalProcessorInformationEx(rel, (void *)b, &len)) for (DWORD at = 0; at < len; ) {
+		SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *r = (void *)(b + at);
+		if (!r->Size) break;
+		at += r->Size;                    /* EfficiencyClass is the byte after Flags; older headers do not name it */
+		int core = rel == RelationProcessorCore;
+		if (!core && r->Cache.Level != 3) continue;
+		GROUP_AFFINITY *g = core ? r->Processor.GroupMask : &r->Cache.GroupMask;
+		int low = -1;                     /* the first of them gives the number */
+		for (DWORD i = 0; i < n; i++) {
+			if (s[i].group != g->Group || !(g->Mask >> s[i].cpu & 1)) continue;
+			if (low < 0) low = s[i].cpu;
+			if (core) { s[i].core = (BYTE)low; s[i].efficiency = b[at - r->Size + 9]; } else s[i].cache = (BYTE)low;
+		}
+	}
+	mem_put(b);
+}
+EXPORT WINBOOL WINAPI GetSystemCpuSetInformation(PVOID out, ULONG len, PULONG need, HANDLE p, ULONG flags)
+{
+	DWORD n = cpus();
+	struct cpuset *s = out;
+	(void)p;
+	if (flags) return fail(ERROR_INVALID_PARAMETER);
+	*need = n * sizeof *s;
+	if (len < *need) return fail(ERROR_INSUFFICIENT_BUFFER);
+	for (DWORD i = 0; i < n; i++) s[i] = (struct cpuset){ .size = sizeof *s, .id = 0x100 + i, .group = (WORD)(i / 64), .cpu = (BYTE)(i % 64), .core = (BYTE)(i % 64) };
+	cpuset_mark(s, n, RelationProcessorCore);
+	cpuset_mark(s, n, RelationCache);
+	return TRUE;
+}
 EXPORT DWORD WINAPI GetActiveProcessorCount(WORD group) { return group == ALL_PROCESSOR_GROUPS ? cpus() : cpus() > group * 64u ? (cpus() - group * 64u > 64 ? 64 : cpus() - group * 64u) : 0; }
 EXPORT DWORD WINAPI GetMaximumProcessorCount(WORD group) { return GetActiveProcessorCount(group); }
 EXPORT WORD WINAPI GetActiveProcessorGroupCount(void) { return (cpus() + 63) / 64; }

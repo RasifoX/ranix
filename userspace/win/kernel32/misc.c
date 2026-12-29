@@ -52,6 +52,21 @@ static const char *code_name(DWORD c)
 	return "exception";
 }
 
+/* what the helper of the linker's /DELAYLOAD raises, and the first of what it tells with it (delayimp.h) */
+#define DELAY_NO_DLL 0xc06d007e
+#define DELAY_NO_FUNCTION 0xc06d007f
+struct delay_info { DWORD size; const void *desc; void **slot; LPCSTR dll; BOOL by_name; union { LPCSTR name; DWORD ordinal; } fn; };
+
+static BOOL say_delayed(const EXCEPTION_RECORD *r)
+{
+	if ((r->ExceptionCode != DELAY_NO_DLL && r->ExceptionCode != DELAY_NO_FUNCTION) || !r->NumberParameters) return FALSE;
+	const struct delay_info *d = (const void *)r->ExceptionInformation[0];
+	if (!d || d->size < sizeof *d || !d->dll) return FALSE;
+	if (!d->by_name) RtxLog("the program calls #%u in %s, which Ranix does not have%s", d->fn.ordinal, d->dll, r->ExceptionCode == DELAY_NO_DLL ? " (no such DLL)" : "");
+	else RtxLog("the program calls %s in %s, which Ranix does not have%s", d->fn.name, d->dll, r->ExceptionCode == DELAY_NO_DLL ? " (no such DLL)" : "");
+	return TRUE;
+}
+
 /* the last filter of every thread: the program's, then a line on stderr and the end */
 EXPORT LONG WINAPI UnhandledExceptionFilter(PEXCEPTION_POINTERS p)
 {
@@ -62,6 +77,7 @@ EXPORT LONG WINAPI UnhandledExceptionFilter(PEXCEPTION_POINTERS p)
 	}
 	WCHAR mod[MAX_PATH] = L"?";
 	HMODULE m = NULL;
+	say_delayed(r);
 	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, r->ExceptionAddress, &m) && m) GetModuleFileNameW(m, mod, COUNT(mod));
 	const WCHAR *b = wcsrchr(mod, '\\');
 	if (r->ExceptionCode == (DWORD)EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)

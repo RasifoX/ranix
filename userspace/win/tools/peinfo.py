@@ -112,6 +112,7 @@ APISETS = [
     ('api-ms-win-crt-', 'ucrtbase.dll'),
     ('api-ms-win-core-registry-', 'advapi32.dll'),
     ('api-ms-win-security-', 'advapi32.dll'),
+    ('api-ms-win-shcore-', 'shcore.dll'),
     ('api-ms-win-eventing-', 'advapi32.dll'),
     ('api-ms-win-core-com-', 'ole32.dll'),
     ('api-ms-win-core-winrt-', 'combase.dll'),

@@ -28,6 +28,10 @@ EXPORT int WSAAPI WSAGetLastError(void) { return GetLastError(); }
 EXPORT void WSAAPI WSASetLastError(int e) { SetLastError(e); }
 EXPORT int WSAAPI __WSAFDIsSet(SOCKET s, fd_set *f) { for (u_int i = 0; i < f->fd_count; i++) if (f->fd_array[i] == s) return 1; return 0; }
 
+EXPORT int WSAAPI WSAHtonl(SOCKET s, u_long v, u_long *o) { (void)s; if (!o) { WSASetLastError(WSAEFAULT); return SOCKET_ERROR; } *o = __builtin_bswap32(v); return 0; }
+EXPORT int WSAAPI WSANtohl(SOCKET s, u_long v, u_long *o) { return WSAHtonl(s, v, o); }
+EXPORT int WSAAPI WSAHtons(SOCKET s, u_short v, u_short *o) { (void)s; if (!o) { WSASetLastError(WSAEFAULT); return SOCKET_ERROR; } *o = __builtin_bswap16(v); return 0; }
+EXPORT int WSAAPI WSANtohs(SOCKET s, u_short v, u_short *o) { return WSAHtons(s, v, o); }
 EXPORT u_long WSAAPI htonl(u_long v) { return __builtin_bswap32(v); }
 EXPORT u_long WSAAPI ntohl(u_long v) { return __builtin_bswap32(v); }
 EXPORT u_short WSAAPI htons(u_short v) { return __builtin_bswap16(v); }

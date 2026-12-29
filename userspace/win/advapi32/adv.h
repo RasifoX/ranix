@@ -13,6 +13,7 @@
 #include <sddl.h>
 
 NTDLL NTSTATUS NTAPI RtxDosToUnix(const WCHAR *, char *, ULONG);
+NTDLL BOOLEAN NTAPI RtxElevated(void);
 NTDLL NTSTATUS NTAPI NtRtxHandleToFd(HANDLE, ULONG, int *);
 
 /* SIDs, ACLs and descriptors are built in ntdll */

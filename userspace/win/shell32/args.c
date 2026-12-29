@@ -91,7 +91,7 @@ EXPORT HRESULT WINAPI GetCurrentProcessExplicitAppUserModelID(PWSTR *s) { if (!s
 
 /* ---- bits ---------------------------------------------------------------------------------------------------------------------------- */
 
-EXPORT WINBOOL WINAPI IsUserAnAdmin(void) { return FALSE; }
+EXPORT WINBOOL WINAPI IsUserAnAdmin(void) { return RtxElevated(); }
 EXPORT LPVOID WINAPI SHAlloc(SIZE_T n) { return CoTaskMemAlloc(n); }
 EXPORT void WINAPI SHFree(LPVOID p) { CoTaskMemFree(p); }
 EXPORT HRESULT WINAPI SHGetMalloc(LPMALLOC *o) { return CoGetMalloc(1, o); }

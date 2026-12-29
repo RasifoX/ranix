@@ -319,7 +319,7 @@ static BOOL is_me(PSID s)
 	if (RtlEqualSid(&b.s, s)) return TRUE;
 	sid_one(&b, 5, 11);
 	if (RtlEqualSid(&b.s, s)) return TRUE;
-	sid_builtin(&b, lx(LX_geteuid) ? 545 : 544);
+	sid_builtin(&b, RtxElevated() ? 544 : 545);
 	if (RtlEqualSid(&b.s, s)) return TRUE;
 	n = groups(g);
 	for (int i = 0; i < n; i++) { sid_unix(&b, 2, g[i]); if (RtlEqualSid(&b.s, s)) return TRUE; }
@@ -377,7 +377,7 @@ EXPORT WINBOOL WINAPI GetTokenInformation(HANDLE t, TOKEN_INFORMATION_CLASS cls,
 		r.g.GroupCount = all;
 		n = offsetof(TOKEN_GROUPS, Groups) + all * sizeof(SID_AND_ATTRIBUTES);
 		for (int i = 0; i < all; i++, n += 16) {
-			if (i < k) sid_unix(&b, 2, g[i]); else if (i == k) sid_one(&b, 1, 0); else if (i == k + 1) sid_one(&b, 5, 11); else sid_builtin(&b, uid ? 545 : 544);
+			if (i < k) sid_unix(&b, 2, g[i]); else if (i == k) sid_one(&b, 1, 0); else if (i == k + 1) sid_one(&b, 5, 11); else sid_builtin(&b, RtxElevated() ? 544 : 545);
 			memcpy(r.b + n, &b, 16);
 			r.g.Groups[i] = (SID_AND_ATTRIBUTES){ (PSID)(ULONG_PTR)n, SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED };
 		}
@@ -387,10 +387,10 @@ EXPORT WINBOOL WINAPI GetTokenInformation(HANDLE t, TOKEN_INFORMATION_CLASS cls,
 	case TokenType: r.d = TokenPrimary; break;
 	case TokenStatistics: r.st.TokenId.LowPart = GetCurrentProcessId(); r.st.AuthenticationId.LowPart = uid; r.st.TokenType = TokenPrimary; r.st.GroupCount = groups(g) + 3; r.st.PrivilegeCount = 1; n = sizeof r.st; break;
 	case TokenSessionId: r.d = 1; break;
-	case TokenElevationType: r.d = TokenElevationTypeDefault; break;
-	case TokenElevation: r.d = !uid; break;
+	case TokenElevationType: r.d = RtxElevated() && uid ? TokenElevationTypeFull : TokenElevationTypeDefault; break;
+	case TokenElevation: r.d = RtxElevated(); break;
 	case TokenHasRestrictions: case TokenVirtualizationAllowed: case TokenVirtualizationEnabled: case TokenUIAccess: case 29 /* TokenIsAppContainer */: r.d = 0; break;
-	case TokenIntegrityLevel: sid_one(&b, 16, uid ? 8192 : 12288); memcpy(r.b + 16, &b, 16); r.u.User = (SID_AND_ATTRIBUTES){ (PSID)16, SE_GROUP_INTEGRITY }; n = 28; break;
+	case TokenIntegrityLevel: sid_one(&b, 16, RtxElevated() ? 12288 : 8192); memcpy(r.b + 16, &b, 16); r.u.User = (SID_AND_ATTRIBUTES){ (PSID)16, SE_GROUP_INTEGRITY }; n = 28; break;
 	default: return fail(ERROR_INVALID_PARAMETER);
 	}
 	if (need) *need = n;

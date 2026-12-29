@@ -25,6 +25,8 @@ NTDLL void RtxLog(const char *, ...);
 NTDLL BOOLEAN NTAPI RtxRandom(PVOID, SIZE_T);
 NTDLL ULONG NTAPI RtxTrace(void);
 
+/* one address to mend, so that the linker makes a table of them: a library without one cannot be moved */
+static const void *const movable_ __attribute__((used)) = &movable_;
 #define DLL_MAIN BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r) { (void)r; if (why == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(h); return TRUE; }
 
 #endif

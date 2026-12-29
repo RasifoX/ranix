@@ -152,6 +152,40 @@ EXPORT DWORD WINAPI K32GetModuleFileNameExW(HANDLE p, HMODULE h, LPWSTR out, DWO
 	return GetModuleFileNameW(h, out, max);
 }
 EXPORT DWORD WINAPI K32GetModuleFileNameExA(HANDLE p, HMODULE h, LPSTR out, DWORD max) { WCHAR w[2048]; DWORD n = K32GetModuleFileNameExW(p, h, w, COUNT(w)); return n ? to_ansi(w, n, out, max) : 0; }
+/* The file behind an address, by the name of its volume: a program puts the drive's letter there with QueryDosDevice */
+EXPORT DWORD WINAPI K32GetMappedFileNameW(HANDLE p, LPVOID at, LPWSTR out, DWORD max)
+{
+	MEMORY_BASIC_INFORMATION m;
+	BYTE buf[2200 * 2];
+	WCHAR *s = (WCHAR *)buf, dev[64];
+	DWORD n = 0;
+	if (GetProcessId(p) != GetCurrentProcessId()) { set_error(ERROR_NOT_SUPPORTED); return 0; }
+	if (!VirtualQuery(at, &m, sizeof m) || m.State == MEM_FREE) { set_error(ERROR_UNEXP_NET_ERR); return 0; }
+	if (m.Type == MEM_IMAGE) {
+		n = GetModuleFileNameW(m.AllocationBase, s + 40, COUNT(buf) / 2 - 41);
+		WCHAR drive[] = { s[40], ':', 0 };
+		if (!n || n < 3 || s[41] != ':' || !QueryDosDeviceW(drive, dev, COUNT(dev))) { set_error(ERROR_FILE_INVALID); return 0; }
+		DWORD d = (DWORD)wcslen(dev);
+		memmove(s + d, s + 42, (n - 2) * 2);
+		memcpy(s, dev, d * 2);
+		n += d - 2;
+	}
+#ifdef _WIN64
+	else if (m.Type == MEM_MAPPED) {
+		SIZE_T need;
+		if (!good(NtQueryVirtualMemory(p, at, MemoryMappedFilenameInformation, buf, sizeof buf, &need))) return 0;
+		s = ((UNICODE_STRING *)buf)->Buffer;
+		n = ((UNICODE_STRING *)buf)->Length / 2;
+	}
+#endif
+	if (!n) { set_error(ERROR_FILE_INVALID); return 0; }
+	if (!max) { set_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+	if (n >= max) { n = max - 1; set_error(ERROR_INSUFFICIENT_BUFFER); }
+	memcpy(out, s, n * 2);
+	out[n] = 0;
+	return n;
+}
+EXPORT DWORD WINAPI K32GetMappedFileNameA(HANDLE p, LPVOID at, LPSTR out, DWORD max) { WCHAR w[2200]; DWORD n = K32GetMappedFileNameW(p, at, w, COUNT(w)); return n ? to_ansi(w, n, out, max) : 0; }
 EXPORT DWORD WINAPI K32GetModuleBaseNameW(HANDLE p, HMODULE h, LPWSTR out, DWORD max)
 {
 	WCHAR w[2048], *b;

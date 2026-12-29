@@ -85,6 +85,31 @@ EXPORT HFILE WINAPI OpenFile(LPCSTR name, LPOFSTRUCT of, UINT mode)
 	if (mode & OF_EXIST && h != INVALID_HANDLE_VALUE) { CloseHandle(h); return 1; }
 	return (HFILE)(LONG_PTR)h;
 }
+/* the files of 16-bit Windows, by numbers: they are handles here, too */
+static DWORD old_access(int mode) { return (mode & 3) == OF_WRITE ? GENERIC_WRITE : (mode & 3) == OF_READWRITE ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ; }
+static DWORD old_share(int mode)
+{
+	switch (mode & 0x70) {
+	case OF_SHARE_EXCLUSIVE: return 0;
+	case OF_SHARE_DENY_WRITE: return FILE_SHARE_READ;
+	case OF_SHARE_DENY_READ: return FILE_SHARE_WRITE;
+	}
+	return FILE_SHARE_READ | FILE_SHARE_WRITE;
+}
+EXPORT HFILE WINAPI _lopen(LPCSTR name, int mode) { return (HFILE)(LONG_PTR)CreateFileA(name, old_access(mode), old_share(mode), NULL, OPEN_EXISTING, 0, NULL); }
+EXPORT HFILE WINAPI _lcreat(LPCSTR name, int attr) { return (HFILE)(LONG_PTR)CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, (DWORD)attr & 7, NULL); }
+EXPORT LONG WINAPI _hread(HFILE h, LPVOID p, LONG n) { DWORD got; return ReadFile((HANDLE)(LONG_PTR)h, p, (DWORD)n, &got, NULL) ? (LONG)got : HFILE_ERROR; }
+EXPORT UINT WINAPI _lread(HFILE h, LPVOID p, UINT n) { return (UINT)_hread(h, p, (LONG)n); }
+EXPORT LONG WINAPI _hwrite(HFILE h, LPCSTR p, LONG n)
+{
+	DWORD put = 0;
+	/* writing nothing cuts the file off here */
+	if (!n) return SetEndOfFile((HANDLE)(LONG_PTR)h) ? 0 : HFILE_ERROR;
+	return WriteFile((HANDLE)(LONG_PTR)h, p, (DWORD)n, &put, NULL) ? (LONG)put : HFILE_ERROR;
+}
+EXPORT UINT WINAPI _lwrite(HFILE h, LPCSTR p, UINT n) { return (UINT)_hwrite(h, p, (LONG)n); }
+EXPORT LONG WINAPI _llseek(HFILE h, LONG at, int from) { return (LONG)SetFilePointer((HANDLE)(LONG_PTR)h, at, NULL, (DWORD)from); }
+EXPORT HFILE WINAPI _lclose(HFILE h) { return CloseHandle((HANDLE)(LONG_PTR)h) ? 0 : HFILE_ERROR; }
 
 /* ---- read, write ------------------------------------------------------------------------------ */
 
@@ -594,7 +619,7 @@ EXPORT WINBOOL WINAPI UnlockFileEx(HANDLE h, DWORD r, DWORD lo, DWORD hi, LPOVER
 /* ---- find --------------------------------------------------------------------------------------------------------- */
 
 #define FIND_MAGIC 0x444e4946u
-struct find { ULONG magic; HANDLE dir; BOOLEAN all, dirs; UNICODE_STRING pat; RTL_CRITICAL_SECTION lock; ULONG at, size; BYTE buf[16384]; };
+struct find { ULONG magic; HANDLE dir; BOOLEAN all; UNICODE_STRING pat; RTL_CRITICAL_SECTION lock; ULONG at, size; BYTE buf[16384]; };
 
 static BOOL dot(const WCHAR *s, ULONG n) { return (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.'); }
 
@@ -613,7 +638,6 @@ static BOOL find_next(struct find *f, WIN32_FIND_DATAW *d, BOOL first)
 		const FILE_BOTH_DIR_INFORMATION *i = (void *)(f->buf + f->at);
 		f->at = i->NextEntryOffset ? f->at + i->NextEntryOffset : ~0u;
 		if (!f->all && dot(i->FileName, i->FileNameLength / 2)) continue;       /* the root of a drive has no "." */
-		if (f->dirs && !(i->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
 		memset(d, 0, offsetof(WIN32_FIND_DATAW, cFileName));
 		d->dwFileAttributes = i->FileAttributes;
 		memcpy(&d->ftCreationTime, &i->CreationTime, 8);
@@ -636,6 +660,7 @@ EXPORT HANDLE WINAPI FindFirstFileExW(LPCWSTR name, FINDEX_INFO_LEVELS l, LPVOID
 	OBJECT_ATTRIBUTES oa;
 	IO_STATUS_BLOCK io;
 	(void)l; (void)x; (void)flags;
+	(void)op;                               /* FindExSearchLimitToDirectories is advice, which NTFS does not take: Qt finds its plug-ins with it */
 	if (!name || !*name) { set_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
 	if (!file_nt_name(name, &u)) return INVALID_HANDLE_VALUE;
 	struct find *f = mem_get(sizeof *f);
@@ -652,7 +677,6 @@ EXPORT HANDLE WINAPI FindFirstFileExW(LPCWSTR name, FINDEX_INFO_LEVELS l, LPVOID
 	NTSTATUS st = NtOpenFile(&f->dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT);
 	if (!NT_SUCCESS(st)) { mem_put(f); RtlFreeUnicodeString(&u); set_error(st == STATUS_OBJECT_NAME_NOT_FOUND ? ERROR_PATH_NOT_FOUND : RtlNtStatusToDosError(st)); return INVALID_HANDLE_VALUE; }
 	f->magic = FIND_MAGIC;
-	f->dirs = op == FindExSearchLimitToDirectories;
 	f->all = b != 7;                        /* "\??\C:\" */
 	RtlInitUnicodeString(&f->pat, wcscmp(pat, L"*.*") ? pat : L"*");
 	InitializeCriticalSection(&f->lock);

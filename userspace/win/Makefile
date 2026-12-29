@@ -24,11 +24,11 @@ ONLY32 := ntdll/entry32.S ntdll/seh32.c ntdll/unixside32.c kernel32/fiber32.S ke
 SKIP := $(addprefix $(HERE),$(if $(WIN32),$(ONLY64),$(ONLY32)))
 PY := python3
 
-DLLS := ntdll kernel32 ucrtbase msvcrt $(if $(WIN32),shlwapi advapi32 gdi32 user32 combase oleaut32 ole32 shell32 comctl32 comdlg32 version mpr uxtheme imm32 dwmapi msimg32 bcrypt bcryptprimitives userenv secur32 wtsapi32 ws2_32 winmm psapi dbghelp rpcrt4 crypt32 iphlpapi dnsapi normaliz wldap32 sensapi wintrust wininet winhttp shfolder rstrtmgr shcore)
+DLLS := ntdll kernel32 ucrtbase msvcrt $(if $(WIN32),shlwapi advapi32 gdi32 user32 combase oleaut32 ole32 shell32 comctl32 comdlg32 version mpr uxtheme imm32 dwmapi msimg32 bcrypt bcryptprimitives userenv secur32 wtsapi32 ws2_32 winmm psapi dbghelp rpcrt4 crypt32 iphlpapi dnsapi normaliz wldap32 sensapi wintrust wininet winhttp shfolder rstrtmgr netapi32 shcore wsock32 dwrite d3d9 d3d12 authz)
 
 # DLLs of one file, small/NAME.c. Their image bases follow the order of this
 # list, 1 MB apart: add new ones at the end.
-SMALL := $(if $(WIN32),,bcryptprimitives userenv shfolder rstrtmgr)
+SMALL := $(if $(WIN32),,bcryptprimitives userenv shfolder rstrtmgr netapi32)
 
 # freestanding: memcpy and friends come from ntdll
 comma := ,
@@ -167,11 +167,17 @@ $(eval $(call DLL,wininet,kernel32 ntdll,0x51000000,-Wno-attributes,small))
 $(eval $(call DLL,winhttp,kernel32 ntdll,0x50000000,-Wno-attributes,small))
 $(eval $(call DLL,shfolder,shell32 kernel32 ntdll,0x4e000000,-Wno-attributes,small))
 $(eval $(call DLL,rstrtmgr,kernel32 ntdll,0x4d000000,-Wno-attributes,small))
+$(eval $(call DLL,netapi32,kernel32 ntdll,0x4b000000,-Wno-attributes,small))
+$(eval $(call DLL,wsock32,ws2_32 kernel32 ntdll,0x4a000000,-Wno-attributes,small))
+$(eval $(call DLL,dwrite,kernel32 ntdll,0x49000000,-Wno-attributes,small))
+$(eval $(call DLL,d3d9,kernel32 ntdll,0x48000000,-Wno-attributes,small))
+$(eval $(call DLL,d3d12,kernel32 ntdll,0x47000000,-Wno-attributes,small))
+$(eval $(call DLL,authz,kernel32 ntdll,0x46000000,-Wno-attributes,small))
 $(eval $(call DLL,shcore,shlwapi user32 gdi32 combase kernel32 ntdll,0x4c000000,-Wno-attributes,gui))
 endif
 
 n :=
-$(foreach d,$(SMALL),$(eval n += x)$(eval $(call ONEFILE,$(d),0x7ff8e$(if $(word 10,$(n)),,0)$(words $(n))00000)))
+$(foreach d,$(SMALL),$(eval n += x)$(eval $(call ONEFILE,$(d),0x7ff8b$(if $(word 10,$(n)),,0)$(words $(n))00000)))
 
 $(OUT)/%.dll: $(OUT)/debug/%.dll
 	$(W)strip -o $@ $<
@@ -193,6 +199,16 @@ TESTS := hello args unix thread crt_msvcrt crt_ucrt num_msvcrt num_ucrt shell ch
 ifndef WIN32
 -include $(wildcard $(HERE)*.mk)
 endif
+
+# no two libraries at one address: the second would have to move
+all: $(OUT)/bases.ok
+$(OUT)/bases.ok: $(patsubst %,$(OUT)/%.dll,$(DLLS) $(SMALL)) $(if $(WIN32),,$(OUT)/opengl32.dll $(OUT)/dxgi.dll $(OUT)/d3d11.dll)
+	@for f in $(OUT)/*.dll; do \
+		$(W)objdump -p $$f | awk -v f=$${f##*/} '/^ImageBase/ { b = $$2 } /^SizeOfImage/ { s = $$2 } END { print b, s, f }'; \
+	done | sort | { end=0; last=; bad=0; while read -r b s f; do \
+		if [ $$((0x$$b)) -lt $$end ]; then echo "$$f and $$last are at one address, 0x$$b" >&2; bad=1; fi; \
+		end=$$((0x$$b + 0x$$s)); last=$$f; done; exit $$bad; }
+	@touch $@
 
 # Tests: small programs, run by the stand-in in a directory of their own. The C runtime is tested twice,
 # by an ordinary mingw program (msvcrt) and by one that starts like those of Visual C++ (ucrt).

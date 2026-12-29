@@ -254,6 +254,17 @@ C_ASSERT(sizeof(rx_fonts) == 4 + 4 * F_COUNT);
 
 static LONG64 libs[4];
 
+/* function name of one of our own modules, with whole numbers and pointers: the one way that is the same for 32-bit
+ * programs. -1 when there is none */
+EXPORT LONG64 NTAPI RtxUnixCall(const char *lib, const char *name, const LONG64 *a, ULONG n)
+{
+	LONG64 v[10] = { U_CALL }, h = gate((LONG64[]){ U_OPEN, PTR(lib) });
+	v[1] = h ? gate((LONG64[]){ U_SYM, h, PTR(name) }) : 0;
+	if (!v[1] || n > 6) return -1;
+	for (ULONG i = 0; i < n; i++) v[2 + i] = a[i];
+	return gate(v);
+}
+
 EXPORT PVOID NTAPI RtxUnixOpen(const char *name)
 {
 	int i = !strcmp(name, "win_font.so") ? 1 : !strcmp(name, "win_x11.so") ? 2 : !strcmp(name, "win_wl.so") ? 3 : 0;

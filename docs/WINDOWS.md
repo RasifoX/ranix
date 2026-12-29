@@ -47,9 +47,23 @@ the Windows program as 32-bit code.
   permission is not needed there, a console program gets a terminal, and a program that
   ends at once with an error says so in a window.
 - In a terminal the file needs the execute permission, like any program: `chmod +x program.exe`.
+- A program that needs an administrator is asked about once when it is started by a double
+  click, or by another program as an administrator. If you agree, it takes itself for one: it may change all of your `C:`, and it gets no
+  right that you do not have. In a terminal: `RXWIN_ADMIN=1 ./setup.exe`.
+- Many programs expect the runtime of Visual C++ on the system. `sudo ranix-vcredist`
+  fetches it from Microsoft after you have accepted its licence, and `sudo ranix-vcredist
+  --remove` takes it away. Ranix does not include it.
+- Ranix has no `D3DCompile` yet: a program that compiles shaders for Direct3D 11 while it
+  runs works only if it brings its own `d3dcompiler_47.dll`.
 - `Z:` is `/`, and `C:` is `~/.local/share/ranix-win/c`, made at the first start.
-- `winhttp.dll` answers only which proxy is set (none). A program that opens a
-  connection through it is told that the function is missing.
+- `winhttp.dll` speaks HTTP and HTTPS through the system's libcurl, with the system's
+  certificates; a server whose certificate is not good is refused. No WebSockets, no client
+  certificates. `wininet.dll` stands on it, without FTP, a cache and cookies that are kept.
+- DirectWrite has the fonts, their measures, outlines and pictures, for 64-bit programs; it
+  lays no text out. Direct3D 9 and Direct3D 12 say that they are not there, and programs
+  that can then take Direct3D 11.
+- A program that ends silently with 126 has not found a library; the last one it asked for is
+  named on standard error.
 - Where the screen has no OpenGL of its own but the processor's, programs draw on
   another card if there is one that can, and the picture is copied to the window.
   `RXWIN_CARD=screen` turns that off; `RXWIN_CARD=other` asks for it on any screen.

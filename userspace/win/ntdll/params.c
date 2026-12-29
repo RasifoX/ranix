@@ -13,6 +13,14 @@ const char *unix_env(const char *name)
 }
 
 EXPORT const char *NTAPI RtxUnixEnv(const char *name) { return unix_env(name); }
+/* Is the program one that an administrator started? root's are, and one that the user let
+ * run so when it asked (winopen sets RXWIN_ADMIN): what C: holds is the user's own, so it
+ * may change all of that as an administrator could. The kernel gives it nothing more. */
+EXPORT BOOLEAN NTAPI RtxElevated(void)
+{
+	const char *s = unix_env("RXWIN_ADMIN");
+	return !lx(LX_geteuid) || (s && s[0] == '1' && !s[1]);
+}
 
 /*
  * Unix variables a Windows program must not see (HOME, LD_LIBRARY_PATH...) are

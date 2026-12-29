@@ -43,6 +43,7 @@ NTDLL ULONG NTAPI RtxTrace(void);
 NTDLL PVOID NTAPI RtxUnixOpen(const char *);
 NTDLL PVOID NTAPI RtxUnixSym(PVOID, const char *);
 NTDLL const char *NTAPI RtxUnixEnv(const char *);
+NTDLL BOOLEAN NTAPI RtxElevated(void);
 
 /* an ELF function by name, as a pointer of the given variable's type */
 #define UNIXSYM(lib, var, name) ((var) = (__typeof__(var))RtxUnixSym(lib, name))

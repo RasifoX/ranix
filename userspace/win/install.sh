@@ -26,7 +26,7 @@ forget() { if [ -z "$D" ] && [ -e $MISC/$NAME ]; then echo -1 > $MISC/$NAME; fi;
 
 if [ "${1:-}" = --remove ]; then
 	forget
-	rm -f "$D/etc/binfmt.d/$NAME.conf" "$DROPIN" "$DESKTOP"
+	rm -f "$D/etc/binfmt.d/$NAME.conf" "$DROPIN" "$DESKTOP" "$D/usr/bin/ranix-vcredist"
 	rmdir "$(dirname "$DROPIN")" 2>/dev/null || :
 	rm -rf "$D$LIB"
 	exit 0
@@ -39,7 +39,11 @@ mkdir -p "$D$LIB/unix" "$D/etc/binfmt.d" "$(dirname "$DROPIN")" "$(dirname "$DES
 put() { cp "$1" "$2.new"; chmod "$3" "$2.new"; mv -f "$2.new" "$2"; }
 put "$B/winstart" "$D$LIB/winstart" 755
 put "$(dirname "$0")/winopen" "$D$LIB/winopen" 755
+mkdir -p "$D/usr/bin"
+put "$(dirname "$0")/ranix-vcredist" "$D/usr/bin/ranix-vcredist" 755
 put "$(dirname "$0")/ranix-winopen.desktop" "$DESKTOP" 644
+mkdir -p "$D/usr/share/kio/servicemenus"
+put "$(dirname "$0")/ranix-winadmin.desktop" "$D/usr/share/kio/servicemenus/ranix-winadmin.desktop" 755      # KDE runs one only if it may be executed
 for f in "$B"/*.dll; do put "$f" "$D$LIB/$(basename "$f")" 644; done
 if [ -d "$B/x86" ]; then
 	mkdir -p "$D$LIB/x86"

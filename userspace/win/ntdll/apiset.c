@@ -11,6 +11,7 @@ static const struct { const char *prefix, *dll; } sets[] = {
 	{ "api-ms-win-crt-", "ucrtbase.dll" },
 	{ "api-ms-win-core-registry-", "advapi32.dll" },
 	{ "api-ms-win-security-", "advapi32.dll" },
+	{ "api-ms-win-shcore-", "shcore.dll" },
 	{ "api-ms-win-eventing-", "advapi32.dll" },
 	{ "api-ms-win-core-com-", "ole32.dll" },
 	{ "api-ms-win-core-winrt-", "combase.dll" },
@@ -40,6 +41,13 @@ const char *apiset_host(const WCHAR *name)
 	if (!starts(name, "api-") && !starts(name, "ext-")) return NULL;
 	for (ULONG i = 0; i < COUNT(sets); i++) if (starts(name, sets[i].prefix)) return sets[i].dll;
 	return NULL;
+}
+
+/* one of those that kernelbase.dll plays there */
+BOOL apiset_is_core(const WCHAR *name)
+{
+	return starts(name, "api-ms-win-core-") || starts(name, "api-ms-win-security-") || starts(name, "api-ms-win-eventing-") ||
+		(starts(name, "kernelbase") && (!name[10] || !wicmp(name + 10, L".dll")));
 }
 
 BOOL dll_known(const WCHAR *name)

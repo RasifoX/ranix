@@ -270,6 +270,46 @@ EXPORT DWORD WINAPI GetPrivateProfileStringA(LPCSTR app, LPCSTR key, LPCSTR def,
 	mem_put(w);
 	return n;
 }
+/* a structure as hexadecimal digits, and after it the low byte of the sum of its bytes */
+static int hex_of(WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
+EXPORT WINBOOL WINAPI GetPrivateProfileStructW(LPCWSTR app, LPCWSTR key, LPVOID out, UINT n, LPCWSTR file)
+{
+	if (!app || !key || !out || n > 0x1000000) return fail(ERROR_BAD_LENGTH);
+	DWORD max = n * 2 + 5;
+	WCHAR *w = mem_get((SIZE_T)max * 2);
+	if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
+	BOOL ok = GetPrivateProfileStringW(app, key, L"", w, max, file) == n * 2 + 2;
+	BYTE sum = 0;
+	for (UINT pass = 0; pass < 2 && ok; pass++) for (UINT i = 0; i <= n && ok; i++) {
+		int a = hex_of(w[2 * i]), b = hex_of(w[2 * i + 1]);
+		BYTE v = (BYTE)(a << 4 | b);
+		if (a < 0 || b < 0) ok = FALSE;
+		else if (pass) { if (i < n) ((BYTE *)out)[i] = v; }
+		else if (i < n) sum += v;
+		else ok = sum == v;
+	}
+	mem_put(w);
+	return ok ? TRUE : fail(ERROR_INVALID_DATA);
+}
+EXPORT WINBOOL WINAPI WritePrivateProfileStructW(LPCWSTR app, LPCWSTR key, LPVOID p, UINT n, LPCWSTR file)
+{
+	if (!p) return WritePrivateProfileStringW(app, key, NULL, file);
+	WCHAR *w = n > 0x1000000 ? NULL : mem_get(((SIZE_T)n * 2 + 3) * 2);
+	if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
+	BYTE sum = 0;
+	for (UINT i = 0; i <= n; i++) {
+		BYTE v = i < n ? ((BYTE *)p)[i] : sum;
+		w[2 * i] = L"0123456789ABCDEF"[v >> 4];
+		w[2 * i + 1] = L"0123456789ABCDEF"[v & 15];
+		sum += v;
+	}
+	w[2 * n + 2] = 0;
+	BOOL ok = WritePrivateProfileStringW(app, key, w, file);
+	mem_put(w);
+	return ok;
+}
+EXPORT WINBOOL WINAPI GetPrivateProfileStructA(LPCSTR app, LPCSTR key, LPVOID out, UINT n, LPCSTR file) { WTMP(a, app); WTMP(k, key); WTMP(f, file); return GetPrivateProfileStructW(a.s, k.s, out, n, f.s); }
+EXPORT WINBOOL WINAPI WritePrivateProfileStructA(LPCSTR app, LPCSTR key, LPVOID p, UINT n, LPCSTR file) { WTMP(a, app); WTMP(k, key); WTMP(f, file); return WritePrivateProfileStructW(a.s, k.s, p, n, f.s); }
 EXPORT DWORD WINAPI GetPrivateProfileSectionA(LPCSTR app, LPSTR out, DWORD max, LPCSTR file) { WTMP(a, app); WTMP(f, file); if (max < 2) return 0; WCHAR *w = mem_get((SIZE_T)max * 2); DWORD n = GetPrivateProfileSectionW(a.s, w, max, f.s); n = list_ansi(w, n, out, max, TRUE); mem_put(w); return n; }
 EXPORT DWORD WINAPI GetPrivateProfileSectionNamesA(LPSTR out, DWORD max, LPCSTR file) { WTMP(f, file); if (max < 2) return 0; WCHAR *w = mem_get((SIZE_T)max * 2); DWORD n = GetPrivateProfileSectionNamesW(w, max, f.s); n = list_ansi(w, n, out, max, TRUE); mem_put(w); return n; }
 EXPORT UINT WINAPI GetPrivateProfileIntA(LPCSTR app, LPCSTR key, INT def, LPCSTR file) { WTMP(a, app); WTMP(k, key); WTMP(f, file); return GetPrivateProfileIntW(a.s, k.s, def, f.s); }

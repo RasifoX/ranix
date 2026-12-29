@@ -4,6 +4,8 @@ EXPORTS
 	EnumProcessModules = kernel32.K32EnumProcessModules
 	EnumProcessModulesEx = kernel32.K32EnumProcessModulesEx
 	EnumProcesses = kernel32.K32EnumProcesses
+	GetMappedFileNameA = kernel32.K32GetMappedFileNameA
+	GetMappedFileNameW = kernel32.K32GetMappedFileNameW
 	GetModuleBaseNameA = kernel32.K32GetModuleBaseNameA
 	GetModuleBaseNameW = kernel32.K32GetModuleBaseNameW
 	GetModuleFileNameExA = kernel32.K32GetModuleFileNameExA

@@ -144,3 +144,167 @@ EXPORT WINBOOL WINAPI T(PathAppend)(CH *p, const CH *more)
 	if (more[0] != '\\' || more[1] != '\\') while (*more == '\\') more++;
 	return T(PathCombine)(p, p, more) != NULL;
 }
+/* "C:\dir\" loses the last one, "C:\" keeps it; where the end of the path is then, or that one */
+EXPORT CH *WINAPI T(PathRemoveBackslash)(CH *p)
+{
+	CH *q, *last = NULL;
+	if (!p) return NULL;
+	for (q = p; *q; q = NEXT(q)) last = q;
+	if (!last || *last != '\\') return q;
+	if (last < T(root_)(p)) return last;
+	*last = 0;
+	return last;
+}
+EXPORT CH *WINAPI T(PathSkipRoot)(const CH *p) { CH *r = p && *p ? T(root_)(p) : NULL; return r == p ? NULL : r; }
+EXPORT WINBOOL WINAPI T(PathIsUNC)(const CH *p) { return p && p[0] == '\\' && p[1] == '\\' && p[2] != '?'; }
+EXPORT WINBOOL WINAPI T(PathIsRoot)(const CH *p)
+{
+	if (!p || !*p) return FALSE;
+	if (p[0] == '\\' && p[1] == '\\') { int n = 0; for (p += 2; *p; p = NEXT(p)) if (*p == '\\' && (++n == 2 || !p[1])) return FALSE; return TRUE; }
+	return (p[0] == '\\' && !p[1]) || (p[1] == ':' && p[2] == '\\' && !p[3]);
+}
+EXPORT WINBOOL WINAPI T(PathStripToRoot)(CH *p)
+{
+	if (!p) return FALSE;
+	while (!T(PathIsRoot)(p)) if (!T(PathRemoveFileSpec)(p)) return FALSE;
+	return TRUE;
+}
+EXPORT WINBOOL WINAPI T(PathIsFileSpec)(const CH *p) { for (; p && *p; p = NEXT(p)) if (*p == '\\' || *p == ':') return FALSE; return p != NULL; }
+EXPORT CH *WINAPI T(PathFindNextComponent)(const CH *p)
+{
+	if (!p || !*p) return NULL;
+	while (*p && *p != '\\') p = NEXT(p);
+	if (!*p) return (CH *)p;
+	return (CH *)p + 1 + (p[1] == '\\');
+}
+EXPORT CH *WINAPI T(PathBuildRoot)(CH *p, int d) { if (p && d >= 0 && d < 26) { p[0] = (CH)('A' + d); p[1] = ':'; p[2] = '\\'; p[3] = 0; } return p; }
+/* a command line: behind the program's name, which may stand in quotes */
+EXPORT CH *WINAPI T(PathGetArgs)(const CH *p)
+{
+	BOOL in = FALSE;
+	for (; p && *p; p = NEXT(p)) {
+		if (*p == '"') in = !in;
+		else if (*p == ' ' && !in) return (CH *)p + 1;
+	}
+	return (CH *)p;
+}
+EXPORT void WINAPI T(PathRemoveArgs)(CH *p)
+{
+	if (!p) return;
+	CH *a = T(PathGetArgs)(p);
+	if (*a) { a[-1] = 0; return; }
+	if (a > p && a[-1] == ' ') a[-1] = 0;
+}
+EXPORT void WINAPI T(PathRemoveBlanks)(CH *p)
+{
+	int n = 0, k;
+	if (!p) return;
+	while (p[n] == ' ') n++;
+	k = T(len_)(p + n);
+	memmove(p, p + n, (k + 1) * sizeof(CH));
+	while (k && p[k - 1] == ' ') p[--k] = 0;
+}
+EXPORT WINBOOL WINAPI T(PathRenameExtension)(CH *p, const CH *e)
+{
+	CH *at = T(PathFindExtension)(p);
+	int n = e ? T(len_)(e) : 0;
+	if (!p || !e || at - p + n >= MAX_PATH) return FALSE;
+	memcpy(at, e, (n + 1) * sizeof(CH));
+	return TRUE;
+}
+/* how much of both is the same, in whole names; "C:\" keeps its backslash */
+EXPORT int WINAPI T(PathCommonPrefix)(const CH *a, const CH *b, CH *out)
+{
+	int n = 0, same = 0;
+	if (out) *out = 0;
+	if (!a || !b || T(PathIsUNC)(a) != T(PathIsUNC)(b)) return 0;
+	for (;; n++) {
+		if ((!a[n] || a[n] == '\\') && (!b[n] || b[n] == '\\')) same = n;
+		if (!a[n] || !b[n] || UP(a[n]) != UP(b[n])) break;
+	}
+	if (same == 2 && a[1] == ':' && a[2] == '\\' && b[2] == '\\') same = 3;
+	if (out && same < MAX_PATH) { memcpy(out, a, same * sizeof(CH)); out[same] = 0; }
+	return same;
+}
+EXPORT WINBOOL WINAPI T(PathIsPrefix)(const CH *a, const CH *b) { return a && b && T(PathCommonPrefix)(a, b, NULL) == T(len_)(a); }
+EXPORT WINBOOL WINAPI T(PathIsSameRoot)(const CH *a, const CH *b)
+{
+	CH *r = T(PathSkipRoot)(a);
+	int n = r ? T(PathCommonPrefix)(a, b, NULL) : 0;
+	return r && n + 1 >= (int)(r - a);
+}
+EXPORT WINBOOL WINAPI T(PathIsURL)(const CH *p)
+{
+	const CH *q = p;
+	if (!p) return FALSE;
+	while ((*q | 32) >= 'a' && (*q | 32) <= 'z') q++;
+	return q - p >= 2 && *q == ':';          /* one letter is a drive */
+}
+
+/* ---- strings ---- */
+
+EXPORT int WINAPI T(StrToInt)(const CH *p) { int v = 0; return T(StrToIntEx)(p, STIF_DEFAULT, &v) ? v : 0; }
+EXPORT CH *WINAPI T(StrDup)(const CH *s)
+{
+	if (!s) return NULL;
+	SIZE_T n = ((SIZE_T)T(len_)(s) + 1) * sizeof(CH);
+	CH *r = LocalAlloc(LMEM_FIXED, n);
+	return r ? memcpy(r, s, n) : NULL;
+}
+static CH *T(find_)(const CH *s, const CH *w, BOOL any)
+{
+	if (!s || !w || !*w) return NULL;
+	for (; *s; s = NEXT(s)) {
+		int i = 0;
+		while (w[i] && (any ? UP(s[i]) == UP(w[i]) : s[i] == w[i])) i++;
+		if (!w[i]) return (CH *)s;
+	}
+	return NULL;
+}
+EXPORT CH *WINAPI T(StrStr)(const CH *s, const CH *w) { return T(find_)(s, w, FALSE); }
+EXPORT CH *WINAPI T(StrStrI)(const CH *s, const CH *w) { return T(find_)(s, w, TRUE); }
+static BOOL T(among_)(const CH *p, const CH *set) { for (; *set; set = NEXT(set)) if (*set == *p) return TRUE; return FALSE; }
+EXPORT int WINAPI T(StrSpn)(const CH *s, const CH *set) { const CH *p = s; if (!s || !set) return 0; while (*p && T(among_)(p, set)) p = NEXT(p); return (int)(p - s); }
+EXPORT int WINAPI T(StrCSpn)(const CH *s, const CH *set) { const CH *p = s; if (!s || !set) return 0; while (*p && !T(among_)(p, set)) p = NEXT(p); return (int)(p - s); }
+EXPORT WINBOOL WINAPI T(StrTrim)(CH *s, const CH *set)
+{
+	CH *p = s, *end = s, *q;
+	if (!s || !set || !*s) return FALSE;
+	while (*p && T(among_)(p, set)) p = NEXT(p);
+	for (q = p; *q; q = NEXT(q)) if (!T(among_)(q, set)) end = NEXT(q);
+	if (end < p) end = p;
+	BOOL did = p != s || *end;
+	*end = 0;
+	memmove(s, p, (T(len_)(p) + 1) * sizeof(CH));
+	return did;
+}
+
+/* ---- one value of a key ---- */
+
+EXPORT DWORD WINAPI T(SHGetValue)(HKEY h, const CH *sub, const CH *name, DWORD *type, void *d, DWORD *n)
+{
+	HKEY k;
+	DWORD e = (DWORD)T(RegOpenKeyEx)(h, sub, 0, KEY_QUERY_VALUE, &k);
+	if (e) return e;
+	e = (DWORD)T(RegQueryValueEx)(k, name, NULL, type, d, n);
+	RegCloseKey(k);
+	return e;
+}
+EXPORT DWORD WINAPI T(SHSetValue)(HKEY h, const CH *sub, const CH *name, DWORD type, const void *d, DWORD n)
+{
+	HKEY k = h;
+	DWORD e = sub && *sub ? (DWORD)T(RegCreateKeyEx)(h, sub, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) : 0;
+	if (e) return e;
+	e = (DWORD)T(RegSetValueEx)(k, name, 0, type, d, n);
+	if (k != h) RegCloseKey(k);
+	return e;
+}
+EXPORT DWORD WINAPI T(SHDeleteValue)(HKEY h, const CH *sub, const CH *name)
+{
+	HKEY k;
+	DWORD e = (DWORD)T(RegOpenKeyEx)(h, sub, 0, KEY_SET_VALUE, &k);
+	if (e) return e;
+	e = (DWORD)T(RegDeleteValue)(k, name);
+	RegCloseKey(k);
+	return e;
+}

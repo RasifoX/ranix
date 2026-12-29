@@ -1,0 +1,69 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# ranix-vcredist: the runtime libraries of Visual C++ (msvcp140.dll, vcruntime140.dll and
+# their kin), which many Windows programs expect on the system and do not bring with them.
+# They are Microsoft's, under Microsoft's licence, and not part of Ranix: this fetches the
+# package from Microsoft and unpacks them where Windows programs look for DLLs.
+#
+#   ranix-vcredist [--yes]    --yes: the licence has been read and is accepted
+#   ranix-vcredist --remove
+# DESTDIR=DIR: into the tree at DIR. It needs curl and cabextract.
+set -eu
+LIB=${DESTDIR:-}/usr/lib/ranix/win
+LICENCE=https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/
+say() { echo "ranix-vcredist: $*" >&2; }
+fail() { say "$*"; exit 1; }
+[ -n "${DESTDIR:-}" ] || [ "$(id -u)" = 0 ] || fail "has to run as root"
+[ -f "$LIB/ntdll.dll" ] || fail "the Windows support of Ranix is not installed ($LIB)"
+LIST=$LIB/vcredist.list         # what it put there, and nothing else is removed
+
+if [ "${1:-}" = --remove ]; then
+	[ -f "$LIST" ] || fail "nothing of it is installed"
+	while read -r f; do case $f in */../*|/*) ;; *) rm -f "$LIB/$f" ;; esac; done < "$LIST"
+	rm -f "$LIST"
+	exit 0
+fi
+for t in curl cabextract; do command -v $t > /dev/null || fail "$t is missing: install it with the system's package manager"; done
+if [ "${1:-}" != --yes ]; then
+	echo "The libraries are Microsoft's. Their licence: $LICENCE"
+	printf 'Do you accept it? [y/N] '
+	read -r a || a=
+	case $a in y|Y|yes) ;; *) fail "not installed" ;; esac
+fi
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/vcredist.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+trap 'exit 1' HUP INT TERM
+: > "$T/list"
+# $1 = Microsoft's name of the processor, $2 = the end of the file names inside, $3 = where to
+get()
+{
+	mkdir "$T/$1" "$T/$1/out"
+	url=$(curl -fL --proto '=https' --retry 3 --progress-bar -o "$T/$1/setup.exe" -w '%{url_effective}' "https://aka.ms/vs/17/release/vc_redist.$1.exe")
+	case $url in https://*.microsoft.com/*) ;; *) fail "that came from somewhere else: $url" ;; esac
+	# the address names the file's sum
+	want=$(printf %s "$url" | grep -oE '[0-9A-Fa-f]{64}' | tail -n 1 | tr A-F a-f)
+	[ -z "$want" ] || [ "$(sha256sum "$T/$1/setup.exe" | cut -d ' ' -f 1)" = "$want" ] || fail "the file from $url is damaged"
+	cabextract -q -d "$T/$1/in" "$T/$1/setup.exe" 2> /dev/null || [ -d "$T/$1/in" ] || fail "the package cannot be unpacked"
+	for c in "$T/$1/in"/a*; do
+		[ "$(head -c 4 "$c")" = MSCF ] || continue
+		cabextract -q -d "$T/$1/out" -F "*.dll_$2" "$c" > /dev/null 2>&1 || :
+	done
+	n=0
+	for f in "$T/$1/out"/*.dll_"$2"; do
+		name=$(basename "$f" "_$2")
+		case $name in msvcp140*|vcruntime140*|concrt140*|vccorlib140*|vcomp140*|vcamp140*) ;; *) continue ;; esac
+		[ "$(head -c 2 "$f")" = MZ ] || continue
+		cp "$f" "$LIB/$3$name.new"
+		chmod 644 "$LIB/$3$name.new"
+		mv -f "$LIB/$3$name.new" "$LIB/$3$name"
+		echo "$3$name" >> "$T/list"
+		n=$((n + 1))
+	done
+	[ $n -gt 0 ] || fail "the package for $1 holds no libraries that are known here"
+	echo "$n libraries for $1 programs"
+}
+get x64 amd64 ""
+[ ! -d "$LIB/x86" ] || get x86 x86 x86/
+cp "$T/list" "$LIST"

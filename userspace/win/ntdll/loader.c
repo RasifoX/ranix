@@ -9,6 +9,7 @@
 
 struct module *g_exe, *g_ntdll;
 
+WCHAR g_missing[128];                   /* the last library asked for that does not exist */
 static struct module *hashtab[64];
 static RTL_CRITICAL_SECTION llock;
 static PEB_LDR_DATA ldr;
@@ -370,6 +371,23 @@ static void bind_one(struct module *m, struct module *dep, const char *dll, cons
 	at->u1.Function = (ULONG_PTR)fn;
 }
 
+/* The core contracts and kernelbase.dll hold on Windows what is in several DLLs here
+ * (OpenProcessToken is in api-ms-win-core-processthreads): a function that the first of
+ * them does not have is looked for in the others. The one that has it, or NULL. */
+static struct module *elsewhere(const char *name, const char *dll, const struct search *how)
+{
+	static const WCHAR *const parts[] = { L"kernel32.dll", L"advapi32.dll", L"ntdll.dll", L"shlwapi.dll", L"combase.dll", L"user32.dll", L"version.dll" };
+	WCHAR wide[128];
+	utf8_to_16(dll, strlen(dll) + 1, wide, COUNT(wide));
+	wide[COUNT(wide) - 1] = 0;
+	if (!apiset_is_core(wide)) return NULL;
+	for (ULONG i = 0; i < COUNT(parts); i++) {
+		struct module *dep;
+		if (NT_SUCCESS(load(parts[i], how, &dep)) && module_export(dep, name, 0)) return dep;
+	}
+	return NULL;
+}
+
 static NTSTATUS bind_module(struct module *m, const struct search *how)
 {
 	BYTE *b = m->e.DllBase;
@@ -401,7 +419,15 @@ static NTSTATUS bind_module(struct module *m, const struct search *how)
 		while (want[count].u1.AddressOfData) count++;
 		BOOL inside = open && (BYTE *)at >= (BYTE *)all.at && (BYTE *)(at + count) <= (BYTE *)all.at + all.n;
 		BOOL mine = !inside && unprotect(m, at, count * sizeof *at + 1, &one);
-		for (ULONG i = 0; i < count; i++) bind_one(m, dep, dll, &want[i], &at[i]);
+		for (ULONG i = 0; i < count; i++) {
+			struct module *from = dep;
+			if (dep && !IMAGE_SNAP_BY_ORDINAL(want[i].u1.Ordinal)) {
+				const IMAGE_IMPORT_BY_NAME *f = (const void *)(b + want[i].u1.AddressOfData);
+				if (!module_export(dep, (const char *)f->Name, f->Hint) && (from = elsewhere((const char *)f->Name, dll, how))) depends(m, from);
+				if (!from) from = dep;
+			}
+			bind_one(m, from, dll, &want[i], &at[i]);
+		}
 		if (mine) reprotect(&one);
 	}
 	if (open) reprotect(&all);
@@ -500,6 +526,7 @@ static NTSTATUS load(const WCHAR *name, const struct search *how, struct module 
 	}
 	if (!NT_SUCCESS(st)) {
 		if (g_trace & TRACE_LOAD) RtxLog("load %S: %08x", name, st);
+		if (GONE(st)) { ULONG n = wlen(name); if (n > COUNT(g_missing) - 1) n = COUNT(g_missing) - 1; memcpy(g_missing, name, n * 2); g_missing[n] = 0; }
 		rx_free(full);
 		return st;
 	}

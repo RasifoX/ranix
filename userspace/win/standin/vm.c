@@ -401,6 +401,34 @@ static void query_basic(uint64_t a, MEMORY_BASIC_INFORMATION *m)
 	m->Type = MEM_MAPPED;
 }
 
+/* the file mapped at a, as "\\Device\\HarddiskVolume1\\..." (the volumes of QueryDosDevice) in a UNICODE_STRING */
+static NTSTATUS query_name(uint64_t a, void *buf, uint64_t len, uint64_t *ret)
+{
+	FILE *f = fopen("/proc/self/maps", "re");
+	char l[4400], rest[4200], full[4300];
+	uint64_t s, e;
+	int at = 0;
+	char drive = 0;
+	while (f && !drive && fgets(l, sizeof l, f)) {
+		if (sscanf(l, "%lx-%lx %*s %*s %*s %*s %n", &s, &e, &at) != 2 || a < s || a >= e || l[at] != '/') continue;
+		l[strcspn(l, "\n")] = 0;
+		drive = unix_to_dos(l + at, rest, sizeof rest);
+	}
+	if (f) fclose(f);
+	if (!drive) return (NTSTATUS)0xC0000141;          /* STATUS_INVALID_ADDRESS */
+	int n = snprintf(full, sizeof full, "\\Device\\HarddiskVolume%c%s%s", '1' + ((drive | 32) == 'z'), rest[0] == '\\' ? "" : "\\", rest);
+	WCHAR w[4300];
+	int k = (int)utf8_utf16(full, (size_t)n, w, 4299);
+	uint64_t need = 16 + (uint64_t)k * 2 + 2;
+	if (ret) *ret = need;
+	if (len < need) return len < 16 ? STATUS_INFO_LENGTH_MISMATCH : STATUS_BUFFER_OVERFLOW;
+	struct { uint16_t len, max; uint32_t pad; void *p; } *u = buf;
+	u->len = (uint16_t)(k * 2); u->max = (uint16_t)(k * 2 + 2); u->p = (char *)buf + 16;
+	w[k] = 0;
+	memcpy(u->p, w, (size_t)k * 2 + 2);
+	return STATUS_SUCCESS;
+}
+
 static MSABI NTSTATUS NtQueryVirtualMemory(HANDLE proc, void *addr, int cls, void *buf, uint64_t len, uint64_t *ret)
 {
 	uint64_t a = DOWN((uint64_t)addr, PAGE);
@@ -412,6 +440,7 @@ static MSABI NTSTATUS NtQueryVirtualMemory(HANDLE proc, void *addr, int cls, voi
 		for (uint64_t i = 0; i < len / 16; i++) w[i].attr = 1 | 1 << 1;
 		return STATUS_SUCCESS;
 	}
+	if (cls == 2) return query_name(a, buf, len, ret);
 	if (cls != 0) return STATUS_INVALID_INFO_CLASS;
 	if (len < sizeof(MEMORY_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
 	mutex_lock(&vmlock);

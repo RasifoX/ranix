@@ -63,6 +63,7 @@ EXPORT HANDLE WINAPI CreateMutexW(LPSECURITY_ATTRIBUTES sa, WINBOOL own, LPCWSTR
 EXPORT HANDLE WINAPI CreateMutexA(LPSECURITY_ATTRIBUTES sa, WINBOOL own, LPCSTR name) { WTMP(w, name); return CreateMutexW(sa, own, w.s); }
 EXPORT HANDLE WINAPI CreateMutexExA(LPSECURITY_ATTRIBUTES sa, LPCSTR name, DWORD flags, DWORD access) { WTMP(w, name); return CreateMutexExW(sa, w.s, flags, access); }
 EXPORT HANDLE WINAPI OpenMutexW(DWORD access, WINBOOL inherit, LPCWSTR name) { HANDLE h = NULL; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, inherit }; NAMED(name, &sa); return opened(NtOpenMutant(&h, access, &oa), &h); }
+EXPORT HANDLE WINAPI OpenMutexA(DWORD access, WINBOOL inherit, LPCSTR name) { WTMP(w, name); return OpenMutexW(access, inherit, w.s); }
 EXPORT WINBOOL WINAPI ReleaseMutex(HANDLE h) { return good(NtReleaseMutant(h, NULL)); }
 
 EXPORT HANDLE WINAPI CreateSemaphoreExW(LPSECURITY_ATTRIBUTES sa, LONG n, LONG max, LPCWSTR name, DWORD flags, DWORD access)
@@ -76,6 +77,7 @@ EXPORT HANDLE WINAPI CreateSemaphoreW(LPSECURITY_ATTRIBUTES sa, LONG n, LONG max
 EXPORT HANDLE WINAPI CreateSemaphoreA(LPSECURITY_ATTRIBUTES sa, LONG n, LONG max, LPCSTR name) { WTMP(w, name); return CreateSemaphoreW(sa, n, max, w.s); }
 EXPORT HANDLE WINAPI CreateSemaphoreExA(LPSECURITY_ATTRIBUTES sa, LONG n, LONG max, LPCSTR name, DWORD flags, DWORD access) { WTMP(w, name); return CreateSemaphoreExW(sa, n, max, w.s, flags, access); }
 EXPORT HANDLE WINAPI OpenSemaphoreW(DWORD access, WINBOOL inherit, LPCWSTR name) { HANDLE h = NULL; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, inherit }; NAMED(name, &sa); return opened(NtOpenSemaphore(&h, access, &oa), &h); }
+EXPORT HANDLE WINAPI OpenSemaphoreA(DWORD access, WINBOOL inherit, LPCSTR name) { WTMP(w, name); return OpenSemaphoreW(access, inherit, w.s); }
 EXPORT WINBOOL WINAPI ReleaseSemaphore(HANDLE h, LONG n, LPLONG prev) { return good(NtReleaseSemaphore(h, n, prev)); }
 
 /* ---- timers ------------------------------------------------------------------------------- */

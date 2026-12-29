@@ -498,11 +498,15 @@ static void seed(void)
 		{ NT, L"InstallationType", L"Client", 0 }, { NT, L"SystemRoot", L"C:\\windows", 0 }, { NT, L"CurrentMajorVersionNumber", NULL, 10 }, { NT, L"CurrentMinorVersionNumber", NULL, 0 },
 #undef NT
 		{ L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion", L"ProgramFilesDir", L"C:\\Program Files", 0 }, { L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion", L"CommonFilesDir", L"C:\\Program Files\\Common Files", 0 },
+#define CV L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion"
+		{ CV, L"ProgramW6432Dir", L"C:\\Program Files", 0 }, { CV, L"CommonW6432Dir", L"C:\\Program Files\\Common Files", 0 },
+		{ CV, L"ProgramFilesDir (x86)", L"C:\\Program Files (x86)", 0 }, { CV, L"CommonFilesDir (x86)", L"C:\\Program Files (x86)\\Common Files", 0 },
+#undef CV
 	};
 	static LONG state;                      /* 1: this process has looked, and its own calls below pass */
 	char mark[1300];
 	if (InterlockedExchange(&state, 1)) return;
-	_snprintf(mark, sizeof mark, "%s/.system-1", base());
+	_snprintf(mark, sizeof mark, "%s/.system-2", base());
 	cpus();
 	if (!lx(LX_access, mark, 0)) return;
 	for (ULONG i = 0; i < COUNT(v); i++) {

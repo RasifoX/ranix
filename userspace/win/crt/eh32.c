@@ -178,6 +178,54 @@ EXPORT int __cdecl _except_handler3(EXCEPTION_RECORD *r, struct seh_frame *f, CO
 	return ExceptionContinueSearch;
 }
 
+/* The same with /GS: the address of the table is hidden by the module's cookie, the table
+ * says where in the frame two more cookies lie, and -2 is outside of every block. */
+#define NOWHERE4 (-2)
+struct scopes4 { int gs, gs_xor, eh, eh_xor; struct scope s[]; };
+typedef void (__fastcall *cookie_fn)(ULONG_PTR);
+
+static const struct scopes4 *table4(const struct seh_frame *f, const ULONG *cookie) { return (const void *)((ULONG_PTR)f->scopes ^ *cookie); }
+static void check4(const struct seh_frame *f, const struct scopes4 *t, cookie_fn check)
+{
+	char *ebp = (char *)EBP(f);
+	if (t->gs != NOWHERE4) check((ULONG_PTR)(ebp + t->gs_xor) ^ *(ULONG_PTR *)(ebp + t->gs));
+	check((ULONG_PTR)(ebp + t->eh_xor) ^ *(ULONG_PTR *)(ebp + t->eh));
+}
+
+EXPORT void __cdecl _local_unwind4(ULONG *cookie, struct seh_frame *f, int to)
+{
+	const struct scopes4 *t = table4(f, cookie);
+	while (f->level != NOWHERE4 && (to == NOWHERE4 || f->level > to)) {
+		const struct scope *s = &t->s[f->level];
+		f->level = s->outer;
+		if (!s->filter) frame_call(s->handler, EBP(f), out_of_finally, NULL);
+	}
+}
+
+EXPORT int __cdecl _except_handler4_common(ULONG *cookie, cookie_fn check, EXCEPTION_RECORD *r, struct seh_frame *f, CONTEXT *c, void *d)
+{
+	EXCEPTION_POINTERS p = { r, c }, *seen = &p;
+	const struct scopes4 *t = table4(f, cookie);
+	(void)d;
+	__asm__("" : "+r"(seen));
+	check4(f, t, check);
+	if (r->ExceptionFlags & UNWINDS) { _local_unwind4(cookie, f, NOWHERE4); return ExceptionContinueSearch; }
+	((EXCEPTION_POINTERS **)f)[-1] = seen;
+	for (int l = f->level; l != NOWHERE4; l = t->s[l].outer) {
+		const struct scope *s = &t->s[l];
+		if (!s->filter) continue;
+		int v = frame_call(s->filter, EBP(f), out_of_finally, NULL);
+		if (v < 0) return ExceptionContinueExecution;
+		if (!v) continue;
+		RtlUnwind(f, NULL, r, NULL);
+		_local_unwind4(cookie, f, l);
+		f->level = s->outer;
+		check4(f, t, check);
+		frame_go_seh(s->handler, EBP(f));
+	}
+	return ExceptionContinueSearch;
+}
+
 /* ---- longjmp ------------------------------------------------------------------------------------------- */
 
 /* buffer of _setjmp3: registers, registration, level, 'VC20', what to call, its data */

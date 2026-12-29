@@ -79,4 +79,14 @@ EXPORT NTSTATUS WINAPI BCryptDestroyHash(BCRYPT_HASH_HANDLE h) { struct obj *o =
 EXPORT NTSTATUS WINAPI BCryptDestroyKey(BCRYPT_KEY_HANDLE h) { (void)h; return STATUS_INVALID_HANDLE; }
 EXPORT NTSTATUS WINAPI BCryptEncrypt(BCRYPT_KEY_HANDLE h, PUCHAR in, ULONG n, VOID *pad, PUCHAR iv, ULONG niv, PUCHAR out, ULONG max, ULONG *got, ULONG f) { (void)h; (void)in; (void)n; (void)pad; (void)iv; (void)niv; (void)out; (void)max; (void)got; (void)f; return STATUS_INVALID_HANDLE; }
 EXPORT NTSTATUS WINAPI BCryptDecrypt(BCRYPT_KEY_HANDLE h, PUCHAR in, ULONG n, VOID *pad, PUCHAR iv, ULONG niv, PUCHAR out, ULONG max, ULONG *got, ULONG f) { (void)h; (void)in; (void)n; (void)pad; (void)iv; (void)niv; (void)out; (void)max; (void)got; (void)f; return STATUS_INVALID_HANDLE; }
+/* which algorithms an administrator has put in order for TLS: nothing is configured */
+EXPORT NTSTATUS WINAPI BCryptEnumContextFunctions(ULONG table, LPCWSTR ctx, ULONG itf, ULONG *n, PCRYPT_CONTEXT_FUNCTIONS *out)
+{
+	(void)table; (void)ctx; (void)itf;
+	if (!n) return STATUS_INVALID_PARAMETER;
+	*n = 0;
+	if (out) *out = NULL;
+	return STATUS_NOT_FOUND;
+}
+EXPORT VOID WINAPI BCryptFreeBuffer(PVOID p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
 DLL_MAIN

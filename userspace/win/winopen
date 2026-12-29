@@ -26,6 +26,18 @@ F=$(readlink -f "$F")
 cd "$(dirname "$F")" || exit 1
 shift
 
+# A program whose manifest says that it needs an administrator, or the most the user can be, is asked about once, as Windows
+# does. It gets no right that this user does not have: only its own answer to "am I one?".
+if [ -z "${RXWIN_ADMIN:-}" ] && grep -aqE "level *= *[\"'](requireAdministrator|highestAvailable)[\"']" "$F"; then
+	ASK="$NAME wants to run as an administrator. It may then change everything in your Windows folder, other programs there too, but nothing of the system. Run it?"
+	if has kdialog; then kdialog --title "$NAME" --warningcontinuecancel "$ASK" || exit 0
+	elif has zenity; then zenity --question --no-markup --title "$NAME" --text "$ASK" || exit 0
+	elif [ -t 0 ]; then printf '%s [y/N] ' "$ASK"; read -r a; case $a in y|Y) ;; *) exit 0 ;; esac
+	else tell "This program needs an administrator, and there is no way to ask here. Start it with RXWIN_ADMIN=1 in a terminal."; exit 1
+	fi
+	export RXWIN_ADMIN=1
+fi
+
 PE=$(number "$F" 60 4)
 KIND=$(number "$F" $((PE + 92)) 2)              # the subsystem: 2 windows, 3 a console
 if [ "$KIND" = 3 ] && ! [ -t 1 ]; then

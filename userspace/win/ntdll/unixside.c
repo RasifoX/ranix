@@ -227,3 +227,15 @@ EXPORT PVOID NTAPI RtxUnixOpen(const char *name)
 
 /* lib NULL = everything loaded so far */
 EXPORT PVOID NTAPI RtxUnixSym(PVOID lib, const char *name) { return unixside_start() ? g_unix->sym(lib, name) : NULL; }
+
+/* function name of one of our own modules, with whole numbers and pointers: the one way that is the same for 32-bit
+ * programs. -1 when there is none */
+EXPORT LONG64 NTAPI RtxUnixCall(const char *lib, const char *name, const LONG64 *a, ULONG n)
+{
+	LONG64 v[6] = { 0 };
+	PVOID h = RtxUnixOpen(lib);
+	LONG64 (RX_SYSV *fn)(LONG64, LONG64, LONG64, LONG64, LONG64, LONG64) = h ? (void *)RtxUnixSym(h, name) : NULL;
+	if (!fn || n > 6) return -1;
+	for (ULONG i = 0; i < n; i++) v[i] = a[i];
+	return fn(v[0], v[1], v[2], v[3], v[4], v[5]);
+}

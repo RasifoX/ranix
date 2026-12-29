@@ -212,6 +212,8 @@ EXPORT VOID NTAPI RtlExitUserThread(NTSTATUS code)
 EXPORT VOID NTAPI RtlExitUserProcess(NTSTATUS code)
 {
 	if (!process_ending()) {
+		extern WCHAR g_missing[128];
+		if (code == ERROR_MOD_NOT_FOUND && g_missing[0]) RtxLog("the program ended with 126, a library it wants is not there; the last one not found: %S", g_missing);
 		/* nobody may be stopped while it holds one of these */
 		loader_lock();
 		RtlAcquirePebLock();

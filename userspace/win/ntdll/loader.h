@@ -10,6 +10,7 @@ struct search {
 };
 
 const char *apiset_host(const WCHAR *);
+BOOL apiset_is_core(const WCHAR *name);
 BOOL dll_known(const WCHAR *);
 
 /* image.c */

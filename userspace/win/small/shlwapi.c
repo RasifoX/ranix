@@ -9,18 +9,21 @@
 #define CH char
 #define NEXT(p) CharNextA_(p)
 #define ATTR GetFileAttributesA
+#define UP(c) ((c) >= 'a' && (c) <= 'z' ? (c) - 32 : (c))
 static inline char *CharNextA_(const char *p) { return (char *)p + (*p && IsDBCSLeadByte(*p) && p[1] ? 2 : *p != 0); }
 #include "shlwapi_path.h"
 #undef T
 #undef CH
 #undef NEXT
 #undef ATTR
+#undef UP
+static WCHAR CharUpperW_(WCHAR c) { WCHAR o = c; LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, &c, 1, &o, 1); return o; }
 #define T(n) n##W
+#define UP(c) CharUpperW_(c)
 #define CH WCHAR
 #define NEXT(p) ((WCHAR *)(p) + 1)
 #define ATTR GetFileAttributesW
 #include "shlwapi_path.h"
-static WCHAR CharUpperW_(WCHAR c) { WCHAR o = c; LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, &c, 1, &o, 1); return o; }
 static void heap_drop(void *p) { void *q = *(void **)p; if (q) HeapFree(GetProcessHeap(), 0, q); }
 #define AUTO_HEAP __attribute__((cleanup(heap_drop)))
 
@@ -139,6 +142,64 @@ EXPORT COLORREF WINAPI ColorAdjustLuma(COLORREF c, int n, WINBOOL scale)
 	int v = scale ? n > 0 ? l + (240 - l) * n / 1000 : l * (n + 1000) / 1000 : l + n * 240 / 1000;
 	return ColorHLSToRGB(h, (WORD)(v < 0 ? 0 : v > 240 ? 240 : v), s);
 }
+/* ---- strings whose two alphabets take a letter differently, or that are for one only ---- */
+
+EXPORT LPSTR WINAPI StrChrA(LPCSTR s, WORD c) { for (; s && *s; s = CharNextA_(s)) if ((BYTE)*s == c || (IsDBCSLeadByte(*s) && (WORD)((BYTE)s[0] | (BYTE)s[1] << 8) == c)) return (LPSTR)s; return NULL; }
+EXPORT LPWSTR WINAPI StrChrW(LPCWSTR s, WCHAR c) { for (; s && *s; s++) if (*s == c) return (LPWSTR)s; return NULL; }
+EXPORT LPWSTR WINAPI StrChrIW(LPCWSTR s, WCHAR c) { for (; s && *s; s++) if (CharUpperW_(*s) == CharUpperW_(c)) return (LPWSTR)s; return NULL; }
+EXPORT LPSTR WINAPI StrRChrA(LPCSTR s, LPCSTR end, WORD c) { LPSTR r = NULL; for (; s && *s && (!end || s < end); s = CharNextA_(s)) if ((BYTE)*s == c || (IsDBCSLeadByte(*s) && (WORD)((BYTE)s[0] | (BYTE)s[1] << 8) == c)) r = (LPSTR)s; return r; }
+EXPORT LPWSTR WINAPI StrRChrW(LPCWSTR s, LPCWSTR end, WCHAR c) { LPWSTR r = NULL; for (; s && *s && (!end || s < end); s++) if (*s == c) r = (LPWSTR)s; return r; }
+static int compared(int r) { return r ? r - CSTR_EQUAL : 0; }
+EXPORT int WINAPI StrCmpW(LPCWSTR a, LPCWSTR b) { return compared(CompareStringW(LOCALE_USER_DEFAULT, 0, a, -1, b, -1)); }
+EXPORT int WINAPI StrCmpIW(LPCWSTR a, LPCWSTR b) { return compared(CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE, a, -1, b, -1)); }
+static int upto_A(LPCSTR s, int n) { int i = 0; while (i < n && s[i]) i++; return i; }
+static int upto_W(LPCWSTR s, int n) { int i = 0; while (i < n && s[i]) i++; return i; }
+EXPORT int WINAPI StrCmpNA(LPCSTR a, LPCSTR b, int n) { return compared(CompareStringA(LOCALE_USER_DEFAULT, 0, a, upto_A(a, n), b, upto_A(b, n))); }
+EXPORT int WINAPI StrCmpNW(LPCWSTR a, LPCWSTR b, int n) { return compared(CompareStringW(LOCALE_USER_DEFAULT, 0, a, upto_W(a, n), b, upto_W(b, n))); }
+EXPORT int WINAPI StrCmpNIA(LPCSTR a, LPCSTR b, int n) { return compared(CompareStringA(LOCALE_USER_DEFAULT, NORM_IGNORECASE, a, upto_A(a, n), b, upto_A(b, n))); }
+/* "file 9" before "file 10": digits by their value, all else as text without case */
+EXPORT int WINAPI StrCmpLogicalW(LPCWSTR a, LPCWSTR b)
+{
+	if (!a || !b) return 0;
+	while (*a && *b) {
+		if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+			while (*a == '0') a++;
+			while (*b == '0') b++;
+			int n = 0, d = 0;
+			for (; a[n] >= '0' && a[n] <= '9' && b[n] >= '0' && b[n] <= '9'; n++) if (!d) d = a[n] - b[n];
+			int more_a = a[n] >= '0' && a[n] <= '9', more_b = b[n] >= '0' && b[n] <= '9';
+			if (more_a != more_b) return more_a ? 1 : -1;
+			if (d) return d < 0 ? -1 : 1;
+			a += n; b += n;
+			continue;
+		}
+		int c = CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE, a, 1, b, 1) - CSTR_EQUAL;
+		if (c) return c;
+		a++; b++;
+	}
+	return *a ? 1 : *b ? -1 : 0;
+}
+EXPORT int WINAPI StrCmpNIW(LPCWSTR a, LPCWSTR b, int n) { return compared(CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE, a, upto_W(a, n), b, upto_W(b, n))); }
+EXPORT LPWSTR WINAPI StrCpyW(LPWSTR o, LPCWSTR s) { return o && s ? memcpy(o, s, ((SIZE_T)len_W(s) + 1) * 2) : o; }
+EXPORT LPWSTR WINAPI StrCatW(LPWSTR o, LPCWSTR s) { if (o && s) memcpy(o + len_W(o), s, ((SIZE_T)len_W(s) + 1) * 2); return o; }
+EXPORT LPWSTR WINAPI StrCpyNW(LPWSTR o, LPCWSTR s, int n) { if (o && s && n > 0) { int k = upto_W(s, n - 1); memcpy(o, s, (SIZE_T)k * 2); o[k] = 0; } return o; }
+EXPORT LPWSTR WINAPI StrCatBuffW(LPWSTR o, LPCWSTR s, int n) { int l = o ? len_W(o) : 0; if (o && s && l < n) StrCpyNW(o + l, s, n - l); return o; }
+EXPORT LPSTR WINAPI StrCatBuffA(LPSTR o, LPCSTR s, int n) { int l = o ? len_A(o) : 0; if (o && s && l + 1 < n) { int k = upto_A(s, n - l - 1); memcpy(o + l, s, (SIZE_T)k); o[l + k] = 0; } return o; }
+EXPORT HRESULT WINAPI SHStrDupW(LPCWSTR s, LPWSTR *o)        /* the heap of CoTaskMemAlloc */
+{
+	if (!o) return E_INVALIDARG;
+	*o = NULL;
+	if (!s) return E_INVALIDARG;
+	SIZE_T n = ((SIZE_T)len_W(s) + 1) * 2;
+	if (!(*o = HeapAlloc(GetProcessHeap(), 0, n))) return E_OUTOFMEMORY;
+	memcpy(*o, s, n);
+	return S_OK;
+}
+EXPORT void WINAPI PathUnquoteSpacesW(LPWSTR p) { int n = p ? len_W(p) : 0; if (n > 1 && *p == '"' && p[n - 1] == '"') { p[n - 1] = 0; memmove(p, p + 1, (SIZE_T)(n - 1) * 2); } }
+EXPORT void WINAPI PathUnquoteSpacesA(LPSTR p) { int n = p ? len_A(p) : 0; if (n > 1 && *p == '"' && p[n - 1] == '"') { p[n - 1] = 0; memmove(p, p + 1, (SIZE_T)(n - 1)); } }
+EXPORT void WINAPI PathQuoteSpacesW(LPWSTR p) { int n = p ? len_W(p) : 0; if (n && n + 3 <= MAX_PATH && StrChrW(p, ' ')) { memmove(p + 1, p, (SIZE_T)n * 2); p[0] = p[n + 1] = '"'; p[n + 2] = 0; } }
+EXPORT void WINAPI PathQuoteSpacesA(LPSTR p) { int n = p ? len_A(p) : 0; if (n && n + 3 <= MAX_PATH && StrChrA(p, ' ')) { memmove(p + 1, p, (SIZE_T)n); p[0] = p[n + 1] = '"'; p[n + 2] = 0; } }
+
 /* the key with all below it */
 EXPORT DWORD WINAPI SHDeleteKeyW(HKEY h, LPCWSTR sub) { DWORD e = (DWORD)RegDeleteTreeW(h, sub); return e || !sub || !*sub ? e : (RegDeleteKeyW(h, sub), 0); }
 EXPORT DWORD WINAPI SHDeleteKeyA(HKEY h, LPCSTR sub) { DWORD e = (DWORD)RegDeleteTreeA(h, sub); return e || !sub || !*sub ? e : (RegDeleteKeyA(h, sub), 0); }

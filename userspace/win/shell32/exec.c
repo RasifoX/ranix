@@ -227,7 +227,16 @@ static DWORD execute(LPSHELLEXECUTEINFOW e)
 		AUTOFREE WCHAR *c = mem_raw(l * 2);
 		if (!c) return ERROR_NOT_ENOUGH_MEMORY;
 		wfmt(c, l, args && *args ? L"\"%s\" %s" : L"\"%s\"", full, args);
-		return run(c, NULL, dir, e->nShow, proc, con);
+		if (!verb || _wcsicmp(verb, L"runas") || RtxElevated()) return run(c, NULL, dir, e->nShow, proc, con);
+		/* the question of winopen, asked here for a program that wants another as an administrator */
+		WCHAR q[600];
+		const WCHAR *name = wcsrchr(full, '\\');
+		wfmt(q, COUNT(q), L"%.200s wants to run as an administrator. It may then change everything in your Windows folder, other programs there too, but nothing of the system.\n\nRun it?", name ? name + 1 : full);
+		if (MessageBoxW(e->hwnd, q, name ? name + 1 : full, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return ERROR_CANCELLED;
+		SetEnvironmentVariableW(L"RXWIN_ADMIN", L"1");
+		DWORD err = run(c, NULL, dir, e->nShow, proc, con);
+		SetEnvironmentVariableW(L"RXWIN_ADMIN", NULL);
+		return err;
 	}
 	if (e->fMask & SEE_MASK_CLASSNAME && e->lpClass ? class_command(e->lpClass, verb, cmd, COUNT(cmd)) : file_command(full, verb, cmd, COUNT(cmd))) { AUTOFREE WCHAR *c = fill_in(cmd, full, args); return c ? run(c, NULL, dir, e->nShow, proc, con) : ERROR_NOT_ENOUGH_MEMORY; }
 	if (verb && _wcsicmp(verb, L"open") && _wcsicmp(verb, L"edit") && _wcsicmp(verb, L"explore")) return ERROR_NO_ASSOCIATION;
